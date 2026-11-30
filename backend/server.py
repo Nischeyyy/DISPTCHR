@@ -403,6 +403,13 @@ async def assigned_site_ids(manager: dict, include_inactive: bool = False) -> li
     return await db.sites.distinct("id", query)
 
 
+async def assigned_project_ids(manager: dict, include_inactive: bool = False) -> list[str]:
+    query: dict = manager_assignment_filter(manager["id"])
+    if not include_inactive:
+        query = {"$and": [query, {"active": {"$ne": False}}, {"status": {"$nin": ["completed", "cancelled"]}}]}
+    return await db.projects.distinct("id", query)
+
+
 async def require_assigned_site(manager: dict, site_id: str) -> dict:
     query = {"$and": [{"id": site_id}, manager_assignment_filter(manager["id"])]}
     site = await db.sites.find_one(query, {"_id": 0})
@@ -411,13 +418,19 @@ async def require_assigned_site(manager: dict, site_id: str) -> dict:
     return site
 
 
-async def require_assigned_project(manager: dict, project_id: Optional[str], site_id: str) -> Optional[dict]:
+async def require_assigned_project(
+    manager: dict, project_id: Optional[str], site_id: Optional[str] = None, include_inactive: bool = False,
+) -> Optional[dict]:
     if not project_id:
         return None
     query = {"$and": [
-        {"id": project_id, "site_id": site_id, "active": {"$ne": False}},
+        {"id": project_id},
         manager_assignment_filter(manager["id"]),
     ]}
+    if not include_inactive:
+        query["$and"].append({"active": {"$ne": False}, "status": {"$nin": ["completed", "cancelled"]}})
+    if site_id:
+        query["$and"].append({"$or": [{"site_id": site_id}, {"site_id": None}, {"site_id": {"$exists": False}}]})
     project = await db.projects.find_one(query, {"_id": 0})
     if not project:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This project is not assigned to your manager account")
@@ -438,13 +451,43 @@ async def validate_control_manager_assignment(scope: str, manager_ids: list[str]
     return unique_ids
 
 
-async def validate_project_manager_assignment(site: dict, scope: str, manager_ids: list[str]) -> list[str]:
-    validated = await validate_control_manager_assignment(scope, manager_ids)
-    if scope == "selected" and site.get("assignment_scope") == "selected":
-        unavailable = set(validated) - set(site.get("manager_ids") or [])
-        if unavailable:
-            raise HTTPException(422, "Project managers must also be assigned to the parent site")
-    return validated
+async def validate_project_manager_assignment(scope: str, manager_ids: list[str]) -> list[str]:
+    return await validate_control_manager_assignment(scope, manager_ids)
+
+
+async def add_assignment_attachments(records: list[dict], owner_type: Literal["site", "project"]) -> None:
+    owner_ids = [record["id"] for record in records]
+    if not owner_ids:
+        return
+    attachments = await db.site_project_attachments.find(
+        {"owner_type": owner_type, "owner_id": {"$in": owner_ids}},
+        {"_id": 0, "storage_key": 0},
+    ).sort("created_at", 1).to_list(5000)
+    by_owner: dict[str, list[dict]] = {}
+    for attachment in attachments:
+        by_owner.setdefault(attachment["owner_id"], []).append(attachment)
+    for record in records:
+        record["attachments"] = by_owner.get(record["id"], [])
+
+
+async def require_manager_assignment_access(manager: dict, site_id: Optional[str], project_id: Optional[str]) -> tuple[Optional[dict], Optional[dict]]:
+    if not site_id and not project_id:
+        raise HTTPException(422, "Select a site or an assignment")
+    site = await require_assigned_site(manager, site_id) if site_id else None
+    project = await require_assigned_project(manager, project_id, site_id) if project_id else None
+    return site, project
+
+
+def valid_site_attachment_signature(content_type: str, contents: bytes) -> bool:
+    if content_type == "application/pdf":
+        return contents.startswith(b"%PDF")
+    if content_type == "image/png":
+        return contents.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/jpeg":
+        return contents.startswith(b"\xff\xd8\xff")
+    if content_type == "image/webp":
+        return len(contents) >= 12 and contents[:4] == b"RIFF" and contents[8:12] == b"WEBP"
+    return False
 
 
 def required_manager_permission(path: str) -> Optional[str]:
@@ -850,6 +893,8 @@ async def ensure_indexes():
     await db.sites.create_index("id", unique=True)
     await db.projects.create_index("id", unique=True)
     await db.projects.create_index([("site_id", 1), ("active", 1), ("name", 1)])
+    await db.site_project_attachments.create_index("id", unique=True)
+    await db.site_project_attachments.create_index([("owner_type", 1), ("owner_id", 1), ("created_at", 1)])
     await db.announcements.create_index("id", unique=True)
     await db.incidents.create_index("id", unique=True)
     await db.timeclock.create_index("id", unique=True)
@@ -1477,8 +1522,8 @@ async def dashboard(request: Request, user=Depends(get_current_user)):
         {"_id": 0},
     )
     if today_shift:
-        site = await db.sites.find_one({"id": today_shift["site_id"]}, {"_id": 0})
-        today_shift["site"] = site
+        today_shift["site"] = await db.sites.find_one({"id": today_shift.get("site_id")}, {"_id": 0}) if today_shift.get("site_id") else None
+        today_shift["project"] = await db.projects.find_one({"id": today_shift.get("project_id")}, {"_id": 0}) if today_shift.get("project_id") else None
 
     # Next shift
     next_shift = await db.shifts.find_one(
@@ -1487,8 +1532,8 @@ async def dashboard(request: Request, user=Depends(get_current_user)):
         sort=[("start", 1)],
     )
     if next_shift:
-        site = await db.sites.find_one({"id": next_shift["site_id"]}, {"_id": 0})
-        next_shift["site"] = site
+        next_shift["site"] = await db.sites.find_one({"id": next_shift.get("site_id")}, {"_id": 0}) if next_shift.get("site_id") else None
+        next_shift["project"] = await db.projects.find_one({"id": next_shift.get("project_id")}, {"_id": 0}) if next_shift.get("project_id") else None
 
     # Active clock-in
     active_clock = await db.timeclock.find_one(
@@ -1557,12 +1602,12 @@ async def schedule(
         {"user_id": user["id"], "start": {"$gte": iso(start), "$lt": iso(end)}},
         {"_id": 0},
     ).sort("start", 1).to_list(200)
-    site_ids = list({s["site_id"] for s in shifts})
+    site_ids = list({s.get("site_id") for s in shifts if s.get("site_id")})
     sites = {s["id"]: s for s in await db.sites.find({"id": {"$in": site_ids}}, {"_id": 0}).to_list(50)}
     project_ids = list({s.get("project_id") for s in shifts if s.get("project_id")})
     projects = {p["id"]: p for p in await db.projects.find({"id": {"$in": project_ids}}, {"_id": 0}).to_list(100)}
     for s in shifts:
-        s["site"] = sites.get(s["site_id"])
+        s["site"] = sites.get(s.get("site_id"))
         s["project"] = projects.get(s.get("project_id"))
     return {"shifts": shifts, "range_start": iso(start), "range_end": iso(end)}
 
@@ -1624,7 +1669,7 @@ async def get_shift(shift_id: str, user=Depends(get_current_user)):
     s = await db.shifts.find_one({"id": shift_id, "user_id": user["id"]}, {"_id": 0})
     if not s:
         raise HTTPException(404, "Shift not found")
-    s["site"] = await db.sites.find_one({"id": s["site_id"]}, {"_id": 0})
+    s["site"] = await db.sites.find_one({"id": s.get("site_id")}, {"_id": 0}) if s.get("site_id") else None
     if s.get("project_id"):
         s["project"] = await db.projects.find_one({"id": s["project_id"]}, {"_id": 0})
     return s
@@ -1656,12 +1701,12 @@ async def list_open_shifts(
     if from_date:
         q["start"] = {"$gte": from_date}
     shifts = await db.open_shifts.find(q, {"_id": 0}).sort("start", 1).to_list(100)
-    site_ids = list({s["site_id"] for s in shifts})
+    site_ids = list({s.get("site_id") for s in shifts if s.get("site_id")})
     sites = {s["id"]: s for s in await db.sites.find({"id": {"$in": site_ids}}, {"_id": 0}).to_list(50)}
     project_ids = list({s.get("project_id") for s in shifts if s.get("project_id")})
     projects = {p["id"]: p for p in await db.projects.find({"id": {"$in": project_ids}}, {"_id": 0}).to_list(100)}
     for s in shifts:
-        s["site"] = sites.get(s["site_id"])
+        s["site"] = sites.get(s.get("site_id"))
         s["project"] = projects.get(s.get("project_id"))
         s["already_claimed"] = user["id"] in (s.get("claimed_by") or [])
         s["on_waitlist"] = user["id"] in (s.get("waitlist") or [])
@@ -1708,7 +1753,7 @@ async def claim_shift(shift_id: str, user=Depends(get_current_user)):
     s = reserved
     # Create a scheduled shift for the user
     new_shift = {
-        "id": str(uuid.uuid4()), "user_id": user["id"], "site_id": s["site_id"],
+        "id": str(uuid.uuid4()), "user_id": user["id"], "site_id": s.get("site_id"),
         "project_id": s.get("project_id"),
         "start": s["start"], "end": s["end"], "role": s["role"],
         "pay_rate": s["pay_rate"], "status": "scheduled",
@@ -1772,7 +1817,7 @@ async def promote_open_shift_waitlist(shift_id: str) -> Optional[str]:
         if not reserved:
             continue
         promoted = {
-            "id": str(uuid.uuid4()), "user_id": next_uid, "site_id": reserved["site_id"],
+            "id": str(uuid.uuid4()), "user_id": next_uid, "site_id": reserved.get("site_id"),
             "project_id": reserved.get("project_id"),
             "start": reserved["start"], "end": reserved["end"], "role": reserved["role"],
             "pay_rate": reserved["pay_rate"], "status": "scheduled",
@@ -1882,9 +1927,11 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
     sh = await db.shifts.find_one({"id": body.shift_id, "user_id": user["id"], "status": "scheduled"})
     if not sh:
         raise HTTPException(404, "Assigned scheduled shift not found")
-    site = await db.sites.find_one({"id": sh.get("site_id")}, {"_id": 0})
-    if not site or not isinstance(site.get("latitude"), (int, float)) or not isinstance(site.get("longitude"), (int, float)):
-        raise HTTPException(409, "The assigned site has no verified geofence")
+    site = await db.sites.find_one({"id": sh.get("site_id")}, {"_id": 0}) if sh.get("site_id") else None
+    project = await db.projects.find_one({"id": sh.get("project_id")}, {"_id": 0}) if sh.get("project_id") else None
+    work_location = project if project and isinstance(project.get("latitude"), (int, float)) and isinstance(project.get("longitude"), (int, float)) else site
+    if not work_location or not isinstance(work_location.get("latitude"), (int, float)) or not isinstance(work_location.get("longitude"), (int, float)):
+        raise HTTPException(409, "The assigned work location has no verified geofence")
     try:
         shift_start = datetime.fromisoformat(sh["start"].replace("Z", "+00:00"))
         shift_end = datetime.fromisoformat(sh["end"].replace("Z", "+00:00"))
@@ -1895,11 +1942,11 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
     current_time = now_utc()
     if current_time < shift_start - timedelta(hours=2) or current_time > shift_end + timedelta(hours=4):
         raise HTTPException(409, "Clock-in is outside the allowed shift window")
-    distance_m = haversine_m(body.latitude, body.longitude, site["latitude"], site["longitude"])
-    radius_m = max(25, min(float(site.get("geofence_radius_m", 200)), 2000))
+    distance_m = haversine_m(body.latitude, body.longitude, work_location["latitude"], work_location["longitude"])
+    radius_m = max(25, min(float(work_location.get("geofence_radius_m", 200)), 2000))
     geofence_ok = distance_m <= radius_m
     if not geofence_ok:
-        raise HTTPException(403, f"You are outside the assigned site geofence ({round(distance_m)} m away)")
+        raise HTTPException(403, f"You are outside the assigned work-location geofence ({round(distance_m)} m away)")
 
     # Detect late clock-in (> 15 min after shift start)
     mins_late = (current_time - shift_start).total_seconds() / 60
@@ -1910,6 +1957,7 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
         "user_id": user["id"],
         "shift_id": body.shift_id,
         "site_id": site["id"] if site else None,
+        "project_id": project["id"] if project else None,
         "clock_in": iso(now_utc()),
         "clock_in_lat": body.latitude,
         "clock_in_lng": body.longitude,
@@ -2376,13 +2424,26 @@ class ControlAssignmentUpdateIn(BaseModel):
     assignment_scope: Literal["all", "selected"]
     manager_ids: List[str] = Field(default_factory=list, max_length=500)
     active: bool = True
+    status: Optional[Literal["planned", "active", "completed", "cancelled"]] = None
 
 
 class ControlProjectCreateIn(BaseModel):
-    site_id: str = Field(min_length=1, max_length=100)
+    site_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=200)
     code: Optional[str] = Field(default=None, max_length=80)
     client_name: Optional[str] = Field(default=None, max_length=200)
+    assignment_type: Literal["one_time", "short_term", "recurring"] = "one_time"
+    status: Literal["planned", "active", "completed", "cancelled"] = "planned"
+    start_date: str = Field(min_length=10, max_length=10)
+    end_date: str = Field(min_length=10, max_length=10)
+    location_name: Optional[str] = Field(default=None, max_length=200)
+    address: str = Field(min_length=1, max_length=500)
+    city: Optional[str] = Field(default=None, max_length=120)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    geofence_radius_m: int = Field(default=150, ge=25, le=10_000)
+    contact_name: Optional[str] = Field(default=None, max_length=200)
+    contact_phone: Optional[str] = Field(default=None, max_length=50)
     instructions: str = Field(default="", max_length=5000)
     assignment_scope: Literal["all", "selected"] = "all"
     manager_ids: List[str] = Field(default_factory=list, max_length=500)
@@ -2635,6 +2696,8 @@ async def control_update_manager(
 async def control_list_sites(_control_actor=Depends(require_control_panel)):
     sites = await db.sites.find({}, {"_id": 0}).sort("name", 1).to_list(1000)
     projects = await db.projects.find({}, {"_id": 0}).sort([("site_id", 1), ("name", 1)]).to_list(2000)
+    await add_assignment_attachments(sites, "site")
+    await add_assignment_attachments(projects, "project")
     return {"sites": sites, "projects": projects}
 
 
@@ -2680,10 +2743,16 @@ async def control_update_site_assignment(
 
 @api.post("/control/projects", status_code=201)
 async def control_create_project(body: ControlProjectCreateIn, control_actor=Depends(require_control_panel)):
-    site = await db.sites.find_one({"id": body.site_id}, {"_id": 0})
-    if not site:
+    if body.site_id and not await db.sites.find_one({"id": body.site_id}, {"_id": 1}):
         raise HTTPException(404, "Parent site not found")
-    manager_ids = await validate_project_manager_assignment(site, body.assignment_scope, body.manager_ids)
+    try:
+        start_date = date.fromisoformat(body.start_date)
+        end_date = date.fromisoformat(body.end_date)
+    except ValueError as exc:
+        raise HTTPException(422, "Assignment dates must use YYYY-MM-DD") from exc
+    if end_date < start_date:
+        raise HTTPException(422, "Assignment end date cannot be before its start date")
+    manager_ids = await validate_project_manager_assignment(body.assignment_scope, body.manager_ids)
     created_at = iso(now_utc())
     project = {
         "id": str(uuid.uuid4()), **body.model_dump(exclude={"manager_ids"}),
@@ -2694,7 +2763,7 @@ async def control_create_project(body: ControlProjectCreateIn, control_actor=Dep
     project.pop("_id", None)
     await db.access_audit.insert_one({
         "id": str(uuid.uuid4()), "action": "project.created", "project_id": project["id"],
-        "site_id": project["site_id"], "after": project, "actor": control_actor,
+        "site_id": project.get("site_id"), "after": project, "actor": control_actor,
         "source": "disptchr-panel", "occurred_at": created_at,
     })
     return project
@@ -2707,22 +2776,73 @@ async def control_update_project_assignment(
     current = await db.projects.find_one({"id": project_id}, {"_id": 0})
     if not current:
         raise HTTPException(404, "Project not found")
-    site = await db.sites.find_one({"id": current["site_id"]}, {"_id": 0})
-    if not site:
-        raise HTTPException(409, "The parent site no longer exists")
-    manager_ids = await validate_project_manager_assignment(site, body.assignment_scope, body.manager_ids)
+    manager_ids = await validate_project_manager_assignment(body.assignment_scope, body.manager_ids)
     update = {
         "assignment_scope": body.assignment_scope, "manager_ids": manager_ids,
         "active": body.active, "updated_at": iso(now_utc()),
     }
+    if body.status:
+        update["status"] = body.status
     await db.projects.update_one({"id": project_id}, {"$set": update})
     updated = {**current, **update}
     await db.access_audit.insert_one({
         "id": str(uuid.uuid4()), "action": "project.assignment_updated", "project_id": project_id,
-        "site_id": current["site_id"], "before": current, "after": updated,
+        "site_id": current.get("site_id"), "before": current, "after": updated,
         "actor": control_actor, "source": "disptchr-panel", "occurred_at": update["updated_at"],
     })
     return updated
+
+
+@api.post("/control/attachments", status_code=201)
+async def control_upload_assignment_attachment(
+    owner_type: Literal["site", "project"] = Form(...),
+    owner_id: str = Form(...),
+    file: UploadFile = File(...),
+    control_actor=Depends(require_control_panel),
+):
+    collection = db.sites if owner_type == "site" else db.projects
+    if not await collection.find_one({"id": owner_id}, {"_id": 1}):
+        raise HTTPException(404, f"{owner_type.title()} not found")
+    allowed_types = {"application/pdf", "image/jpeg", "image/png", "image/webp"}
+    if file.content_type not in allowed_types:
+        raise HTTPException(400, "Use a PDF, PNG, JPEG, or WebP file")
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(400, "The attachment is empty")
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Each attachment must be 10 MB or smaller")
+    if not valid_site_attachment_signature(file.content_type, contents):
+        raise HTTPException(400, "The attachment contents do not match its file type")
+    attachment_id = str(uuid.uuid4())
+    original_name = Path(file.filename or "attachment").name[:240]
+    extension = mimetypes.guess_extension(file.content_type) or ""
+    storage_key = f"site-project-attachments/{owner_type}/{owner_id}/{attachment_id}{extension}"
+    await storage.put(storage_key, contents, file.content_type)
+    attachment = {
+        "id": attachment_id, "owner_type": owner_type, "owner_id": owner_id,
+        "file_name": original_name, "content_type": file.content_type, "byte_size": len(contents),
+        "storage_key": storage_key, "created_at": iso(now_utc()), "created_by": control_actor["id"],
+    }
+    try:
+        await db.site_project_attachments.insert_one(attachment)
+    except Exception:
+        await storage.delete(storage_key)
+        raise
+    attachment.pop("_id", None)
+    attachment.pop("storage_key", None)
+    return attachment
+
+
+@api.get("/control/attachments/{attachment_id}")
+async def control_download_assignment_attachment(attachment_id: str, _control_actor=Depends(require_control_panel)):
+    attachment = await db.site_project_attachments.find_one({"id": attachment_id}, {"_id": 0})
+    if not attachment:
+        raise HTTPException(404, "Attachment not found")
+    contents, content_type = await storage.get(attachment["storage_key"])
+    return Response(content=contents, media_type=content_type or attachment["content_type"], headers={
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(attachment['file_name'])}",
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 async def require_admin(request: Request, user=Depends(get_current_user)):
@@ -2809,7 +2929,7 @@ class AdminUpdateSiteIn(BaseModel):
 
 class AdminCreateShiftIn(BaseModel):
     user_id: str = Field(min_length=1, max_length=100)
-    site_id: str = Field(min_length=1, max_length=100)
+    site_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
     project_id: Optional[str] = Field(default=None, max_length=100)
     start: str = Field(min_length=10, max_length=50)
     end: str = Field(min_length=10, max_length=50)
@@ -2832,7 +2952,7 @@ class AdminUpdateShiftIn(BaseModel):
 
 
 class AdminCreateOpenShiftIn(BaseModel):
-    site_id: str = Field(min_length=1, max_length=100)
+    site_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
     project_id: Optional[str] = Field(default=None, max_length=100)
     start: str = Field(min_length=10, max_length=50)
     end: str = Field(min_length=10, max_length=50)
@@ -2928,11 +3048,14 @@ async def admin_dashboard(admin=Depends(require_admin)):
     if active_entries:
         uids = [e["user_id"] for e in active_entries]
         sids = [e["site_id"] for e in active_entries if e.get("site_id")]
+        pids = [e["project_id"] for e in active_entries if e.get("project_id")]
         um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(20)}
         sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(20)} if sids else {}
+        pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(20)} if pids else {}
         for e in active_entries:
             e["user"] = um.get(e["user_id"])
             e["site"] = sm.get(e.get("site_id"))
+            e["project"] = pm.get(e.get("project_id"))
     return {
         "total_guards": total_guards, "shifts_today": shifts_today,
         "active_clocked": active_clocked, "open_incidents": open_incidents,
@@ -2983,7 +3106,8 @@ async def admin_get_guard(guard_id: str, admin=Depends(require_admin)):
         raise HTTPException(404, "Guard not found")
     recent_shifts = await db.shifts.find({"user_id": guard_id}, {"_id": 0}).sort("start", -1).to_list(10)
     for s in recent_shifts:
-        s["site"] = await db.sites.find_one({"id": s["site_id"]}, {"_id": 0})
+        s["site"] = await db.sites.find_one({"id": s.get("site_id")}, {"_id": 0}) if s.get("site_id") else None
+        s["project"] = await db.projects.find_one({"id": s.get("project_id")}, {"_id": 0}) if s.get("project_id") else None
     recent_clock = await db.timeclock.find(
         {"user_id": guard_id}, {"_id": 0, "selfie_in": 0, "selfie_out": 0}
     ).sort("clock_in", -1).to_list(10)
@@ -3030,12 +3154,31 @@ async def admin_update_guard(guard_id: str, body: AdminUpdateGuardIn, admin=Depe
 @api.get("/admin/sites")
 async def admin_list_sites(admin=Depends(require_admin)):
     site_ids = await assigned_site_ids(admin, include_inactive=True)
+    project_ids = await assigned_project_ids(admin, include_inactive=True)
     sites = await db.sites.find({"id": {"$in": site_ids}}, {"_id": 0}).sort("name", 1).to_list(500)
-    project_query = {"$and": [
-        {"site_id": {"$in": site_ids}}, manager_assignment_filter(admin["id"]),
-    ]}
-    projects = await db.projects.find(project_query, {"_id": 0}).sort("name", 1).to_list(1000)
+    projects = await db.projects.find({"id": {"$in": project_ids}}, {"_id": 0}).sort("name", 1).to_list(1000)
+    await add_assignment_attachments(sites, "site")
+    await add_assignment_attachments(projects, "project")
     return {"sites": sites, "projects": projects}
+
+
+@api.get("/admin/site-attachments/{attachment_id}")
+async def admin_download_assignment_attachment(attachment_id: str, admin=Depends(require_admin)):
+    permissions = set(normalize_manager_permissions(admin.get("permissions")))
+    if not permissions.intersection({"sites.manage", "scheduling.manage"}):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Site or scheduling access is required")
+    attachment = await db.site_project_attachments.find_one({"id": attachment_id}, {"_id": 0})
+    if not attachment:
+        raise HTTPException(404, "Attachment not found")
+    if attachment["owner_type"] == "site":
+        await require_assigned_site(admin, attachment["owner_id"])
+    else:
+        await require_assigned_project(admin, attachment["owner_id"], include_inactive=True)
+    contents, content_type = await storage.get(attachment["storage_key"])
+    return Response(content=contents, media_type=content_type or attachment["content_type"], headers={
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(attachment['file_name'])}",
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 # ============================================================
@@ -3050,16 +3193,15 @@ async def admin_scheduling_options(admin=Depends(require_admin)):
         {"_id": 0, "id": 1, "full_name": 1, "email": 1, "employee_number": 1},
     ).sort("full_name", 1).to_list(500)
     site_ids = await assigned_site_ids(admin)
+    project_ids = await assigned_project_ids(admin)
     sites = await db.sites.find(
         {"id": {"$in": site_ids}, "active": {"$ne": False}},
         {"_id": 0, "id": 1, "name": 1, "address": 1},
     ).sort("name", 1).to_list(200)
     projects = await db.projects.find(
-        {"$and": [
-            {"site_id": {"$in": site_ids}, "active": {"$ne": False}},
-            manager_assignment_filter(admin["id"]),
-        ]},
-        {"_id": 0, "id": 1, "site_id": 1, "name": 1, "code": 1},
+        {"id": {"$in": project_ids}, "active": {"$ne": False}},
+        {"_id": 0, "id": 1, "site_id": 1, "name": 1, "code": 1, "assignment_type": 1,
+         "start_date": 1, "end_date": 1, "address": 1, "city": 1, "status": 1},
     ).sort("name", 1).to_list(1000)
     return {"guards": guards, "sites": sites, "projects": projects}
 
@@ -3073,9 +3215,13 @@ async def admin_list_shifts(
     shift_status: Optional[str] = Query(None, alias="status"),
 ):
     allowed_site_ids = await assigned_site_ids(admin)
+    allowed_project_ids = await assigned_project_ids(admin)
     if site_id and site_id not in allowed_site_ids:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This site is not assigned to your manager account")
-    q: dict = {"site_id": site_id if site_id else {"$in": allowed_site_ids}}
+    access_query = {"$or": [
+        {"site_id": {"$in": allowed_site_ids}}, {"project_id": {"$in": allowed_project_ids}},
+    ]}
+    q: dict = {"$and": [access_query, {"site_id": site_id}]} if site_id else access_query
     if user_id: q["user_id"] = user_id
     if shift_status: q["status"] = shift_status
     if from_date or to_date:
@@ -3084,14 +3230,14 @@ async def admin_list_shifts(
         if to_date: q["start"]["$lte"] = to_date
     shifts = await db.shifts.find(q, {"_id": 0}).sort("start", -1).to_list(500)
     if shifts:
-        sids = list({s["site_id"] for s in shifts})
+        sids = list({s.get("site_id") for s in shifts if s.get("site_id")})
         uids = list({s["user_id"] for s in shifts})
         sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(200)}
         pids = list({s.get("project_id") for s in shifts if s.get("project_id")})
         pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(500)}
         um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(500)}
         for s in shifts:
-            s["site"] = sm.get(s["site_id"]); s["project"] = pm.get(s.get("project_id")); s["user"] = um.get(s["user_id"])
+            s["site"] = sm.get(s.get("site_id")); s["project"] = pm.get(s.get("project_id")); s["user"] = um.get(s["user_id"])
     return {"shifts": shifts}
 
 
@@ -3100,8 +3246,7 @@ async def admin_create_shift(body: AdminCreateShiftIn, admin=Depends(require_adm
     validate_shift_interval(body.start, body.end)
     if not await db.users.find_one({"id": body.user_id, "role": "employee"}):
         raise HTTPException(404, "Guard not found")
-    await require_assigned_site(admin, body.site_id)
-    await require_assigned_project(admin, body.project_id, body.site_id)
+    await require_manager_assignment_access(admin, body.site_id, body.project_id)
     # Conflict detection: guard must not have an overlapping scheduled shift
     overlap = await db.shifts.find_one({
         "user_id": body.user_id,
@@ -3127,21 +3272,23 @@ async def admin_create_shift(body: AdminCreateShiftIn, admin=Depends(require_adm
 @api.put("/admin/shifts/{shift_id}")
 async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depends(require_admin)):
     submitted = body.model_dump(exclude_unset=True)
-    update = {k: v for k, v in submitted.items() if v is not None or k == "project_id"}
+    update = {
+        k: v for k, v in submitted.items()
+        if v is not None or k in {"site_id", "project_id"}
+    }
     if not update:
         raise HTTPException(400, "No fields to update")
     current = await db.shifts.find_one({"id": shift_id})
     if not current:
         raise HTTPException(404, "Shift not found")
-    await require_assigned_site(admin, current["site_id"])
+    await require_manager_assignment_access(admin, current.get("site_id"), current.get("project_id"))
     merged = {**current, **update}
     if current.get("status") == "cancelled" and merged.get("status") != "cancelled":
         raise HTTPException(409, "A cancelled shift cannot be reactivated; create a new shift")
     validate_shift_interval(merged["start"], merged["end"])
     if "user_id" in update and not await db.users.find_one({"id": merged["user_id"], "role": "employee"}, {"_id": 1}):
         raise HTTPException(404, "Guard not found")
-    await require_assigned_site(admin, merged["site_id"])
-    await require_assigned_project(admin, merged.get("project_id"), merged["site_id"])
+    await require_manager_assignment_access(admin, merged.get("site_id"), merged.get("project_id"))
     if merged.get("status") != "cancelled":
         overlap = await db.shifts.find_one({
             "id": {"$ne": shift_id},
@@ -3178,7 +3325,7 @@ async def admin_delete_shift(shift_id: str, admin=Depends(require_admin)):
     shift = await db.shifts.find_one({"id": shift_id})
     if not shift:
         raise HTTPException(404, "Shift not found")
-    await require_assigned_site(admin, shift["site_id"])
+    await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"))
     await db.shifts.delete_one({"id": shift_id})
     await db.shift_swaps.update_many(
         {"shift_id": shift_id, "status": {"$in": ["open", "accepted", "processing"]}},
@@ -3205,22 +3352,24 @@ async def admin_delete_shift(shift_id: str, admin=Depends(require_admin)):
 @api.get("/admin/open-shifts")
 async def admin_list_open_shifts(admin=Depends(require_admin)):
     allowed_site_ids = await assigned_site_ids(admin)
-    shifts = await db.open_shifts.find({"site_id": {"$in": allowed_site_ids}}, {"_id": 0}).sort("start", 1).to_list(200)
+    allowed_project_ids = await assigned_project_ids(admin)
+    shifts = await db.open_shifts.find({"$or": [
+        {"site_id": {"$in": allowed_site_ids}}, {"project_id": {"$in": allowed_project_ids}},
+    ]}, {"_id": 0}).sort("start", 1).to_list(200)
     if shifts:
-        sids = list({s["site_id"] for s in shifts})
+        sids = list({s.get("site_id") for s in shifts if s.get("site_id")})
         sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(50)}
         pids = list({s.get("project_id") for s in shifts if s.get("project_id")})
         pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(200)}
         for s in shifts:
-            s["site"] = sm.get(s["site_id"]); s["project"] = pm.get(s.get("project_id")); s["claimed_count"] = len(s.get("claimed_by") or [])
+            s["site"] = sm.get(s.get("site_id")); s["project"] = pm.get(s.get("project_id")); s["claimed_count"] = len(s.get("claimed_by") or [])
     return {"shifts": shifts}
 
 
 @api.post("/admin/open-shifts", status_code=201)
 async def admin_create_open_shift(body: AdminCreateOpenShiftIn, admin=Depends(require_admin)):
     validate_shift_interval(body.start, body.end)
-    await require_assigned_site(admin, body.site_id)
-    await require_assigned_project(admin, body.project_id, body.site_id)
+    await require_manager_assignment_access(admin, body.site_id, body.project_id)
     shift = {"id": str(uuid.uuid4()), **body.model_dump(), "posted_at": iso(now_utc()), "claimed_by": [], "waitlist": [], "posted_by": admin["id"]}
     await db.open_shifts.insert_one(shift); shift.pop("_id", None)
     return shift
@@ -3231,7 +3380,7 @@ async def admin_delete_open_shift(shift_id: str, admin=Depends(require_admin)):
     shift = await db.open_shifts.find_one({"id": shift_id})
     if not shift:
         raise HTTPException(404, "Open shift not found")
-    await require_assigned_site(admin, shift["site_id"])
+    await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"))
     r = await db.open_shifts.delete_one({"id": shift_id})
     if r.deleted_count == 0:
         raise HTTPException(404, "Open shift not found")
@@ -3800,10 +3949,12 @@ async def admin_list_timeclock(
     if entries:
         uids = list({e["user_id"] for e in entries})
         sids = list({e["site_id"] for e in entries if e.get("site_id")})
+        pids = list({e["project_id"] for e in entries if e.get("project_id")})
         um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(200)}
         sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(50)} if sids else {}
+        pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(50)} if pids else {}
         for e in entries:
-            e["user"] = um.get(e["user_id"]); e["site"] = sm.get(e.get("site_id"))
+            e["user"] = um.get(e["user_id"]); e["site"] = sm.get(e.get("site_id")); e["project"] = pm.get(e.get("project_id"))
     return {"entries": entries}
 
 
@@ -4058,8 +4209,10 @@ async def live_locations(admin=Depends(require_admin)):
         return {"guards": []}
     uids = list({e["user_id"] for e in active_entries})
     sids = list({e["site_id"] for e in active_entries if e.get("site_id")})
+    pids = list({e["project_id"] for e in active_entries if e.get("project_id")})
     um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(100)}
     sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(50)} if sids else {}
+    pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(50)} if pids else {}
     guards = []
     for entry in active_entries:
         ud = um.get(entry["user_id"])
@@ -4076,6 +4229,7 @@ async def live_locations(admin=Depends(require_admin)):
             "employee_number": ud.get("employee_number"),
             "photo_url": ud.get("photo_url"),
             "site": sm.get(entry.get("site_id")),
+            "project": pm.get(entry.get("project_id")),
             "clock_in": entry["clock_in"],
             "last_lat": entry.get("last_ping_lat") or entry.get("clock_in_lat"),
             "last_lng": entry.get("last_ping_lng") or entry.get("clock_in_lng"),
@@ -4100,8 +4254,11 @@ async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(get_curr
     if existing:
         raise HTTPException(400, "A swap request for this shift already exists")
     site = None
+    project = None
     if shift.get("site_id"):
         site = await db.sites.find_one({"id": shift["site_id"]}, {"_id": 0, "name": 1, "id": 1})
+    if shift.get("project_id"):
+        project = await db.projects.find_one({"id": shift["project_id"]}, {"_id": 0, "name": 1, "id": 1})
     swap = {
         "id": str(uuid.uuid4()),
         "shift_id": shift_id,
@@ -4109,6 +4266,8 @@ async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(get_curr
         "requester_name": user["full_name"],
         "site_id": shift.get("site_id"),
         "site_name": site["name"] if site else None,
+        "project_id": shift.get("project_id"),
+        "project_name": project["name"] if project else None,
         "start": shift["start"],
         "end": shift["end"],
         "role": shift.get("role"),
@@ -4181,8 +4340,11 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
     if body.action not in ("approve", "reject"):
         raise HTTPException(400, "action must be 'approve' or 'reject'")
     allowed_site_ids = await assigned_site_ids(admin)
+    allowed_project_ids = await assigned_project_ids(admin)
     swap = await db.shift_swaps.find_one_and_update(
-        {"id": swap_id, "status": "accepted", "site_id": {"$in": allowed_site_ids}},
+        {"id": swap_id, "status": "accepted", "$or": [
+            {"site_id": {"$in": allowed_site_ids}}, {"project_id": {"$in": allowed_project_ids}},
+        ]},
         {"$set": {"status": "processing", "decision_started_at": iso(now_utc()), "decision_started_by": admin["id"]}},
         return_document=ReturnDocument.BEFORE,
     )
@@ -4240,7 +4402,10 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
 
 @api.get("/admin/shift-swaps")
 async def admin_list_swaps(admin=Depends(require_admin), status: Optional[str] = None):
-    q: dict = {"site_id": {"$in": await assigned_site_ids(admin)}}
+    q: dict = {"$or": [
+        {"site_id": {"$in": await assigned_site_ids(admin)}},
+        {"project_id": {"$in": await assigned_project_ids(admin)}},
+    ]}
     if status:
         q["status"] = status
     swaps = await db.shift_swaps.find(q, {"_id": 0, "active_shift_id": 0}).sort("created_at", -1).to_list(100)

@@ -106,7 +106,7 @@ export default function ShiftDetail() {
         <View style={styles.hero}>
           <Text style={styles.date}>{formatDate(s.start)}</Text>
           <Text style={styles.time}>{formatShiftTime(s.start)} – {formatShiftTime(s.end)}</Text>
-          <Text style={styles.site}>{s.site?.name}</Text>
+          <Text style={styles.site}>{s.project?.name || s.site?.name}</Text>
           <Text style={styles.role}>{s.role}</Text>
         </View>
 

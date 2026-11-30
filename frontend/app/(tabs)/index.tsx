@@ -151,14 +151,14 @@ export default function Dashboard() {
                 testID="today-assignment-card"
                 onPress={() => router.push({ pathname: "/shift/[id]", params: { id: today.id } })}
                 style={styles.assignCard}
-                accessibilityLabel={`Today's assignment at ${today.site?.name}`}
+                accessibilityLabel={`Today's assignment at ${today.project?.name || today.site?.name || 'assigned work location'}`}
                 accessibilityRole="button"
               >
                 <View style={styles.assignIconWrap}>
                   <Ionicons name="business-outline" size={22} color={light.text} />
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.assignSite}>{today.site?.name}</Text>
+                  <Text style={styles.assignSite}>{today.project?.name || today.site?.name}</Text>
                   <Text style={styles.assignRole}>{today.role}</Text>
                   <View style={styles.assignTimeRow}>
                     <Ionicons name="time-outline" size={13} color={light.textSecondary} />
@@ -240,7 +240,7 @@ export default function Dashboard() {
                     testID={`upcoming-shift-${i}`}
                     onPress={() => router.push({ pathname: "/shift/[id]", params: { id: s.id } })}
                     style={[styles.shiftRow, i < upcomingShifts.length - 1 && styles.rowDivider]}
-                    accessibilityLabel={`Shift at ${s.site?.name}, ${shiftTime(s.start)} to ${shiftTime(s.end)}`}
+                    accessibilityLabel={`Shift at ${s.project?.name || s.site?.name || 'assigned work location'}, ${shiftTime(s.start)} to ${shiftTime(s.end)}`}
                     accessibilityRole="button"
                   >
                     <View style={styles.dateBadge}>
@@ -248,7 +248,7 @@ export default function Dashboard() {
                       <Text style={styles.dateBadgeDay}>{dayNumber(s.start)}</Text>
                     </View>
                     <View style={{ flex: 1 }}>
-                      <Text style={styles.shiftSite}>{s.site?.name}</Text>
+                      <Text style={styles.shiftSite}>{s.project?.name || s.site?.name}</Text>
                       <Text style={styles.shiftRole}>{s.role}</Text>
                       <Text style={styles.shiftTime}>{shiftTime(s.start)} – {shiftTime(s.end)}</Text>
                     </View>

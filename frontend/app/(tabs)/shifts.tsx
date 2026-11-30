@@ -146,7 +146,7 @@ export default function OpenShifts() {
                 <Text style={styles.itemTime}>{formatShiftTime(s.start)} – {formatShiftTime(s.end)}</Text>
                 <View style={styles.metaRow}>
                   <Ionicons name="business-outline" size={14} color={C.textSecondary} />
-                  <Text style={styles.itemSite}>{s.site?.name}</Text>
+                  <Text style={styles.itemSite}>{s.project?.name || s.site?.name}</Text>
                 </View>
                 <View style={styles.metaRow}>
                   <Ionicons name="shield-outline" size={14} color={C.textSecondary} />

@@ -17,8 +17,8 @@ describe('manager form API contracts', () => {
   });
 
   it('clears a scheduled project and omits an empty open-shift project', () => {
-    expect(shiftPayload({ site_id: 'site-1', project_id: '' }).project_id).toBeNull();
-    expect(openShiftPayload({ project_id: '', spots_available: 1 }).project_id).toBeUndefined();
+    expect(shiftPayload({ site_id: '', project_id: '' })).toMatchObject({ site_id: null, project_id: null });
+    expect(openShiftPayload({ site_id: '', project_id: '', spots_available: 1 })).toMatchObject({ site_id: undefined, project_id: undefined });
   });
 
   it('uses severity and omits an empty announcement target', () => {

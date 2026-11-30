@@ -331,7 +331,7 @@ function ShiftRow({ shift, bordered, onPress, dark }: { shift: any; bordered: bo
             </Text>
           </View>
         </View>
-        <Text style={[styles.shiftSite, dark && styles.shiftSiteDark]}>{shift.site?.name}</Text>
+        <Text style={[styles.shiftSite, dark && styles.shiftSiteDark]}>{shift.project?.name || shift.site?.name}</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2 }}>
           <Text style={[styles.shiftRole, dark && styles.shiftRoleDark]}>{shift.role}</Text>
           {shift.pay_rate && (

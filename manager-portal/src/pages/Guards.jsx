@@ -376,7 +376,7 @@ export default function Guards() {
                       {viewing.recent_shifts.map((s, i) => (
                         <div key={s.id || i} className="flex items-center gap-3 px-3 py-2.5 rounded-xl border border-gray-100 bg-gray-50/50">
                           <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium text-gray-900">{s.site?.name || 'Unknown site'}</p>
+                            <p className="text-sm font-medium text-gray-900">{s.project?.name || s.site?.name || 'Unknown assignment'}</p>
                             <p className="text-xs text-gray-500">{s.role || ''}</p>
                           </div>
                           <div className="text-right text-xs text-gray-500 flex-shrink-0">

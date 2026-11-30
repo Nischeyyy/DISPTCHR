@@ -88,7 +88,7 @@ export default function Timeclock() {
                         <p className="text-gray-900 text-sm font-medium">{e.user?.full_name || e.user_id || '—'}</p>
                         {e.manually_adjusted && <span className="text-xs text-orange-600 font-medium">Adjusted manually</span>}
                       </td>
-                      <td className="table-cell text-sm text-gray-600">{e.site?.name || '—'}</td>
+                      <td className="table-cell text-sm text-gray-600">{e.project?.name || e.site?.name || '—'}</td>
                       <td className="table-cell text-xs text-gray-600">{e.clock_in ? format(parseISO(e.clock_in), 'MMM d, HH:mm') : '—'}</td>
                       <td className="table-cell text-xs text-gray-600">{e.clock_out ? format(parseISO(e.clock_out), 'MMM d, HH:mm') : <span className="text-green-600 font-medium flex items-center gap-1"><div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"/> Active</span>}</td>
                       <td className="table-cell text-xs font-mono font-medium text-gray-900">{duration(e)}</td>

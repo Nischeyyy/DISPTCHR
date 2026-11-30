@@ -70,7 +70,7 @@ export default function Dashboard() {
                   </div>
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-medium text-gray-900 truncate">{entry.user?.full_name || entry.user_id}</p>
-                    <p className="text-xs text-gray-500 truncate">{entry.site?.name || 'Unknown site'}</p>
+                    <p className="text-xs text-gray-500 truncate">{entry.project?.name || entry.site?.name || 'Unknown assignment'}</p>
                   </div>
                   <div className="text-right flex-shrink-0">
                     <p className="text-xs text-gray-400">Since</p>

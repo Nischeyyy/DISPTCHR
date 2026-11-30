@@ -38,6 +38,7 @@ export default function OpenShifts() {
 
   async function handleSave(e) {
     e.preventDefault(); setSaving(true); setError('');
+    if (!form.site_id && !form.project_id) { setError('Select a permanent site or a temporary assignment.'); setSaving(false); return; }
     try {
       await api.createOpenShift(openShiftPayload(form));
       setModal(false); await load();
@@ -69,7 +70,7 @@ export default function OpenShifts() {
                 <div className="flex items-start justify-between">
                   <div>
                     <div className="flex items-center gap-2">
-                      <p className="font-semibold text-gray-900">{siteMap[s.site_id]?.name || s.site?.name || 'Unknown site'}</p>
+                      <p className="font-semibold text-gray-900">{projectMap[s.project_id]?.name || s.project?.name || siteMap[s.site_id]?.name || s.site?.name || 'Unknown assignment'}</p>
                       {s.urgent && <span className="badge bg-red-100 text-red-700 border border-red-200">URGENT</span>}
                     </div>
                     <p className="text-xs text-gray-500 uppercase tracking-widest mt-1 font-mono">{s.role}</p>
@@ -111,18 +112,19 @@ export default function OpenShifts() {
             {error && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
             <div className="grid grid-cols-2 gap-4">
               <div className="col-span-2">
-                <label className="label">Site</label>
-                <select className="input" value={form.site_id} onChange={e => setForm(p => ({ ...p, site_id: e.target.value, project_id: '' }))} required>
-                  <option value="">— Select site —</option>
+                <label className="label">Permanent Site <span className="font-normal text-gray-400">(optional)</span></label>
+                <select className="input" value={form.site_id} onChange={f('site_id')}>
+                  <option value="">— No permanent site —</option>
                   {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                 </select>
               </div>
               <div className="col-span-2">
-                <label className="label">Project <span className="font-normal text-gray-400">(optional)</span></label>
-                <select className="input" value={form.project_id} onChange={f('project_id')} disabled={!form.site_id}>
-                  <option value="">— No project —</option>
-                  {projects.filter(p => p.site_id === form.site_id).map(p => <option key={p.id} value={p.id}>{p.name}{p.code ? ` · ${p.code}` : ''}</option>)}
+                <label className="label">Temporary Assignment <span className="font-normal text-gray-400">(optional)</span></label>
+                <select className="input" value={form.project_id} onChange={e => { const project = projects.find(p => p.id === e.target.value); setForm(p => ({ ...p, project_id: e.target.value, site_id: project?.site_id || p.site_id })); }}>
+                  <option value="">— No temporary assignment —</option>
+                  {projects.map(p => <option key={p.id} value={p.id}>{p.name}{p.code ? ` · ${p.code}` : ''} · {p.start_date || 'date pending'}</option>)}
                 </select>
+                <p className="mt-1 text-xs text-gray-400">Choose at least one work location.</p>
               </div>
               <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>
               <div><label className="label">End</label><input type="datetime-local" className="input" value={form.end} onChange={f('end')} required /></div>

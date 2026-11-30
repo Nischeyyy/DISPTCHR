@@ -20,6 +20,7 @@ type AssignedShift = {
   status: string;
   role?: string;
   site?: { name?: string };
+  project?: { name?: string };
 };
 
 export default function TimeClock() {
@@ -251,7 +252,7 @@ export default function TimeClock() {
             <View style={styles.shiftCard}>
               <Ionicons name="business-outline" size={20} color={theme.colors.text} />
               <View style={{ flex: 1 }}>
-                <Text style={styles.shiftSite}>{assignedShift.site?.name || "Assigned work site"}</Text>
+                <Text style={styles.shiftSite}>{assignedShift.project?.name || assignedShift.site?.name || "Assigned work location"}</Text>
                 <Text style={styles.shiftMeta}>
                   {assignedShift.role ? `${assignedShift.role} · ` : ""}{formatShiftTime(assignedShift.start)} – {formatShiftTime(assignedShift.end)}
                 </Text>

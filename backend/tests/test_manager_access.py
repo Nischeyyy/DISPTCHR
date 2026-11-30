@@ -14,6 +14,7 @@ from server import (
     manager_assignment_filter,
     normalize_manager_permissions,
     required_manager_permission,
+    valid_site_attachment_signature,
     validate_shift_interval,
 )
 
@@ -74,11 +75,22 @@ def test_control_site_and_project_contracts_preserve_manager_assignments():
         assignment_scope="selected", manager_ids=["manager-1"],
     )
     project = ControlProjectCreateIn(
-        site_id="site-1", name="Main Gate", assignment_scope="all", manager_ids=["manager-1"],
+        site_id=None, name="Festival Detail", assignment_type="one_time", status="planned",
+        start_date="2026-12-05", end_date="2026-12-05", address="100 Event Way",
+        latitude=43.7, longitude=-79.4, assignment_scope="all", manager_ids=["manager-1"],
     )
     assert site.assignment_scope == "selected"
     assert site.manager_ids == ["manager-1"]
     assert project.assignment_scope == "all"
+    assert project.site_id is None
+    assert project.assignment_type == "one_time"
+
+
+def test_site_attachment_signatures_reject_spoofed_files():
+    assert valid_site_attachment_signature("application/pdf", b"%PDF-1.7")
+    assert valid_site_attachment_signature("image/png", b"\x89PNG\r\n\x1a\nrest")
+    assert valid_site_attachment_signature("image/jpeg", b"\xff\xd8\xffrest")
+    assert not valid_site_attachment_signature("application/pdf", b"not a pdf")
 
 
 def test_shift_interval_rejects_invalid_or_reversed_values():
