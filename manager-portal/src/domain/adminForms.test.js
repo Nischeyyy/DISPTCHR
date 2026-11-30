@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { announcementPayload, openShiftPayload, sitePayload } from './adminForms.js';
+import { announcementPayload, openShiftPayload, shiftPayload, sitePayload } from './adminForms.js';
 
 describe('manager form API contracts', () => {
   it('maps site geofence fields to the backend contract', () => {
@@ -10,9 +10,15 @@ describe('manager form API contracts', () => {
   });
 
   it('preserves the backend open-shift capacity field', () => {
-    const payload = openShiftPayload({ pay_rate: '27.50', spots_available: '3', urgent: true });
+    const payload = openShiftPayload({ project_id: 'project-1', pay_rate: '27.50', spots_available: '3', urgent: true });
     expect(payload).toMatchObject({ pay_rate: 27.5, spots_available: 3, urgent: true });
+    expect(payload.project_id).toBe('project-1');
     expect(payload).not.toHaveProperty('slots');
+  });
+
+  it('clears a scheduled project and omits an empty open-shift project', () => {
+    expect(shiftPayload({ site_id: 'site-1', project_id: '' }).project_id).toBeNull();
+    expect(openShiftPayload({ project_id: '', spots_available: 1 }).project_id).toBeUndefined();
   });
 
   it('uses severity and omits an empty announcement target', () => {

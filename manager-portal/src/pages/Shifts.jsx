@@ -8,13 +8,15 @@ import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
 import { Calendar, Plus, Trash2, Edit2, Search } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
+import { shiftPayload } from '../domain/adminForms.js';
 
-const EMPTY = { user_id: '', site_id: '', start: '', end: '', role: 'Security Guard', status: 'scheduled', notes: '' };
+const EMPTY = { user_id: '', site_id: '', project_id: '', start: '', end: '', role: 'Security Guard', status: 'scheduled', notes: '' };
 
 export default function Shifts() {
   const [shifts, setShifts] = useState([]);
   const [guards, setGuards] = useState([]);
   const [sites, setSites] = useState([]);
+  const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState(null);
@@ -30,6 +32,7 @@ export default function Shifts() {
       setShifts(sd.shifts || []);
       setGuards(options.guards || []);
       setSites(options.sites || []);
+      setProjects(options.projects || []);
       setLoadError('');
     } catch (reason) {
       setLoadError(reason.message || 'Unable to load shifts.');
@@ -40,14 +43,15 @@ export default function Shifts() {
 
   function openCreate() { setForm(EMPTY); setEditing(null); setError(''); setModal(true); }
   function openEdit(s) {
-    setForm({ user_id: s.user_id || '', site_id: s.site_id || '', start: s.start ? s.start.slice(0,16) : '', end: s.end ? s.end.slice(0,16) : '', role: s.role || 'Security Guard', status: s.status || 'scheduled', notes: s.notes || '' });
+    setForm({ user_id: s.user_id || '', site_id: s.site_id || '', project_id: s.project_id || '', start: s.start ? s.start.slice(0,16) : '', end: s.end ? s.end.slice(0,16) : '', role: s.role || 'Security Guard', status: s.status || 'scheduled', notes: s.notes || '' });
     setEditing(s); setError(''); setModal(true);
   }
 
   async function handleSave(e) {
     e.preventDefault(); setSaving(true); setError('');
     try {
-      editing ? await api.updateShift(editing.id, form) : await api.createShift(form);
+      const payload = shiftPayload(form);
+      editing ? await api.updateShift(editing.id, payload) : await api.createShift(payload);
       setModal(false); await load();
     } catch (err) { setError(err.message); } finally { setSaving(false); }
   }
@@ -59,13 +63,15 @@ export default function Shifts() {
 
   const guardMap = Object.fromEntries(guards.map(g => [g.id, g]));
   const siteMap  = Object.fromEntries(sites.map(s => [s.id, s]));
+  const projectMap = Object.fromEntries(projects.map(p => [p.id, p]));
   const f = (k) => (e) => setForm(p => ({ ...p, [k]: e.target.value }));
 
   const filtered = shifts.filter(s => {
     const g = guardMap[s.user_id];
     const st = siteMap[s.site_id];
     const q = search.toLowerCase();
-    return !search || (g?.full_name?.toLowerCase().includes(q) || st?.name?.toLowerCase().includes(q));
+    const project = projectMap[s.project_id];
+    return !search || (g?.full_name?.toLowerCase().includes(q) || st?.name?.toLowerCase().includes(q) || project?.name?.toLowerCase().includes(q));
   });
 
   return (
@@ -86,7 +92,7 @@ export default function Shifts() {
             <div className="overflow-x-auto">
               <table className="w-full">
                 <thead className="bg-gray-50 border-b border-gray-100">
-                  <tr>{['Guard', 'Site', 'Start', 'End', 'Role', 'Status', ''].map(h => <th key={h} className="table-head">{h}</th>)}</tr>
+                  <tr>{['Guard', 'Site', 'Project', 'Start', 'End', 'Role', 'Status', ''].map(h => <th key={h} className="table-head">{h}</th>)}</tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {filtered.map(s => (
@@ -103,6 +109,7 @@ export default function Shifts() {
                         </div>
                       </td>
                       <td className="table-cell text-sm text-gray-900 font-medium">{siteMap[s.site_id]?.name || '—'}</td>
+                      <td className="table-cell text-sm text-gray-600">{projectMap[s.project_id]?.name || s.project?.name || '—'}</td>
                       <td className="table-cell text-xs text-gray-600">{s.start ? format(parseISO(s.start), 'MMM d, HH:mm') : '—'}</td>
                       <td className="table-cell text-xs text-gray-600">{s.end ? format(parseISO(s.end), 'MMM d, HH:mm') : '—'}</td>
                       <td className="table-cell text-xs text-gray-500 uppercase tracking-wide">{s.role}</td>
@@ -136,9 +143,16 @@ export default function Shifts() {
               </div>
               <div className="col-span-2">
                 <label className="label">Site</label>
-                <select className="input" value={form.site_id} onChange={f('site_id')}>
+                <select className="input" value={form.site_id} onChange={e => setForm(p => ({ ...p, site_id: e.target.value, project_id: '' }))} required>
                   <option value="">— Select site —</option>
                   {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+              </div>
+              <div className="col-span-2">
+                <label className="label">Project <span className="font-normal text-gray-400">(optional)</span></label>
+                <select className="input" value={form.project_id} onChange={f('project_id')} disabled={!form.site_id}>
+                  <option value="">— No project —</option>
+                  {projects.filter(p => p.site_id === form.site_id).map(p => <option key={p.id} value={p.id}>{p.name}{p.code ? ` · ${p.code}` : ''}</option>)}
                 </select>
               </div>
               <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>

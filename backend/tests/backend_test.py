@@ -168,7 +168,8 @@ def bootstrap_disposable_environment(session):
         headers=control_headers, json={"new_password": SECOND_GUARD_PASSWORD},
     ), 200)
     site = expect(session.post(
-        f"{BASE_URL}/api/admin/sites",
+        f"{BASE_URL}/api/control/sites",
+        headers=control_headers,
         json={
             "name": "E2E Test Site",
             "address": "100 Test Street, Toronto, ON",
@@ -178,6 +179,22 @@ def bootstrap_disposable_environment(session):
             "supervisor_phone": "+14165550101",
             "instructions": "Disposable automated test assignment.",
             "geofence_radius_m": 200,
+            "assignment_scope": "selected",
+            "manager_ids": [manager["id"]],
+            "active": True,
+        },
+    ), 201)
+    project = expect(session.post(
+        f"{BASE_URL}/api/control/projects",
+        headers=control_headers,
+        json={
+            "site_id": site["id"],
+            "name": "E2E Main Gate",
+            "code": "E2E-GATE",
+            "instructions": "Disposable automated project.",
+            "assignment_scope": "selected",
+            "manager_ids": [manager["id"]],
+            "active": True,
         },
     ), 201)
 
@@ -187,6 +204,7 @@ def bootstrap_disposable_environment(session):
         json={
             "user_id": guard["id"],
             "site_id": site["id"],
+            "project_id": project["id"],
             "start": (now - timedelta(minutes=30)).isoformat(),
             "end": (now + timedelta(hours=7, minutes=30)).isoformat(),
             "role": "Security Guard",
@@ -198,6 +216,7 @@ def bootstrap_disposable_environment(session):
         json={
             "user_id": guard["id"],
             "site_id": site["id"],
+            "project_id": project["id"],
             "start": (now + timedelta(days=2)).isoformat(),
             "end": (now + timedelta(days=2, hours=8)).isoformat(),
             "role": "Swap Coverage",
@@ -209,6 +228,7 @@ def bootstrap_disposable_environment(session):
         f"{BASE_URL}/api/admin/open-shifts",
         json={
             "site_id": site["id"],
+            "project_id": project["id"],
             "start": (now + timedelta(days=1)).isoformat(),
             "end": (now + timedelta(days=1, hours=8)).isoformat(),
             "role": "Patrol",

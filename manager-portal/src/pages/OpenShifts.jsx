@@ -8,11 +8,12 @@ import { Briefcase, Plus, Trash2, Users } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { openShiftPayload } from '../domain/adminForms.js';
 
-const EMPTY = { site_id: '', start: '', end: '', role: 'Security Guard', pay_rate: '', spots_available: 1, urgent: false };
+const EMPTY = { site_id: '', project_id: '', start: '', end: '', role: 'Security Guard', pay_rate: '', spots_available: 1, urgent: false };
 
 export default function OpenShifts() {
   const [shifts, setShifts] = useState([]);
   const [sites, setSites] = useState([]);
+  const [projects, setProjects] = useState([]);
   const [guards, setGuards] = useState([]);
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState(false);
@@ -26,6 +27,7 @@ export default function OpenShifts() {
       const [sd, options] = await Promise.all([api.openShifts(), api.schedulingOptions()]);
       setShifts(sd.shifts || []);
       setSites(options.sites || []);
+      setProjects(options.projects || []);
       setGuards(options.guards || []);
       setLoadError('');
     } catch (reason) {
@@ -48,6 +50,7 @@ export default function OpenShifts() {
   }
 
   const siteMap = Object.fromEntries(sites.map(s => [s.id, s]));
+  const projectMap = Object.fromEntries(projects.map(p => [p.id, p]));
   const guardMap = Object.fromEntries(guards.map(g => [g.id, g]));
   const f = (k) => (e) => setForm(p => ({ ...p, [k]: e.target.value }));
 
@@ -70,6 +73,7 @@ export default function OpenShifts() {
                       {s.urgent && <span className="badge bg-red-100 text-red-700 border border-red-200">URGENT</span>}
                     </div>
                     <p className="text-xs text-gray-500 uppercase tracking-widest mt-1 font-mono">{s.role}</p>
+                    {(projectMap[s.project_id]?.name || s.project?.name) && <p className="text-xs text-blue-600 mt-1">{projectMap[s.project_id]?.name || s.project?.name}</p>}
                   </div>
                   <button onClick={() => handleDelete(s.id)} className="text-gray-400 hover:text-red-500 p-1 rounded transition-colors bg-gray-50 hover:bg-red-50"><Trash2 size={16} /></button>
                 </div>
@@ -108,9 +112,16 @@ export default function OpenShifts() {
             <div className="grid grid-cols-2 gap-4">
               <div className="col-span-2">
                 <label className="label">Site</label>
-                <select className="input" value={form.site_id} onChange={f('site_id')} required>
+                <select className="input" value={form.site_id} onChange={e => setForm(p => ({ ...p, site_id: e.target.value, project_id: '' }))} required>
                   <option value="">— Select site —</option>
                   {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+              </div>
+              <div className="col-span-2">
+                <label className="label">Project <span className="font-normal text-gray-400">(optional)</span></label>
+                <select className="input" value={form.project_id} onChange={f('project_id')} disabled={!form.site_id}>
+                  <option value="">— No project —</option>
+                  {projects.filter(p => p.site_id === form.site_id).map(p => <option key={p.id} value={p.id}>{p.name}{p.code ? ` · ${p.code}` : ''}</option>)}
                 </select>
               </div>
               <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>

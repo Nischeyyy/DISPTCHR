@@ -8,7 +8,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from server import (
     MANAGER_PERMISSION_KEYS,
+    ControlProjectCreateIn,
+    ControlSiteCreateIn,
     enforce_manager_permission,
+    manager_assignment_filter,
     normalize_manager_permissions,
     required_manager_permission,
     validate_shift_interval,
@@ -54,6 +57,28 @@ def test_unknown_permissions_are_removed():
 
 def test_employee_is_not_subject_to_manager_permission_helper():
     enforce_manager_permission({"role": "employee"}, "dashboard.view")
+
+
+def test_manager_assignment_filter_includes_all_legacy_and_selected_records():
+    assert manager_assignment_filter("manager-1") == {"$or": [
+        {"assignment_scope": "all"},
+        {"assignment_scope": {"$exists": False}},
+        {"manager_ids": "manager-1"},
+    ]}
+
+
+def test_control_site_and_project_contracts_preserve_manager_assignments():
+    site = ControlSiteCreateIn(
+        name="North Campus", address="10 Main Street", latitude=43.65, longitude=-79.38,
+        supervisor="A. Manager", supervisor_phone="416-555-0100",
+        assignment_scope="selected", manager_ids=["manager-1"],
+    )
+    project = ControlProjectCreateIn(
+        site_id="site-1", name="Main Gate", assignment_scope="all", manager_ids=["manager-1"],
+    )
+    assert site.assignment_scope == "selected"
+    assert site.manager_ids == ["manager-1"]
+    assert project.assignment_scope == "all"
 
 
 def test_shift_interval_rejects_invalid_or_reversed_values():

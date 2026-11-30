@@ -12,9 +12,14 @@ export function sitePayload(form) {
 export function openShiftPayload(form) {
   return {
     ...form,
+    project_id: form.project_id || undefined,
     pay_rate: form.pay_rate ? Number(form.pay_rate) : undefined,
     spots_available: Number(form.spots_available),
   };
+}
+
+export function shiftPayload(form) {
+  return { ...form, project_id: form.project_id || null };
 }
 
 export function announcementPayload(form) {
