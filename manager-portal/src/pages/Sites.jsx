@@ -13,6 +13,10 @@ function Attachments({ items = [] }) {
   </div>;
 }
 
+function addressText(record) {
+  return [record.address, record.city, record.province, record.postal_code].filter(Boolean).join(', ');
+}
+
 export default function Sites() {
   const [sites, setSites] = useState([]);
   const [projects, setProjects] = useState([]);
@@ -42,7 +46,7 @@ export default function Sites() {
         <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-gray-500">Permanent sites</h2>
         {!sites.length ? <p className="text-sm text-gray-400">No permanent sites assigned.</p> : <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">{sites.map(site => <div key={site.id} className="card flex flex-col gap-4 hover:border-gray-300 transition-colors">
           <div className="flex items-start gap-3"><div className="w-10 h-10 rounded-lg bg-gray-50 border border-gray-100 flex items-center justify-center flex-shrink-0 text-gray-400"><Building size={20} /></div><div><p className="font-semibold text-gray-900 leading-tight">{site.name}</p>{site.client_name && <p className="text-xs text-gray-500 mt-0.5">{site.client_name}</p>}</div></div>
-          <div className="text-sm text-gray-600 space-y-1.5">{site.address && <div className="flex items-start gap-2"><MapPin size={14} className="text-gray-400 mt-0.5 flex-shrink-0" /><p>{site.address}{site.city ? `, ${site.city}` : ''}</p></div>}{site.supervisor && <p className="text-xs text-gray-500 pl-6">Supervisor: {site.supervisor}{site.supervisor_phone ? ` · ${site.supervisor_phone}` : ''}</p>}</div>
+          <div className="text-sm text-gray-600 space-y-1.5">{site.address && <div className="flex items-start gap-2"><MapPin size={14} className="text-gray-400 mt-0.5 flex-shrink-0" /><p>{addressText(site)}</p></div>}{site.supervisor && <p className="text-xs text-gray-500 pl-6">Supervisor: {site.supervisor}{site.supervisor_phone ? ` · ${site.supervisor_phone}` : ''}</p>}</div>
           {site.instructions && <p className="text-xs text-gray-500 italic line-clamp-2">{site.instructions}</p>}
           <Attachments items={site.attachments} />
         </div>)}</div>}
@@ -52,7 +56,7 @@ export default function Sites() {
         <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-gray-500">Temporary & one-time assignments</h2>
         {!projects.length ? <p className="text-sm text-gray-400">No temporary assignments assigned.</p> : <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">{projects.map(project => <div key={project.id} className="card flex flex-col gap-4 hover:border-gray-300 transition-colors">
           <div className="flex items-start justify-between gap-3"><div className="flex items-start gap-3"><div className="w-10 h-10 rounded-lg bg-amber-50 border border-amber-100 flex items-center justify-center flex-shrink-0 text-amber-600"><CalendarRange size={20} /></div><div><p className="font-semibold text-gray-900 leading-tight">{project.name}</p><p className="text-xs text-gray-500 mt-0.5">{project.client_name || assignmentType(project.assignment_type)}{project.code ? ` · ${project.code}` : ''}</p></div></div><span className="badge bg-gray-100 text-gray-600">{project.status || 'planned'}</span></div>
-          <div className="text-sm text-gray-600 space-y-1.5"><div className="flex items-start gap-2"><CalendarRange size={14} className="text-gray-400 mt-0.5" /><p>{project.start_date || 'Date pending'}{project.end_date && project.end_date !== project.start_date ? ` – ${project.end_date}` : ''}</p></div><div className="flex items-start gap-2"><MapPin size={14} className="text-gray-400 mt-0.5" /><p>{project.location_name ? `${project.location_name} · ` : ''}{project.address}{project.city ? `, ${project.city}` : ''}</p></div>{project.contact_name && <p className="text-xs text-gray-500 pl-6">Contact: {project.contact_name}{project.contact_phone ? ` · ${project.contact_phone}` : ''}</p>}</div>
+          <div className="text-sm text-gray-600 space-y-1.5"><div className="flex items-start gap-2"><CalendarRange size={14} className="text-gray-400 mt-0.5" /><p>{project.start_date || 'Date pending'}{project.end_date && project.end_date !== project.start_date ? ` – ${project.end_date}` : ''}</p></div><div className="flex items-start gap-2"><MapPin size={14} className="text-gray-400 mt-0.5" /><p>{project.location_name ? `${project.location_name} · ` : ''}{addressText(project)}</p></div>{project.contact_name && <p className="text-xs text-gray-500 pl-6">Contact: {project.contact_name}{project.contact_phone ? ` · ${project.contact_phone}` : ''}</p>}</div>
           {project.instructions && <p className="text-xs text-gray-500 italic line-clamp-2">{project.instructions}</p>}
           <Attachments items={project.attachments} />
         </div>)}</div>}

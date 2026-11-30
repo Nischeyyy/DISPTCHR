@@ -71,12 +71,14 @@ def test_manager_assignment_filter_includes_all_legacy_and_selected_records():
 def test_control_site_and_project_contracts_preserve_manager_assignments():
     site = ControlSiteCreateIn(
         name="North Campus", address="10 Main Street", latitude=43.65, longitude=-79.38,
+        place_id="ChIJ-site-test", province="ON", postal_code="M5V 1A1", country="CA",
         supervisor="A. Manager", supervisor_phone="416-555-0100",
         assignment_scope="selected", manager_ids=["manager-1"],
     )
     project = ControlProjectCreateIn(
         site_id=None, name="Festival Detail", assignment_type="one_time", status="planned",
         start_date="2026-12-05", end_date="2026-12-05", address="100 Event Way",
+        place_id="ChIJ-project-test", province="ON", postal_code="M5V 2B2", country="CA",
         latitude=43.7, longitude=-79.4, assignment_scope="all", manager_ids=["manager-1"],
     )
     assert site.assignment_scope == "selected"
@@ -84,6 +86,7 @@ def test_control_site_and_project_contracts_preserve_manager_assignments():
     assert project.assignment_scope == "all"
     assert project.site_id is None
     assert project.assignment_type == "one_time"
+    assert project.place_id == "ChIJ-project-test"
 
 
 def test_site_attachment_signatures_reject_spoofed_files():
