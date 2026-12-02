@@ -123,3 +123,4 @@ jobs:
       - run: docker build --tag disptchr-api:ci backend
       - run: docker build --tag disptchr-manager:ci manager-portal
       - run: docker build --tag disptchr-edge:ci deploy/edge
+      - run: docker build --tag disptchr-northflank:ci --file Dockerfile.northflank .
