@@ -1,5 +1,5 @@
 import React, { useCallback, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, TextInput, KeyboardAvoidingView, Platform } from "react-native";
+import { Image, View, Text, StyleSheet, ScrollView, Pressable, TextInput, KeyboardAvoidingView, Platform } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
@@ -27,7 +27,7 @@ export default function Incidents() {
   const [severity, setSeverity] = useState("medium");
   const [witnessName, setWitnessName] = useState("");
   const [witnessPhone, setWitnessPhone] = useState("");
-  const [photos, setPhotos] = useState<string[]>([]);
+  const [photos, setPhotos] = useState<{ uri: string; base64: string }[]>([]);
   const [attested, setAttested] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [items, setItems] = useState<any[]>([]);
@@ -47,10 +47,18 @@ export default function Incidents() {
   useFocusEffect(useCallback(() => { loadHistory(); }, [loadHistory]));
 
   const pickPhoto = async () => {
-    const p = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!p.granted) return;
-    const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.4, base64: true });
-    if (!r.canceled && r.assets[0].base64) setPhotos((prev) => [...prev, r.assets[0].base64!]);
+    setError(null);
+    try {
+      const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.4, base64: true });
+      if (r.canceled) return;
+      const { uri, base64 } = r.assets[0];
+      if (!base64) { setError("Could not read this photo. Choose another image."); return; }
+      if (base64.length > 500_000) { setError("This photo is too large. Choose a smaller image (up to 375 KB)."); return; }
+      setPhotos(prev => [...prev, { uri, base64 }].slice(0, 5));
+      setAttested(false);
+    } catch (reason) {
+      setError(errorMessage(reason, "Unable to open the photo library."));
+    }
   };
 
   const submit = async () => {
@@ -62,7 +70,7 @@ export default function Incidents() {
       await api("/incidents", { method: "POST", body: {
         type, description: description.trim(), severity,
         witness_name: witnessName || undefined, witness_contact: witnessPhone || undefined,
-        photos, attested: true,
+        photos: photos.map(photo => photo.base64), attested: true,
       } });
       hapticSuccess();
       setToast("Report submitted");
@@ -126,16 +134,21 @@ export default function Incidents() {
             <TextInput testID="witness-name" value={witnessName} onChangeText={setWitnessName} placeholder="Name" placeholderTextColor={theme.colors.textTertiary} style={styles.input} />
             <TextInput testID="witness-phone" value={witnessPhone} onChangeText={setWitnessPhone} placeholder="Phone" placeholderTextColor={theme.colors.textTertiary} keyboardType="phone-pad" style={styles.input} />
 
-            <Text style={styles.label}>Photos ({photos.length})</Text>
+            <Text style={styles.label}>Photos ({photos.length}/5)</Text>
             <View style={styles.photoRow}>
-              {photos.map((_, i) => (
+              {photos.map((photo, i) => (
                 <View key={i} testID={`photo-${i}`} style={styles.photoThumb}>
-                  <Ionicons name="image" size={22} color={theme.colors.textSecondary} />
+                  <Image source={{ uri: photo.uri }} style={styles.photoThumb} accessibilityLabel={`Photo ${i + 1}`} />
+                  <Pressable accessibilityRole="button" accessibilityLabel={`Remove photo ${i + 1}`} hitSlop={6}
+                    disabled={submitting} style={{ position: "absolute", top: 0, right: 0, backgroundColor: theme.colors.card }}
+                    onPress={() => { setPhotos(prev => prev.filter((_, index) => index !== i)); setAttested(false); }}>
+                    <Ionicons name="close" size={22} color={theme.colors.text} />
+                  </Pressable>
                 </View>
               ))}
-              <Pressable testID="add-photo-btn" onPress={pickPhoto} style={styles.addPhoto} accessibilityLabel="Add photo" accessibilityRole="button">
+              {photos.length < 5 && <Pressable testID="add-photo-btn" disabled={submitting} onPress={pickPhoto} style={styles.addPhoto} accessibilityLabel="Add photo" accessibilityRole="button">
                 <Ionicons name="add" size={22} color={theme.colors.textSecondary} />
-              </Pressable>
+              </Pressable>}
             </View>
 
             <Text style={styles.label}>Certification</Text>

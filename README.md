@@ -37,7 +37,9 @@ When local MongoDB is selected, its WiredTiger data defaults to a stable folder 
 - readiness checks cover MongoDB, Redis, private object storage, ClamAV and the notification-worker heartbeat; metrics require a bearer token.
 
 Before the first production release that contains private media storage, run
-`python backend/migrate_inline_media.py` once from a deployment shell. The resumable migration scans legacy MongoDB base64 selfies and incident photos, writes them to the configured private object store, and removes the inline copies only after the database update succeeds. An exit code of `2` means invalid legacy images still require manual review.
+`python backend/migrate_inline_media.py` from a deployment shell. The migration scans legacy selfies and incident photos and verifies each stored object by reading it back and checking the digest. It replaces the inline data atomically only if the original fields still match. Exit code `2` indicates invalid, conflicting or concurrently modified records. Review the retained originals and rerun. After an ambiguous write timeout, verify database references before removing any orphaned objects.
+
+The API creates a unique index on active time entries per guard. Before upgrading an existing database, check for duplicate open entries with `db.timeclock.aggregate([{ $match: { clock_out: null } }, { $group: { _id: "$user_id", count: { $sum: 1 } } }, { $match: { count: { $gt: 1 } } }])`. Resolve any duplicates against the actual shift history before rollout. The index cannot be built while duplicates exist.
 
 ## Verification
 

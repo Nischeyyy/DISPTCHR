@@ -766,6 +766,7 @@ class SOSIn(BaseModel):
 
 class IncidentStatusIn(BaseModel):
     status: str = Field(max_length=30)
+    expected_revision: Optional[int] = Field(default=None, ge=0)
     note: Optional[str] = Field(default=None, max_length=2000)
     assigned_to: Optional[str] = Field(default=None, max_length=100)
 
@@ -1024,6 +1025,11 @@ async def ensure_indexes():
     await db.announcements.create_index("id", unique=True)
     await db.incidents.create_index("id", unique=True)
     await db.timeclock.create_index("id", unique=True)
+    # Enforce this across workers even if both requests passed the initial read.
+    await db.timeclock.create_index(
+        "user_id", name="one_active_clock_per_guard", unique=True,
+        partialFilterExpression={"clock_out": None},
+    )
     await db.payroll.create_index("id", unique=True)
     await db.payroll.create_index("period_key", unique=True, sparse=True)
     await db.push_tokens.create_index([("user_id", 1), ("device_token", 1)], unique=True)
@@ -2078,11 +2084,20 @@ async def store_private_image(prefix: str, contents: bytes) -> dict:
     }
 
 
+async def read_private_image(media: dict) -> bytes:
+    contents, _ = await storage.get(media["storage_key"])
+    if (len(contents) != media["byte_size"]
+            or hashlib.sha256(contents).hexdigest() != media["sha256"]
+            or image_media_type(contents)[0] != media["content_type"]):
+        raise HTTPException(503, "Image failed integrity verification")
+    return contents
+
+
 async def private_media_response(media: dict, download_name: str) -> Response:
-    contents, stored_content_type = await storage.get(media["storage_key"])
+    contents = await read_private_image(media)
     return Response(
         content=contents,
-        media_type=stored_content_type or media["content_type"],
+        media_type=media["content_type"],
         headers={
             "Content-Disposition": f"inline; filename*=UTF-8''{quote(download_name)}",
             "Cache-Control": "private, no-store",
@@ -2163,9 +2178,9 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
     }
     try:
         await db.timeclock.insert_one(entry)
-    except Exception:
+    except DuplicateKeyError as exc:
         await storage.delete(selfie_media["storage_key"])
-        raise
+        raise HTTPException(409, "Already clocked in. Refresh your timeclock.") from exc
     entry.pop("selfie_in_media", None)
     entry.pop("_id", None)
     return {"entry": entry, "geofence_ok": geofence_ok, "distance_m": distance_m, "late_clock_in": late_clock_in}
@@ -2176,42 +2191,46 @@ async def clock_out(body: ClockOutIn, user=Depends(get_current_user)):
     active = await db.timeclock.find_one({"user_id": user["id"], "clock_out": None})
     if not active:
         raise HTTPException(400, "Not currently clocked in")
-    selfie_out_media = None
+    selfie_bytes = None
     if body.selfie_base64:
         selfie_bytes = decode_image_base64(body.selfie_base64)
         if selfie_bytes is None:
             raise HTTPException(400, "A valid JPEG, PNG, WebP, or HEIC selfie is required")
         await scan_upload_or_reject("clock-out-selfie", selfie_bytes)
-        selfie_out_media = await store_private_image(
-            f"timeclock/{active['id']}/clock-out", selfie_bytes,
-        )
     clock_out_dt = now_utc()
-    clock_in_dt = datetime.fromisoformat(active["clock_in"].replace("Z", "+00:00"))
+    clock_in_dt = parse_datetime_utc(active["clock_in"])
+    if clock_in_dt >= clock_out_dt:
+        raise HTTPException(409, "Clock-in is in the future. Ask a manager to correct the entry.")
     total_seconds = (clock_out_dt - clock_in_dt).total_seconds()
     # Subtract break minutes
     break_seconds = 0
-    for br in active.get("breaks", []):
-        if br.get("end"):
-            b_start = datetime.fromisoformat(br["start"].replace("Z", "+00:00"))
-            b_end = datetime.fromisoformat(br["end"].replace("Z", "+00:00"))
-            break_seconds += (b_end - b_start).total_seconds()
+    breaks = active.get("breaks", [])
+    for br in breaks:
+        if not br.get("end"):
+            br["end"] = iso(clock_out_dt)
+        b_start = parse_datetime_utc(br["start"])
+        b_end = parse_datetime_utc(br["end"])
+        break_seconds += max(0, (b_end - b_start).total_seconds())
     hours = round(max(0, total_seconds - break_seconds) / 3600, 2)
     update = {
         "clock_out": iso(clock_out_dt),
         "clock_out_lat": body.latitude,
         "clock_out_lng": body.longitude,
+        "breaks": breaks,
         "hours_worked": hours,
     }
-    if selfie_out_media:
-        update["selfie_out_media"] = selfie_out_media
-    try:
-        result = await db.timeclock.update_one({"id": active["id"]}, {"$set": update})
-        if result.matched_count == 0:
-            raise RuntimeError("The active timeclock entry disappeared during clock-out")
-    except Exception:
-        if selfie_out_media:
-            await storage.delete(selfie_out_media["storage_key"])
-        raise
+    if selfie_bytes:
+        update["selfie_out_media"] = await store_private_image(
+            f"timeclock/{active['id']}/clock-out", selfie_bytes,
+        )
+    result = await db.timeclock.update_one(
+        {"id": active["id"], "clock_out": None, "revision": active.get("revision")},
+        {"$set": update, "$inc": {"revision": 1}},
+    )
+    if not result.matched_count:
+        if selfie_bytes:
+            await storage.delete(update["selfie_out_media"]["storage_key"])
+        raise HTTPException(409, "Time entry changed. Refresh your timeclock.")
     # Auto-complete the associated shift
     if active.get("shift_id"):
         await db.shifts.update_one(
@@ -2237,7 +2256,12 @@ async def break_action(body: BreakIn, user=Depends(get_current_user)):
         breaks[-1]["end"] = iso(now_utc())
     else:
         raise HTTPException(400, "Invalid action")
-    await db.timeclock.update_one({"id": active["id"]}, {"$set": {"breaks": breaks}})
+    result = await db.timeclock.update_one(
+        {"id": active["id"], "clock_out": None, "revision": active.get("revision")},
+        {"$set": {"breaks": breaks}, "$inc": {"revision": 1}},
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "Time entry changed. Refresh your timeclock.")
     return {"breaks": breaks}
 
 
@@ -2372,7 +2396,7 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
     }
     try:
         await db.incidents.insert_one(inc)
-    except Exception:
+    except DuplicateKeyError:
         await asyncio.gather(
             *(storage.delete(photo["storage_key"]) for photo in stored_photos),
             return_exceptions=True,
@@ -2387,7 +2411,7 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
 async def list_incidents(user=Depends(get_current_user)):
     items = await db.incidents.find(
         {"user_id": user["id"]},
-        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0, "review_notes": 0},
     ).sort("created_at", -1).to_list(50)
     return {"incidents": items}
 
@@ -3303,7 +3327,7 @@ class AdminCreateAnnouncementIn(BaseModel):
 
 class AdminUpdateIncidentIn(BaseModel):
     status: str
-    notes: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=2000)
 
 
 class DeductionItem(BaseModel):
@@ -3352,6 +3376,7 @@ class AdminUpdatePayrollIn(BaseModel):
 
 
 class AdminUpdateTimeclockIn(BaseModel):
+    expected_revision: Optional[int] = Field(default=None, ge=0)
     clock_in: Optional[str] = Field(default=None, max_length=50)
     clock_out: Optional[str] = Field(default=None, max_length=50)
     hours_worked: Optional[float] = Field(default=None, ge=0, le=24)
@@ -3385,26 +3410,27 @@ async def admin_dashboard(admin=Depends(require_admin)):
     })
     active_clocked = await db.timeclock.count_documents({"$and": [assignment_filter, {"clock_out": None}]})
     open_incidents = await db.incidents.count_documents({
-        "$and": [unassigned_incident_filter, {"status": "submitted"}],
+        "$and": [unassigned_incident_filter, {"status": {"$in": ["submitted", "open", "under_review", "escalated"]}}],
     })
     pending_payroll = await db.payroll.count_documents({
         "user_id": {"$in": assigned_guard_ids}, "status": {"$in": ["submitted", "under_review"]},
     })
     recent_incidents = await db.incidents.find(
         unassigned_incident_filter,
-        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+        {"_id": 0, "id": 1, "title": 1, "type": 1, "created_at": 1, "status": 1},
     ).sort("created_at", -1).to_list(5)
     active_entries = await db.timeclock.find(
         {"$and": [assignment_filter, {"clock_out": None}]},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+        {"_id": 0, "id": 1, "user_id": 1, "clock_in": 1, "site_id": 1, "project_id": 1},
     ).to_list(20)
     if active_entries:
         uids = [e["user_id"] for e in active_entries]
         sids = [e["site_id"] for e in active_entries if e.get("site_id")]
         pids = [e["project_id"] for e in active_entries if e.get("project_id")]
-        um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(20)}
-        sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(20)} if sids else {}
-        pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(20)} if pids else {}
+        um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, {"_id": 0, "id": 1, "full_name": 1}).to_list(20)}
+        names = {"_id": 0, "id": 1, "name": 1}
+        sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, names).to_list(20)} if sids else {}
+        pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, names).to_list(20)} if pids else {}
         for e in active_entries:
             e["user"] = um.get(e["user_id"])
             e["site"] = sm.get(e.get("site_id"))
@@ -3836,12 +3862,20 @@ async def admin_list_incidents(
     ]}
     if inc_status: q["status"] = inc_status
     items = await db.incidents.find(
-        q, {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+        q, {"_id": 0, "photos": 0, "signature_base64": 0},
     ).sort("created_at", -1).to_list(200)
+    for inc in items:
+        inc["photo_ids"] = [m["id"] for m in inc.pop("photo_media", None) or [] if m.get("id")]
     if items:
         sids = list({i["site_id"] for i in items if i.get("site_id")})
+        pids = list({i["project_id"] for i in items if i.get("project_id")})
+        names = {"_id": 0, "id": 1, "name": 1}
+        if pids:
+            pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, names).to_list(200)}
+            for inc in items:
+                inc["project"] = pm.get(inc.get("project_id"))
         if sids:
-            sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(50)}
+            sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, names).to_list(200)}
             for inc in items:
                 inc["site"] = sm.get(inc.get("site_id"))
     return {"incidents": items}
@@ -3849,19 +3883,8 @@ async def admin_list_incidents(
 
 @api.put("/admin/incidents/{inc_id}")
 async def admin_update_incident(inc_id: str, body: AdminUpdateIncidentIn, admin=Depends(require_admin)):
-    incident = await db.incidents.find_one({"id": inc_id}, {"_id": 0})
-    if not incident:
-        raise HTTPException(404, "Incident not found")
-    await require_manager_record_access(
-        admin, incident.get("site_id"), incident.get("project_id"), allow_unassigned=True,
-    )
-    update: dict = {"status": body.status, "reviewed_by": admin["id"], "reviewed_at": iso(now_utc())}
-    if body.notes: update["review_notes"] = body.notes
-    r = await db.incidents.update_one({"id": inc_id}, {"$set": update})
-    if r.matched_count == 0:
-        raise HTTPException(404, "Incident not found")
-    return await db.incidents.find_one(
-        {"id": inc_id}, {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+    return await apply_incident_review(
+        inc_id, IncidentStatusIn(status=body.status), admin, review_notes=body.notes,
     )
 
 
@@ -4327,8 +4350,13 @@ async def admin_list_timeclock(
     if user_id: q["user_id"] = user_id
     if active_only: q["clock_out"] = None
     entries = await db.timeclock.find(
-        q, {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+        q, {"_id": 0, "selfie_in": 0, "selfie_out": 0},
     ).sort("clock_in", -1).to_list(200)
+    for entry in entries:
+        entry["selfie_captures"] = [
+            capture for field, capture in (("selfie_in_media", "clock-in"), ("selfie_out_media", "clock-out"))
+            if entry.pop(field, None)
+        ]
     if entries:
         uids = list({e["user_id"] for e in entries})
         sids = list({e["site_id"] for e in entries if e.get("site_id")})
@@ -4344,17 +4372,26 @@ async def admin_list_timeclock(
 @api.put("/admin/timeclock/{entry_id}")
 async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, admin=Depends(require_admin)):
     update = {k: v for k, v in body.model_dump().items() if v is not None}
+    expected_revision = update.pop("expected_revision", None)
     if not update:
         raise HTTPException(400, "No fields to update")
     current = await db.timeclock.find_one({"id": entry_id})
     if not current:
         raise HTTPException(404, "Timeclock entry not found")
     await require_manager_record_access(admin, current.get("site_id"), current.get("project_id"))
+    if expected_revision is not None and expected_revision != current.get("revision", 0):
+        raise HTTPException(409, "Time entry changed. Reopen the latest entry.")
     merged = {**current, **update}
     if "clock_in" in update or "clock_out" in update:
         try:
             clock_in_at = parse_datetime_utc(merged["clock_in"])
             clock_out_at = parse_datetime_utc(merged["clock_out"]) if merged.get("clock_out") else None
+            if "clock_in" in update:
+                update["clock_in"] = iso(clock_in_at)
+            if "clock_out" in update:
+                if not clock_out_at:
+                    raise HTTPException(422, "Clock-out cannot be empty")
+                update["clock_out"] = iso(clock_out_at)
         except (TypeError, ValueError):
             raise HTTPException(422, "Clock-in and clock-out must be valid ISO 8601 dates")
         if clock_out_at:
@@ -4362,21 +4399,37 @@ async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, ad
                 raise HTTPException(422, "Clock-out must be after clock-in")
             break_seconds = 0.0
             for item in merged.get("breaks") or []:
-                if not item.get("start") or not item.get("end"):
+                if not item.get("start"):
                     continue
+                if not item.get("end"):
+                    item["end"] = iso(clock_out_at)
+                    update["breaks"] = merged["breaks"]
                 try:
                     break_start = parse_datetime_utc(item["start"])
                     break_end = parse_datetime_utc(item["end"])
                 except (TypeError, ValueError):
                     continue
+                if break_start < clock_in_at or break_end > clock_out_at or break_end < break_start:
+                    raise HTTPException(422, "Recorded breaks must fall within the corrected time entry")
                 if break_end > break_start:
                     break_seconds += (break_end - break_start).total_seconds()
             elapsed_seconds = max(0.0, (clock_out_at - clock_in_at).total_seconds() - break_seconds)
             update["hours_worked"] = round(elapsed_seconds / 3600, 2)
     update.update({"manually_adjusted": True, "adjusted_by": admin["id"], "adjusted_at": iso(now_utc())})
-    await db.timeclock.update_one({"id": entry_id}, {"$set": update})
+    result = await db.timeclock.update_one(
+        {"id": entry_id, "revision": current.get("revision")},
+        {"$set": update, "$inc": {"revision": 1}},
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "Time entry changed. Reopen the latest entry.")
     if current.get("shift_id") and "hours_worked" in update:
-        await db.shifts.update_one({"id": current["shift_id"]}, {"$set": {"hours_worked": update["hours_worked"]}})
+        shift_update = {"hours_worked": update["hours_worked"]}
+        if not current.get("clock_out") and update.get("clock_out"):
+            shift_update["status"] = "completed"
+        await db.shifts.update_one(
+            {"id": current["shift_id"], "status": {"$in": ["completed", "scheduled"]}},
+            {"$set": shift_update},
+        )
     return await db.timeclock.find_one(
         {"id": entry_id},
         {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
@@ -4581,11 +4634,15 @@ async def resolve_sos(alert_id: str, admin=Depends(require_admin)):
 # INCIDENT LIFECYCLE
 # ============================================================
 
-_INCIDENT_STATUSES = {"submitted", "open", "under_review", "escalated", "resolved"}
+_INCIDENT_STATUSES = {"submitted", "open", "under_review", "escalated", "resolved", "closed"}
 
 
 @api.patch("/incidents/{inc_id}/status")
 async def update_incident_status(inc_id: str, body: IncidentStatusIn, admin=Depends(require_admin)):
+    return await apply_incident_review(inc_id, body, admin)
+
+
+async def apply_incident_review(inc_id: str, body: IncidentStatusIn, admin: dict, review_notes: Optional[str] = None):
     if body.status not in _INCIDENT_STATUSES:
         raise HTTPException(400, f"Invalid status. Must be one of: {', '.join(_INCIDENT_STATUSES)}")
     inc = await db.incidents.find_one(
@@ -4599,10 +4656,21 @@ async def update_incident_status(inc_id: str, body: IncidentStatusIn, admin=Depe
     )
     now = now_utc()
     update: dict = {"status": body.status, "updated_at": iso(now), "last_updated_by": admin["id"]}
+    update.update({"reviewed_by": admin["id"], "reviewed_at": iso(now)})
+    if review_notes:
+        update["review_notes"] = review_notes
     if body.assigned_to:
         update["assigned_to"] = body.assigned_to
     note_entry = {"ts": iso(now), "by": admin["full_name"], "status": body.status, "note": body.note}
-    await db.incidents.update_one({"id": inc_id}, {"$set": update, "$push": {"audit_trail": note_entry}})
+    revision = inc.get("revision", 0)
+    if body.expected_revision is not None and body.expected_revision != revision:
+        raise HTTPException(409, "The incident changed. Reopen the report before reviewing it.")
+    result = await db.incidents.update_one(
+        {"id": inc_id, "revision": inc.get("revision")},
+        {"$set": update, "$push": {"audit_trail": note_entry}, "$inc": {"revision": 1}},
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "The incident changed. Reopen the report before reviewing it.")
     if body.status == "resolved":
         msg = f"Your {inc['type'].replace('_', ' ')} report has been resolved. {body.note or ''}".strip()
         await send_push([inc["user_id"]], {"title": "Incident Resolved", "message": msg})
@@ -4632,6 +4700,8 @@ async def get_incident(inc_id: str, user=Depends(get_current_user)):
         await require_manager_record_access(
             user, inc.get("site_id"), inc.get("project_id"), allow_unassigned=True,
         )
+    else:
+        inc.pop("review_notes", None)
     return inc
 
 

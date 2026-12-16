@@ -74,7 +74,9 @@ export const api = {
 
   // Incidents
   incidents: (params = '') => request('GET', `/admin/incidents${params}`),
-  updateIncident: (id, body) => request('PUT', `/admin/incidents/${id}`, body),
+  updateIncident: (id, body) => request('PATCH', `/incidents/${encodeURIComponent(id)}/status`, body),
+  incidentPhoto: (id, photo) => `${BASE}/incidents/${encodeURIComponent(id)}/photos/${encodeURIComponent(photo)}`,
+  selfie: (id, capture) => `${BASE}/admin/timeclock/${encodeURIComponent(id)}/selfies/${encodeURIComponent(capture)}`,
 
   // SOS
   sosActive: () => request('GET', '/sos/active'),

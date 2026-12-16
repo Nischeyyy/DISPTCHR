@@ -1,5 +1,6 @@
 """Skyhawk Ops backend API tests"""
 import os
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 import base64
 import hashlib
@@ -24,6 +25,7 @@ ADMIN_MFA_CODE = os.environ.get("DISPTCHR_E2E_MANAGER_MFA_CODE", "")
 ADMIN_MFA_SECRET = os.environ.get("DISPTCHR_E2E_MANAGER_MFA_SECRET", "")
 ADMIN_RECOVERY_CODE = ""
 ADMIN_SOS_RECOVERY_CODE = ""
+ADMIN_MEDIA_RECOVERY_CODE = ""
 SECOND_GUARD_EMAIL = ""
 SECOND_GUARD_PASSWORD = ""
 SWAP_SHIFT_ID = ""
@@ -101,6 +103,7 @@ def bootstrap_disposable_environment(session):
 
     global GUARD_EMAIL, GUARD_PASSWORD, ADMIN_EMAIL, ADMIN_PASSWORD, ADMIN_MFA_SECRET
     global ADMIN_RECOVERY_CODE, ADMIN_SOS_RECOVERY_CODE, SECOND_GUARD_EMAIL, SECOND_GUARD_PASSWORD, SWAP_SHIFT_ID
+    global ADMIN_MEDIA_RECOVERY_CODE
     assert BASE_URL and CONTROL_KEY, "Disposable E2E bootstrap requires its API URL and control key"
     GUARD_EMAIL = "guard.e2e@skyhawksecurity.ca"
     GUARD_PASSWORD = "Guard-E2E-password-2026"
@@ -129,6 +132,7 @@ def bootstrap_disposable_environment(session):
     ADMIN_MFA_SECRET = manager["mfa_setup"]["secret"]
     ADMIN_RECOVERY_CODE = manager["mfa_setup"]["recovery_codes"][1]
     ADMIN_SOS_RECOVERY_CODE = manager["mfa_setup"]["recovery_codes"][2]
+    ADMIN_MEDIA_RECOVERY_CODE = manager["mfa_setup"]["recovery_codes"][3]
 
     # Use a one-time recovery code for setup so the TOTP remains unused for the login test.
     expect(session.post(
@@ -606,8 +610,20 @@ class TestSos:
 
 
 # ---- time clock ----
+@pytest.fixture(scope="session")
+def media_manager(bootstrap_disposable_environment):
+    if not BOOTSTRAP_DISPOSABLE:
+        yield None
+        return
+    with httpx.Client(timeout=20, headers={"Origin": E2E_ORIGIN}) as client:
+        expect(client.post(f"{BASE_URL}/api/auth/manager-login", json={
+            "email": ADMIN_EMAIL, "password": ADMIN_PASSWORD, "mfa_code": ADMIN_MEDIA_RECOVERY_CODE,
+        }), 200)
+        yield client
+
+
 class TestTimeClock:
-    def test_full_clock_cycle(self, session, guard_headers):
+    def test_full_clock_cycle(self, session, guard_headers, media_manager):
         # Ensure clean state
         r = session.get(f"{BASE_URL}/api/timeclock/status", headers=guard_headers)
         assert r.status_code == 200
@@ -630,10 +646,19 @@ class TestTimeClock:
         selfie = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100).decode()
 
         # Clock in at the assigned site's configured geofence.
-        r1 = session.post(f"{BASE_URL}/api/timeclock/clock-in",
-                          headers=guard_headers,
-                          json={"shift_id": eligible["id"], "latitude": latitude, "longitude": longitude,
-                                "selfie_base64": selfie})
+        def clock_in():
+            return session.post(f"{BASE_URL}/api/timeclock/clock-in",
+                                headers=guard_headers,
+                                json={"shift_id": eligible["id"], "latitude": latitude, "longitude": longitude,
+                                      "selfie_base64": selfie})
+
+        if BOOTSTRAP_DISPOSABLE:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = [pool.submit(clock_in) for _ in range(2)]
+                r1, duplicate = sorted((f.result() for f in responses), key=lambda r: r.status_code)
+            assert duplicate.status_code in (400, 409)
+        else:
+            r1 = clock_in()
         assert r1.status_code == 200, r1.text
         d = r1.json()
         assert d["entry"]["clock_in"] is not None
@@ -655,6 +680,9 @@ class TestTimeClock:
         # Status shows active
         rs = session.get(f"{BASE_URL}/api/timeclock/status", headers=guard_headers)
         assert rs.json()["active"] is not None
+        if media_manager:
+            expect(session.post(f"{BASE_URL}/api/timeclock/break", headers=guard_headers,
+                                json={"action": "start"}), 200)
 
         # Clock out
         ro = session.post(f"{BASE_URL}/api/timeclock/clock-out",
@@ -662,6 +690,23 @@ class TestTimeClock:
                           json={"latitude": latitude, "longitude": longitude, "selfie_base64": selfie})
         assert ro.status_code == 200
         assert "hours_worked" in ro.json()
+        if media_manager:
+            entries = expect(media_manager.get(f"{BASE_URL}/api/admin/timeclock"), 200)["entries"]
+            row = next(item for item in entries if item["id"] == d["entry"]["id"])
+            assert row["selfie_captures"] == ["clock-in", "clock-out"]
+            assert "storage_key" not in str(row)
+            assert row["breaks"][-1]["end"] == row["clock_out"]
+            adjust_url = f"{BASE_URL}/api/admin/timeclock/{row['id']}"
+            adjustment = {"expected_revision": row["revision"], "notes": "Verified capture"}
+            corrected = expect(media_manager.put(adjust_url, json=adjustment), 200)
+            assert corrected["clock_in"] == row["clock_in"] and "storage_key" not in str(corrected)
+            expect(media_manager.put(adjust_url, json=adjustment), 409)
+            for capture in row["selfie_captures"]:
+                url = f"{BASE_URL}/api/admin/timeclock/{row['id']}/selfies/{capture}"
+                assert session.get(url, headers=guard_headers).status_code == 403
+                response = media_manager.get(url)
+                assert response.status_code == 200 and response.content == base64.b64decode(selfie)
+                assert "no-store" in response.headers["cache-control"]
 
         # Not clocked in error
         r_err = session.post(f"{BASE_URL}/api/timeclock/clock-out",
@@ -745,12 +790,12 @@ class TestAnnouncements:
 
 # ---- incidents ----
 class TestIncidents:
-    def test_create_and_list(self, session, guard_headers):
+    def test_create_and_list(self, session, guard_headers, media_manager):
         payload = {
             "type": "incident",
             "description": "TEST_incident description",
             "severity": "low",
-            "photos": ["iVBORw0KGgo="],
+            "photos": ["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="],
             "attested": True,
         }
         r = session.post(f"{BASE_URL}/api/incidents", headers=guard_headers, json=payload)
@@ -770,6 +815,37 @@ class TestIncidents:
         found = next((i for i in items if i["id"] == d["id"]), None)
         assert found is not None
         assert "photos" not in found and "photo_media" not in found and "signature_base64" not in found
+        if media_manager:
+            results = expect(media_manager.get(f"{BASE_URL}/api/admin/incidents?status=submitted"), 200)
+            report = next(item for item in results["incidents"] if item["id"] == d["id"])
+            assert "storage_key" not in str(report) and "photo_media" not in report
+            photo_id, = report["photo_ids"]
+            url = f"{BASE_URL}/api/incidents/{d['id']}"
+            photo_url = f"{url}/photos/{photo_id}"
+            assert session.get(photo_url).status_code == 401
+            second_guard = expect(session.post(f"{BASE_URL}/api/auth/login", json={
+                "email": SECOND_GUARD_EMAIL, "password": SECOND_GUARD_PASSWORD,
+            }), 200)
+            assert session.get(photo_url, headers={
+                "Authorization": f"Bearer {second_guard['access_token']}",
+            }).status_code == 404
+            image = media_manager.get(photo_url)
+            assert image.status_code == 200 and image.content == base64.b64decode(payload["photos"][0])
+            assert "no-store" in image.headers["cache-control"]
+            assert image.headers["content-type"] == "image/png"
+            review = {"status": "under_review", "note": "Follow up tomorrow", "expected_revision": 0}
+            expect(media_manager.patch(f"{url}/status", json=review), 200)
+            expect(media_manager.patch(f"{url}/status", json=review), 409)
+            legacy = f"{BASE_URL}/api/admin/incidents/{d['id']}"
+            expect(media_manager.put(legacy, json={"status": "invalid"}), 400)
+            expect(media_manager.put(legacy, json={"status": "closed", "notes": "Internal only"}), 200)
+            detail = expect(session.get(url, headers=guard_headers), 200)
+            assert "Internal only" not in str(detail)
+            assert [event["status"] for event in detail["audit_trail"]] == ["under_review", "closed"]
+            assert detail["audit_trail"][0]["note"] == review["note"]
+            dashboard = expect(media_manager.get(f"{BASE_URL}/api/admin/dashboard"), 200)
+            assert "description" not in str(dashboard["recent_incidents"])
+            assert "Internal only" not in str(dashboard)
 
 
 # ---- payroll ----

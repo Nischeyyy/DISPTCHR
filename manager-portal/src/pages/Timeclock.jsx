@@ -1,4 +1,6 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState } from 'react';
+import PrivateImage from '../components/PrivateImage.jsx';
+import { localMinute, timeEntryChanges } from './timeEntry.js';
 import { api } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import PageHeader from '../components/PageHeader.jsx';
@@ -14,6 +16,7 @@ export default function Timeclock() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [editModal, setEditModal] = useState(null);
+  const [photoEntry, setPhotoEntry] = useState(null);
   const [form, setForm] = useState({});
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState('');
@@ -24,6 +27,8 @@ export default function Timeclock() {
       setEntries(td.entries || []);
       setLoadError('');
     } catch (reason) {
+      setPhotoEntry(null);
+      setEditModal(null);
       setLoadError(reason.message || 'Unable to load timeclock entries.');
     } finally { setLoading(false); }
   }
@@ -32,8 +37,8 @@ export default function Timeclock() {
 
   function openEdit(entry) {
     setForm({
-      clock_in: entry.clock_in ? entry.clock_in.slice(0, 16) : '',
-      clock_out: entry.clock_out ? entry.clock_out.slice(0, 16) : '',
+      clock_in: localMinute(entry.clock_in),
+      clock_out: localMinute(entry.clock_out),
       notes: entry.notes || '',
     });
     setEditModal(entry);
@@ -42,11 +47,11 @@ export default function Timeclock() {
   async function handleSave(e) {
     e.preventDefault(); setSaving(true);
     try {
-      const body = { ...form };
-      if (!body.clock_out) delete body.clock_out;
-      await api.updateTimeclock(editModal.id, body);
+      const body = timeEntryChanges(editModal, form);
+      if (!Object.keys(body).length) { setEditModal(null); return; }
+      await api.updateTimeclock(editModal.id, { ...body, expected_revision: editModal.revision ?? 0 });
       setEditModal(null); await load();
-    } catch (err) { alert(err.message); } finally { setSaving(false); }
+    } catch (err) { alert(err.message); await load(); } finally { setSaving(false); }
   }
 
   function duration(entry) {
@@ -94,7 +99,8 @@ export default function Timeclock() {
                       <td className="table-cell text-xs font-mono font-medium text-gray-900">{duration(e)}</td>
                       <td className="table-cell"><Badge status={e.clock_out ? 'clocked_out' : 'clocked_in'} /></td>
                       <td className="table-cell text-right">
-                        <button onClick={() => openEdit(e)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>
+                        {!!e.selfie_captures?.length && <button onClick={() => setPhotoEntry(e)} className="text-blue-700 underline mr-3">Selfies ({e.selfie_captures.length})</button>}
+                        <button aria-label="Edit time entry" onClick={() => openEdit(e)} className="text-gray-500 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>
                       </td>
                     </tr>
                   ))}
@@ -103,6 +109,16 @@ export default function Timeclock() {
             </div>
           </div>
         )
+      )}
+
+      {photoEntry && (
+        <Modal title={`Selfies · ${photoEntry.user?.full_name || photoEntry.user_id}`} onClose={() => setPhotoEntry(null)}>
+          <div className="grid grid-cols-2 gap-3">
+            {photoEntry.selfie_captures.map(capture => (
+              <PrivateImage key={capture} src={api.selfie(photoEntry.id, capture)} label={`${capture} selfie`} />
+            ))}
+          </div>
+        </Modal>
       )}
 
       {editModal && (

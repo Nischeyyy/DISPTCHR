@@ -15,8 +15,8 @@ No fake business records, demo accounts, default passwords, or development authe
 | --- | --- | --- |
 | Workforce backend syntax | Green | all production Python modules compile |
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
-| Backend automated tests | Green | 60 core/security tests passed; 26 API E2E workflows passed against a fresh disposable MongoDB database without using company data |
-| Manager Portal | Green | 13 tests passed; production build passed; dependency audit reports 0 vulnerabilities |
+| Backend automated tests | Green | 67 core/security tests passed and 26 API workflows passed against a fresh disposable MongoDB database without using company data |
+| Manager Portal | Green | 17 tests passed and production build passed |
 | Disptchr Panel database | Green | schema v25 is required; production rejects local PostgreSQL and requires TLS; the application has no local data fallback |
 | Disptchr Panel | Green | TypeScript passed; 13 test files with 38 full-stack/unit tests passed; production build passed; dependency audit reports 0 vulnerabilities |
 | Guard application | Green | lint and TypeScript passed; production configuration validation passed; dependency audit reports 0 vulnerabilities |
@@ -50,7 +50,8 @@ No fake business records, demo accounts, default passwords, or development authe
 - Payroll hours, overtime, rates, taxes, deductions, gross and net values are recalculated by the API rather than trusted from the browser. Payroll periods have duplicate protection, imported batches are validated and rolled back on conflicts, approval comments are append-only and manager-attributed, and release/paid transitions notify the guard exactly once per state change.
 - Durable email, SMS, and Expo notification jobs use leases, retry/backoff, retention, dead-letter state, and a separately monitored worker.
 - Private uploads are owner-validated before being attached to onboarding or community records. Cross-account reuse is denied, removed post attachments are deleted only after all references are gone, deleted payroll records remove their generated stubs, and failed metadata writes clean up both local and S3 objects instead of leaving orphaned files. Timeclock selfies and incident photos are stored as private objects rather than MongoDB base64 fields; protected media routes enforce employee ownership or manager assignment, and a resumable migration moves legacy inline media without deleting it until the object write succeeds.
-- Incident reports use an authenticated, server-timestamped certification instead of presenting a boolean toggle as a handwritten signature. Manager dashboard, incident, timeclock, selfie and SOS data are constrained to assigned sites or projects.
+- Managers can review incident photos, certification details and clock captures through authenticated image routes. The incident review history and guard-visible notes are shared across clients. Legacy internal notes are withheld from guards. Unassigned incidents and emergency alerts remain available to permitted managers. The dashboard receives only summary fields.
+- Simultaneous clock-ins are constrained by a unique active-entry index. The portal sends time corrections as UTC instants and preserves untouched timestamps. A stale manager edit cannot overwrite an intervening break or clock-out. The README describes the pre-upgrade duplicate check and legacy image migration.
 
 ### Directors' Disptchr Panel
 
