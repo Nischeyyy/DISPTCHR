@@ -14,6 +14,11 @@
       "infoPlist": {
         "NSCameraUsageDescription": "Verify identity with selfie at clock-in",
         "NSLocationWhenInUseUsageDescription": "Verify shift location at clock-in",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Share duty location with authorized managers while clocked in, including when the app is in the background",
+        "UIBackgroundModes": [
+          "location",
+          "remote-notification"
+        ],
         "NSPhotoLibraryUsageDescription": "Attach photos to incident reports"
       },
       "privacyManifests": {
@@ -55,7 +60,10 @@
       "permissions": [
         "CAMERA",
         "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION"
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION"
       ]
     },
     "web": {
@@ -83,7 +91,10 @@
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "Verify shift location at clock-in"
+          "locationAlwaysAndWhenInUsePermission": "Share duty location with authorized managers while clocked in, including when the app is in the background",
+          "isIosBackgroundLocationEnabled": true,
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
         }
       ],
       [

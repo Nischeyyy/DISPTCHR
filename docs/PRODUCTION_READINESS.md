@@ -1,6 +1,6 @@
 # Production readiness report
 
-**Assessment date:** 2026-11-28
+**Assessment date:** 2026-12-16
 **Scope:** `Nischeyyy/DISPTCHR` workforce API, Manager Portal, guard application, and the integrated `Nischeyyy/disptchr-panel` directors' website.
 
 ## Release decision
@@ -15,11 +15,11 @@ No fake business records, demo accounts, default passwords, or development authe
 | --- | --- | --- |
 | Workforce backend syntax | Green | all production Python modules compile |
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
-| Backend automated tests | Green | 49 core tests passed; 25 API E2E workflows passed against a fresh disposable MongoDB database created by CI |
-| Manager Portal | Green | 12 tests passed; production build passed; dependency audit reports 0 vulnerabilities |
-| Disptchr Panel database | Green | schema v21 migration and connectivity check passed against managed PostgreSQL 17.12 with TLS required by the client; the application has no local data fallback |
-| Disptchr Panel | Green | TypeScript passed; 11 test files with 29 full-stack/unit tests passed; production and container builds passed; dependency audit reports 0 vulnerabilities; live browser verification passed for the document workspace and the invoice, timesheet, audit, and reconciliation grids |
-| Guard application | Green | lint and TypeScript passed; Expo Doctor 20/20; dependency audit reports 0 vulnerabilities |
+| Backend automated tests | Green | 60 core/security tests passed; 26 API E2E workflows passed against a fresh disposable MongoDB database without using company data |
+| Manager Portal | Green | 13 tests passed; production build passed; dependency audit reports 0 vulnerabilities |
+| Disptchr Panel database | Green | schema v25 is required; production rejects local PostgreSQL and requires TLS; the application has no local data fallback |
+| Disptchr Panel | Green | TypeScript passed; 13 test files with 38 full-stack/unit tests passed; production build passed; dependency audit reports 0 vulnerabilities |
+| Guard application | Green | lint and TypeScript passed; production configuration validation passed; dependency audit reports 0 vulnerabilities |
 | Native bundles | Green | production-style Expo exports completed for iOS and Android |
 | Integrated local runtime | Green | API, gateway, Manager Portal, Disptchr Panel, control connection, MongoDB, and notification worker health verified |
 | Unfinished-code scan | Green | no TODO, FIXME, coming-soon, not-implemented, fake-data, or placeholder-feature markers in application code; HTML input placeholder text and test mocks are legitimate |
@@ -49,7 +49,8 @@ No fake business records, demo accounts, default passwords, or development authe
 - Open-shift slot reservation and waitlist promotion are atomic and protected by a database uniqueness invariant. Overlapping claims are rejected; duplicate cancellations fail; management cancellation/deletion releases the slot, closes active swaps, promotes the next eligible guard, and records notifications. Shift edits re-run interval and overlap validation, and timeclock edits recalculate worked hours and synchronize the associated shift.
 - Payroll hours, overtime, rates, taxes, deductions, gross and net values are recalculated by the API rather than trusted from the browser. Payroll periods have duplicate protection, imported batches are validated and rolled back on conflicts, approval comments are append-only and manager-attributed, and release/paid transitions notify the guard exactly once per state change.
 - Durable email, SMS, and Expo notification jobs use leases, retry/backoff, retention, dead-letter state, and a separately monitored worker.
-- Private uploads are owner-validated before being attached to onboarding or community records. Cross-account reuse is denied, removed post attachments are deleted only after all references are gone, deleted payroll records remove their generated stubs, and failed metadata writes clean up both local and S3 objects instead of leaving orphaned files.
+- Private uploads are owner-validated before being attached to onboarding or community records. Cross-account reuse is denied, removed post attachments are deleted only after all references are gone, deleted payroll records remove their generated stubs, and failed metadata writes clean up both local and S3 objects instead of leaving orphaned files. Timeclock selfies and incident photos are stored as private objects rather than MongoDB base64 fields; protected media routes enforce employee ownership or manager assignment, and a resumable migration moves legacy inline media without deleting it until the object write succeeds.
+- Incident reports use an authenticated, server-timestamped certification instead of presenting a boolean toggle as a handwritten signature. Manager dashboard, incident, timeclock, selfie and SOS data are constrained to assigned sites or projects.
 
 ### Directors' Disptchr Panel
 

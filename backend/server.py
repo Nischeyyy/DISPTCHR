@@ -16,7 +16,7 @@ import mimetypes
 import time
 import struct
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 from datetime import datetime, timedelta, timezone, date
 from typing import Optional, List, Annotated, Literal
 from contextlib import asynccontextmanager
@@ -38,10 +38,12 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas as pdf_canvas
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+from redis.asyncio import Redis
 import sentry_sdk
 import notifications as notif
 from object_storage import ObjectStorage
+from malware_scanner import MalwareDetectedError, MalwareScanner, MalwareScannerUnavailableError
 from jobs import enqueue as enqueue_job
 
 ROOT_DIR = Path(__file__).parent
@@ -81,6 +83,18 @@ CORS_ORIGINS = [origin.strip() for origin in os.environ.get(
 RATE_LIMIT_STORAGE_URI = os.environ.get("RATE_LIMIT_STORAGE_URI", "memory://").strip()
 if IS_PRODUCTION and RATE_LIMIT_STORAGE_URI == "memory://":
     raise RuntimeError("RATE_LIMIT_STORAGE_URI must use shared Redis storage in production")
+if IS_PRODUCTION:
+    parsed_redis = urlparse(RATE_LIMIT_STORAGE_URI)
+    if parsed_redis.scheme not in {"redis", "rediss"}:
+        raise RuntimeError("RATE_LIMIT_STORAGE_URI must use redis:// or rediss:// in production")
+    if parsed_redis.hostname in {"localhost", "127.0.0.1", "::1"}:
+        raise RuntimeError("RATE_LIMIT_STORAGE_URI must not use a local Redis host in production")
+redis_client = None if RATE_LIMIT_STORAGE_URI == "memory://" else Redis.from_url(
+    RATE_LIMIT_STORAGE_URI,
+    socket_connect_timeout=3,
+    socket_timeout=3,
+    health_check_interval=30,
+)
 CONTROL_PANEL_API_KEY = os.environ.get("CONTROL_PANEL_API_KEY", "")
 METRICS_TOKEN = os.environ.get("METRICS_TOKEN", "").strip()
 SENTRY_DSN = os.environ.get("SENTRY_DSN", "").strip()
@@ -105,6 +119,7 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 (UPLOAD_DIR / "paystubs").mkdir(exist_ok=True)
 (UPLOAD_DIR / "attachments").mkdir(exist_ok=True)
 storage = ObjectStorage(UPLOAD_DIR, IS_PRODUCTION)
+malware_scanner = MalwareScanner(IS_PRODUCTION)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 ALLOWED_UPLOAD_TYPES = {
     "image/jpeg", "image/png", "image/webp", "image/heic",
@@ -125,6 +140,24 @@ if IS_PRODUCTION:
         "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER", "DISPATCH_PHONE",
     ):
         _require_env(required_key)
+    if JWT_ALGORITHM != "HS256":
+        raise RuntimeError("JWT_ALGORITHM must be HS256 in production")
+    if ALLOW_PUBLIC_REGISTRATION:
+        raise RuntimeError("ALLOW_PUBLIC_REGISTRATION must be false in production")
+    if not SESSION_COOKIE_SECURE:
+        raise RuntimeError("SESSION_COOKIE_SECURE must be true in production")
+    if len(CONTROL_PANEL_API_KEY) < 32:
+        raise RuntimeError("CONTROL_PANEL_API_KEY must contain at least 32 characters in production")
+    if len(METRICS_TOKEN) < 32:
+        raise RuntimeError("METRICS_TOKEN must contain at least 32 characters in production")
+    if not os.environ["SENDGRID_API_KEY"].startswith("SG."):
+        raise RuntimeError("SENDGRID_API_KEY does not have the expected format")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", os.environ["SENDGRID_FROM_EMAIL"]):
+        raise RuntimeError("SENDGRID_FROM_EMAIL must be a valid verified sender address")
+    if not re.fullmatch(r"AC[a-fA-F0-9]{32}", os.environ["TWILIO_ACCOUNT_SID"]):
+        raise RuntimeError("TWILIO_ACCOUNT_SID does not have the expected format")
+    if not re.fullmatch(r"\+[1-9]\d{7,14}", os.environ["TWILIO_FROM_NUMBER"]):
+        raise RuntimeError("TWILIO_FROM_NUMBER must use E.164 format")
     if not CORS_ORIGINS or any("localhost" in origin or "127.0.0.1" in origin for origin in CORS_ORIGINS):
         raise RuntimeError("CORS_ORIGINS must contain only production HTTPS origins in production")
     if any(not origin.startswith("https://") for origin in CORS_ORIGINS):
@@ -132,6 +165,8 @@ if IS_PRODUCTION:
 
 HTTP_REQUESTS = Counter("disptchr_http_requests_total", "HTTP requests", ["method", "route", "status"])
 HTTP_LATENCY = Histogram("disptchr_http_request_duration_seconds", "HTTP request duration", ["method", "route"])
+NOTIFICATION_DEAD_JOBS = Gauge("disptchr_notification_dead_jobs", "Notification jobs awaiting operator review")
+NOTIFICATION_WORKER_AGE_SECONDS = Gauge("disptchr_notification_worker_heartbeat_age_seconds", "Seconds since the notification worker heartbeat")
 
 SENSITIVE_USER_FIELDS = (
     "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit",
@@ -387,6 +422,28 @@ async def active_managers_with_permission(permission: str, projection: dict) -> 
     ).to_list(500)
 
 
+async def managers_with_permission_for_assignment(
+    permission: str,
+    projection: dict,
+    site_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+) -> list[dict]:
+    managers = await active_managers_with_permission(permission, projection)
+    assignment = None
+    if project_id:
+        assignment = await db.projects.find_one(
+            {"id": project_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1},
+        )
+    if assignment is None and site_id:
+        assignment = await db.sites.find_one(
+            {"id": site_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1},
+        )
+    if not assignment or assignment.get("assignment_scope", "all") == "all":
+        return managers
+    allowed = set(assignment.get("manager_ids") or [])
+    return [manager for manager in managers if manager["id"] in allowed]
+
+
 def manager_assignment_filter(manager_id: str) -> dict:
     """Legacy records without an assignment are visible to all managers."""
     return {"$or": [
@@ -478,6 +535,31 @@ async def require_manager_assignment_access(manager: dict, site_id: Optional[str
     return site, project
 
 
+async def require_manager_record_access(
+    manager: dict,
+    site_id: Optional[str],
+    project_id: Optional[str],
+    *,
+    allow_unassigned: bool = False,
+) -> None:
+    """Allow records attached to any site or project assigned to this manager."""
+    if project_id:
+        project = await db.projects.find_one({
+            "$and": [{"id": project_id}, manager_assignment_filter(manager["id"])],
+        }, {"_id": 1})
+        if project:
+            return
+    if site_id:
+        site = await db.sites.find_one({
+            "$and": [{"id": site_id}, manager_assignment_filter(manager["id"])],
+        }, {"_id": 1})
+        if site:
+            return
+    if not site_id and not project_id and allow_unassigned:
+        return
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "This record is not assigned to your manager account")
+
+
 def valid_site_attachment_signature(content_type: str, contents: bytes) -> bool:
     if content_type == "application/pdf":
         return contents.startswith(b"%PDF")
@@ -487,7 +569,21 @@ def valid_site_attachment_signature(content_type: str, contents: bytes) -> bool:
         return contents.startswith(b"\xff\xd8\xff")
     if content_type == "image/webp":
         return len(contents) >= 12 and contents[:4] == b"RIFF" and contents[8:12] == b"WEBP"
+    if content_type == "image/heic":
+        return len(contents) >= 12 and contents[4:8] == b"ftyp" and contents[8:12] in {
+            b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1",
+        }
     return False
+
+
+async def scan_upload_or_reject(file_name: str, contents: bytes) -> None:
+    try:
+        await malware_scanner.scan(file_name, contents)
+    except MalwareDetectedError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except MalwareScannerUnavailableError as exc:
+        logger.error("Upload malware scanning failed: %s", exc)
+        raise HTTPException(503, "The upload could not be safety-checked. Try again later.") from exc
 
 
 def required_manager_permission(path: str) -> Optional[str]:
@@ -645,7 +741,7 @@ class IncidentIn(BaseModel):
     witness_name: Optional[str] = Field(default=None, max_length=200)
     witness_contact: Optional[str] = Field(default=None, max_length=200)
     photos: List[_Photo] = Field(default=[], max_length=5)  # max 5 base64 images
-    signature_base64: Optional[str] = Field(default=None, max_length=500_000)
+    attested: Literal[True]
 
 
 class RegisterPushIn(BaseModel):
@@ -791,6 +887,8 @@ async def lifespan(app: FastAPI):
         raise
     notif.log_status()
     yield
+    if redis_client is not None:
+        await redis_client.aclose()
     client.close()
 
 
@@ -874,7 +972,35 @@ async def health():
     try:
         await db.command("ping")
         await storage.healthcheck()
-        return {"status": "ok", "dependencies": "connected"}
+        await malware_scanner.healthcheck()
+        dependencies: dict[str, str | int | float] = {
+            "mongodb": "connected",
+            "object_storage": "connected",
+            "malware_scanner": "connected",
+        }
+        if redis_client is not None:
+            await redis_client.ping()
+            dependencies["redis"] = "connected"
+        elif IS_PRODUCTION:
+            raise RuntimeError("Shared Redis is not configured")
+
+        dead_jobs = await db.notification_jobs.count_documents({"status": "dead"})
+        NOTIFICATION_DEAD_JOBS.set(dead_jobs)
+        dependencies["notification_dead_jobs"] = dead_jobs
+
+        worker = await db.worker_health.find_one({"worker": "notifications"}, {"_id": 0, "heartbeat_at": 1})
+        if worker and worker.get("heartbeat_at"):
+            heartbeat = parse_datetime_utc(worker["heartbeat_at"])
+            worker_age = max(0.0, (now_utc() - heartbeat).total_seconds())
+            NOTIFICATION_WORKER_AGE_SECONDS.set(worker_age)
+            dependencies["notification_worker_age_seconds"] = round(worker_age, 1)
+            dependencies["notification_worker"] = "connected" if worker_age <= 90 else "stale"
+        else:
+            dependencies["notification_worker"] = "missing"
+
+        if IS_PRODUCTION and dependencies["notification_worker"] != "connected":
+            raise RuntimeError("Notification worker heartbeat is unavailable or stale")
+        return {"status": "ok", "dependencies": dependencies}
     except Exception as exc:
         logger.warning("Health check failed: %s", exc)
         raise HTTPException(status_code=503, detail="Required dependency unavailable")
@@ -946,6 +1072,8 @@ async def ensure_indexes():
     await db.notification_jobs.create_index("idempotency_key", unique=True, sparse=True)
     await db.notification_jobs.create_index([("status", 1), ("available_at", 1), ("created_at", 1)])
     await db.notification_jobs.create_index("purge_at", expireAfterSeconds=0, sparse=True)
+    await db.control_request_nonces.create_index("nonce", unique=True)
+    await db.control_request_nonces.create_index("expires_at", expireAfterSeconds=0)
     await db.notifications.create_index([("user_id", 1), ("read", 1)])
     # One-time compatibility backfill. Once present, missing permission fields
     # are treated as no access rather than silently granting future routes.
@@ -1311,8 +1439,13 @@ async def upload_file(request: Request, file: UploadFile = File(...), user=Depen
     if file.content_type not in ALLOWED_UPLOAD_TYPES:
         raise HTTPException(400, f"Unsupported file type: {file.content_type}")
     contents = await file.read()
+    if not contents:
+        raise HTTPException(400, "The file is empty")
     if len(contents) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "File too large (max 10 MB)")
+    if not valid_site_attachment_signature(file.content_type, contents):
+        raise HTTPException(400, "The file contents do not match its declared type")
+    await scan_upload_or_reject(Path(file.filename or "upload").name, contents)
     ext = mimetypes.guess_extension(file.content_type) or ""
     stored_name = f"{uuid.uuid4()}{ext}"
     storage_key = f"attachments/{stored_name}"
@@ -1537,7 +1670,8 @@ async def dashboard(request: Request, user=Depends(get_current_user)):
 
     # Active clock-in
     active_clock = await db.timeclock.find_one(
-        {"user_id": uid, "clock_out": None}, {"_id": 0, "selfie_in": 0, "selfie_out": 0}
+        {"user_id": uid, "clock_out": None},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     )
 
     # Announcements (unread)
@@ -1653,7 +1787,7 @@ async def schedule_stats(user=Depends(get_current_user)):
     })
     active_clock = await db.timeclock.find_one(
         {"user_id": user["id"], "clock_out": None},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     )
     return {
         "week_hours": round(week_hours, 1),
@@ -1898,21 +2032,75 @@ def haversine_m(lat1, lon1, lat2, lon2):
     return 2 * R * math.asin(math.sqrt(a))
 
 
-def valid_selfie_base64(value: str) -> bool:
+def decode_image_base64(value: str) -> Optional[bytes]:
     try:
         raw = base64.b64decode(value, validate=True)
     except (ValueError, TypeError):
-        return False
-    return (
+        return None
+    valid = (
         raw.startswith(b"\xff\xd8\xff")
         or raw.startswith(b"\x89PNG\r\n\x1a\n")
-        or (len(raw) > 12 and raw[:4] in {b"II*\x00", b"MM\x00*"})
+        or (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+        or (len(raw) >= 12 and raw[4:8] == b"ftyp" and raw[8:12] in {
+            b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1",
+        })
     )
+    return raw if valid else None
+
+
+def image_media_type(contents: bytes) -> tuple[str, str]:
+    """Return a trusted content type and extension after signature validation."""
+    if contents.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if contents.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", ".png"
+    if len(contents) >= 12 and contents[:4] == b"RIFF" and contents[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    if len(contents) >= 12 and contents[4:8] == b"ftyp" and contents[8:12] in {
+        b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1",
+    }:
+        return "image/heic", ".heic"
+    raise ValueError("Unsupported image signature")
+
+
+async def store_private_image(prefix: str, contents: bytes) -> dict:
+    content_type, extension = image_media_type(contents)
+    media_id = str(uuid.uuid4())
+    storage_key = f"private-media/{prefix}/{media_id}{extension}"
+    await storage.put(storage_key, contents, content_type)
+    return {
+        "id": media_id,
+        "storage_key": storage_key,
+        "content_type": content_type,
+        "byte_size": len(contents),
+        "sha256": hashlib.sha256(contents).hexdigest(),
+        "created_at": iso(now_utc()),
+    }
+
+
+async def private_media_response(media: dict, download_name: str) -> Response:
+    contents, stored_content_type = await storage.get(media["storage_key"])
+    return Response(
+        content=contents,
+        media_type=stored_content_type or media["content_type"],
+        headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(download_name)}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+def valid_selfie_base64(value: str) -> bool:
+    return decode_image_base64(value) is not None
 
 
 @api.get("/timeclock/status")
 async def timeclock_status(user=Depends(get_current_user)):
-    active = await db.timeclock.find_one({"user_id": user["id"], "clock_out": None}, {"_id": 0, "selfie_in": 0, "selfie_out": 0})
+    active = await db.timeclock.find_one(
+        {"user_id": user["id"], "clock_out": None},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+    )
     return {"active": active}
 
 
@@ -1922,8 +2110,10 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
     if existing:
         raise HTTPException(400, "Already clocked in. Clock out first.")
 
-    if not valid_selfie_base64(body.selfie_base64):
+    selfie_bytes = decode_image_base64(body.selfie_base64)
+    if selfie_bytes is None:
         raise HTTPException(400, "A valid JPEG, PNG, or HEIC selfie is required")
+    await scan_upload_or_reject("clock-in-selfie", selfie_bytes)
     sh = await db.shifts.find_one({"id": body.shift_id, "user_id": user["id"], "status": "scheduled"})
     if not sh:
         raise HTTPException(404, "Assigned scheduled shift not found")
@@ -1952,8 +2142,10 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
     mins_late = (current_time - shift_start).total_seconds() / 60
     late_clock_in = mins_late > 15
 
+    entry_id = str(uuid.uuid4())
+    selfie_media = await store_private_image(f"timeclock/{entry_id}/clock-in", selfie_bytes)
     entry = {
-        "id": str(uuid.uuid4()),
+        "id": entry_id,
         "user_id": user["id"],
         "shift_id": body.shift_id,
         "site_id": site["id"] if site else None,
@@ -1961,7 +2153,7 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
         "clock_in": iso(now_utc()),
         "clock_in_lat": body.latitude,
         "clock_in_lng": body.longitude,
-        "selfie_in": body.selfie_base64,
+        "selfie_in_media": selfie_media,
         "geofence_ok": geofence_ok,
         "geofence_distance_m": distance_m,
         "late_clock_in": late_clock_in,
@@ -1969,8 +2161,12 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
         "breaks": [],
         "hours_worked": None,
     }
-    await db.timeclock.insert_one(entry)
-    entry.pop("selfie_in", None)
+    try:
+        await db.timeclock.insert_one(entry)
+    except Exception:
+        await storage.delete(selfie_media["storage_key"])
+        raise
+    entry.pop("selfie_in_media", None)
     entry.pop("_id", None)
     return {"entry": entry, "geofence_ok": geofence_ok, "distance_m": distance_m, "late_clock_in": late_clock_in}
 
@@ -1980,6 +2176,15 @@ async def clock_out(body: ClockOutIn, user=Depends(get_current_user)):
     active = await db.timeclock.find_one({"user_id": user["id"], "clock_out": None})
     if not active:
         raise HTTPException(400, "Not currently clocked in")
+    selfie_out_media = None
+    if body.selfie_base64:
+        selfie_bytes = decode_image_base64(body.selfie_base64)
+        if selfie_bytes is None:
+            raise HTTPException(400, "A valid JPEG, PNG, WebP, or HEIC selfie is required")
+        await scan_upload_or_reject("clock-out-selfie", selfie_bytes)
+        selfie_out_media = await store_private_image(
+            f"timeclock/{active['id']}/clock-out", selfie_bytes,
+        )
     clock_out_dt = now_utc()
     clock_in_dt = datetime.fromisoformat(active["clock_in"].replace("Z", "+00:00"))
     total_seconds = (clock_out_dt - clock_in_dt).total_seconds()
@@ -1991,16 +2196,22 @@ async def clock_out(body: ClockOutIn, user=Depends(get_current_user)):
             b_end = datetime.fromisoformat(br["end"].replace("Z", "+00:00"))
             break_seconds += (b_end - b_start).total_seconds()
     hours = round(max(0, total_seconds - break_seconds) / 3600, 2)
-    await db.timeclock.update_one(
-        {"id": active["id"]},
-        {"$set": {
-            "clock_out": iso(clock_out_dt),
-            "clock_out_lat": body.latitude,
-            "clock_out_lng": body.longitude,
-            "selfie_out": body.selfie_base64,
-            "hours_worked": hours,
-        }},
-    )
+    update = {
+        "clock_out": iso(clock_out_dt),
+        "clock_out_lat": body.latitude,
+        "clock_out_lng": body.longitude,
+        "hours_worked": hours,
+    }
+    if selfie_out_media:
+        update["selfie_out_media"] = selfie_out_media
+    try:
+        result = await db.timeclock.update_one({"id": active["id"]}, {"$set": update})
+        if result.matched_count == 0:
+            raise RuntimeError("The active timeclock entry disappeared during clock-out")
+    except Exception:
+        if selfie_out_media:
+            await storage.delete(selfie_out_media["storage_key"])
+        raise
     # Auto-complete the associated shift
     if active.get("shift_id"):
         await db.shifts.update_one(
@@ -2034,7 +2245,7 @@ async def break_action(body: BreakIn, user=Depends(get_current_user)):
 async def timeclock_history(user=Depends(get_current_user), limit: int = 20):
     entries = await db.timeclock.find(
         {"user_id": user["id"]},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     ).sort("clock_in", -1).to_list(limit)
     return {"entries": entries}
 
@@ -2109,25 +2320,66 @@ async def ack_announcement(ann_id: str, user=Depends(get_current_user)):
 # ============================================================
 @api.post("/incidents")
 async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
+    photo_bytes = [decode_image_base64(photo) for photo in body.photos]
+    if any(photo is None for photo in photo_bytes):
+        raise HTTPException(400, "Incident photos must be valid JPEG, PNG, WebP, or HEIC images")
+    await asyncio.gather(*(
+        scan_upload_or_reject(f"incident-photo-{index + 1}", photo)
+        for index, photo in enumerate(photo_bytes) if photo is not None
+    ))
+    active_timeclock = await db.timeclock.find_one(
+        {"user_id": user["id"], "clock_out": None},
+        {"_id": 0, "site_id": 1, "project_id": 1},
+    )
+    active_site_id = (active_timeclock or {}).get("site_id")
+    if body.site_id and active_site_id and body.site_id != active_site_id:
+        raise HTTPException(403, "The incident site does not match your active assignment")
+    incident_site_id = active_site_id or body.site_id
+    incident_id = str(uuid.uuid4())
+    stored_photos: list[dict] = []
+    try:
+        for photo in photo_bytes:
+            if photo is not None:
+                stored_photos.append(await store_private_image(f"incidents/{incident_id}", photo))
+    except Exception:
+        await asyncio.gather(
+            *(storage.delete(photo["storage_key"]) for photo in stored_photos),
+            return_exceptions=True,
+        )
+        raise
+    attested_at = iso(now_utc())
     inc = {
-        "id": str(uuid.uuid4()),
+        "id": incident_id,
         "user_id": user["id"],
         "user_name": user["full_name"],
         "type": body.type,
-        "site_id": body.site_id,
+        "site_id": incident_site_id,
+        "project_id": (active_timeclock or {}).get("project_id"),
         "description": body.description,
         "severity": body.severity,
         "witness_name": body.witness_name,
         "witness_contact": body.witness_contact,
-        "photos": body.photos,
-        "signature_base64": body.signature_base64,
+        "photo_media": stored_photos,
+        "photo_count": len(stored_photos),
+        "attestation": {
+            "statement": "I certify that this incident report is complete and accurate to the best of my knowledge.",
+            "user_id": user["id"],
+            "user_name": user["full_name"],
+            "attested_at": attested_at,
+        },
         "status": "submitted",
-        "created_at": iso(now_utc()),
+        "created_at": attested_at,
     }
-    await db.incidents.insert_one(inc)
+    try:
+        await db.incidents.insert_one(inc)
+    except Exception:
+        await asyncio.gather(
+            *(storage.delete(photo["storage_key"]) for photo in stored_photos),
+            return_exceptions=True,
+        )
+        raise
     inc.pop("_id", None)
-    inc.pop("photos", None)
-    inc.pop("signature_base64", None)
+    inc.pop("photo_media", None)
     return inc
 
 
@@ -2135,9 +2387,30 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
 async def list_incidents(user=Depends(get_current_user)):
     items = await db.incidents.find(
         {"user_id": user["id"]},
-        {"_id": 0, "photos": 0, "signature_base64": 0},
+        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
     ).sort("created_at", -1).to_list(50)
     return {"incidents": items}
+
+
+@api.get("/incidents/{inc_id}/photos/{photo_id}")
+async def get_incident_photo(inc_id: str, photo_id: str, user=Depends(get_current_user)):
+    query: dict = {"id": inc_id}
+    if user.get("role") == "admin":
+        enforce_manager_permission(user, "incidents.manage")
+    else:
+        query["user_id"] = user["id"]
+    incident = await db.incidents.find_one(query, {"_id": 0})
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    if user.get("role") == "admin":
+        await require_manager_record_access(
+            user, incident.get("site_id"), incident.get("project_id"), allow_unassigned=True,
+        )
+    media = next((item for item in incident.get("photo_media", []) if item.get("id") == photo_id), None)
+    if not media:
+        raise HTTPException(404, "Incident photo not found")
+    extension = mimetypes.guess_extension(media.get("content_type") or "") or ".img"
+    return await private_media_response(media, f"incident-{inc_id}-{photo_id}{extension}")
 
 
 # ============================================================
@@ -2319,11 +2592,52 @@ async def require_control_panel(request: Request):
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Control panel integration is not configured")
     if not supplied_key or not hmac.compare_digest(supplied_key, CONTROL_PANEL_API_KEY):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid control panel credentials")
+
+    signature = request.headers.get("x-disptchr-signature", "")
+    timestamp_text = request.headers.get("x-disptchr-timestamp", "")
+    nonce = request.headers.get("x-disptchr-nonce", "")
+    supplied_body_digest = request.headers.get("x-disptchr-body-sha256", "")
+    actor_id = request.headers.get("x-disptchr-actor-id", "control-panel-service").strip()[:120]
+    actor_name = request.headers.get("x-disptchr-actor-name", "Ds Panel").strip()[:360]
+
+    if not all((signature, timestamp_text, nonce, supplied_body_digest)):
+        if IS_PRODUCTION:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Signed control request required")
+    else:
+        try:
+            timestamp_value = int(timestamp_text)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid control request timestamp") from exc
+        current_timestamp = int(time.time())
+        if abs(current_timestamp - timestamp_value) > 60:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Expired control request")
+        if not re.fullmatch(r"[A-Za-z0-9-]{20,80}", nonce):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid control request nonce")
+
+        body_digest = hashlib.sha256(await request.body()).hexdigest()
+        if not hmac.compare_digest(body_digest, supplied_body_digest):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid control request body")
+        canonical = "\n".join((
+            request.method.upper(), request.url.path, timestamp_text, nonce,
+            body_digest, actor_id, actor_name,
+        ))
+        expected_signature = hmac.new(
+            CONTROL_PANEL_API_KEY.encode("utf-8"),
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected_signature):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid control request signature")
+        try:
+            await db.control_request_nonces.insert_one({
+                "nonce": nonce,
+                "expires_at": now_utc() + timedelta(minutes=5),
+            })
+        except DuplicateKeyError as exc:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Control request replay rejected") from exc
     return {
-        "id": request.headers.get("x-disptchr-actor-id", "control-panel-service").strip()[:120],
-        "name": unquote(
-            request.headers.get("x-disptchr-actor-name", "Ds Panel").strip()
-        )[:120],
+        "id": actor_id,
+        "name": unquote(actor_name)[:120],
     }
 
 
@@ -2821,6 +3135,7 @@ async def control_upload_assignment_attachment(
         raise HTTPException(413, "Each attachment must be 10 MB or smaller")
     if not valid_site_attachment_signature(file.content_type, contents):
         raise HTTPException(400, "The attachment contents do not match its file type")
+    await scan_upload_or_reject(Path(file.filename or "attachment").name, contents)
     attachment_id = str(uuid.uuid4())
     original_name = Path(file.filename or "attachment").name[:240]
     extension = mimetypes.guess_extension(file.content_type) or ""
@@ -3052,15 +3367,37 @@ async def admin_dashboard(admin=Depends(require_admin)):
     now = now_utc()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     today_end = today_start + timedelta(days=1)
-    total_guards = await db.users.count_documents({"role": "employee"})
-    shifts_today = await db.shifts.count_documents({"start": {"$gte": iso(today_start), "$lt": iso(today_end)}})
-    active_clocked = await db.timeclock.count_documents({"clock_out": None})
-    open_incidents = await db.incidents.count_documents({"status": "submitted"})
-    pending_payroll = await db.payroll.count_documents({"status": {"$in": ["submitted", "under_review"]}})
+    allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
+    allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
+    assignment_filter = {"$or": [
+        {"site_id": {"$in": allowed_site_ids}},
+        {"project_id": {"$in": allowed_project_ids}},
+    ]}
+    unassigned_incident_filter = {"$or": [
+        *assignment_filter["$or"],
+        {"site_id": None, "project_id": None},
+        {"site_id": {"$exists": False}, "project_id": {"$exists": False}},
+    ]}
+    assigned_guard_ids = await db.shifts.distinct("user_id", assignment_filter)
+    total_guards = await db.users.count_documents({"role": "employee", "id": {"$in": assigned_guard_ids}})
+    shifts_today = await db.shifts.count_documents({
+        "$and": [assignment_filter, {"start": {"$gte": iso(today_start), "$lt": iso(today_end)}}],
+    })
+    active_clocked = await db.timeclock.count_documents({"$and": [assignment_filter, {"clock_out": None}]})
+    open_incidents = await db.incidents.count_documents({
+        "$and": [unassigned_incident_filter, {"status": "submitted"}],
+    })
+    pending_payroll = await db.payroll.count_documents({
+        "user_id": {"$in": assigned_guard_ids}, "status": {"$in": ["submitted", "under_review"]},
+    })
     recent_incidents = await db.incidents.find(
-        {}, {"_id": 0, "photos": 0, "signature_base64": 0}
+        unassigned_incident_filter,
+        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
     ).sort("created_at", -1).to_list(5)
-    active_entries = await db.timeclock.find({"clock_out": None}, {"_id": 0, "selfie_in": 0}).to_list(20)
+    active_entries = await db.timeclock.find(
+        {"$and": [assignment_filter, {"clock_out": None}]},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+    ).to_list(20)
     if active_entries:
         uids = [e["user_id"] for e in active_entries]
         sids = [e["site_id"] for e in active_entries if e.get("site_id")]
@@ -3125,7 +3462,8 @@ async def admin_get_guard(guard_id: str, admin=Depends(require_admin)):
         s["site"] = await db.sites.find_one({"id": s.get("site_id")}, {"_id": 0}) if s.get("site_id") else None
         s["project"] = await db.projects.find_one({"id": s.get("project_id")}, {"_id": 0}) if s.get("project_id") else None
     recent_clock = await db.timeclock.find(
-        {"user_id": guard_id}, {"_id": 0, "selfie_in": 0, "selfie_out": 0}
+        {"user_id": guard_id},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     ).sort("clock_in", -1).to_list(10)
     equipment = await db.equipment.find({"user_id": guard_id}, {"_id": 0}).to_list(20)
     documents = await db.wallet_documents.find({"user_id": guard_id}, {"_id": 0}).sort("uploaded_at", -1).to_list(50)
@@ -3488,9 +3826,18 @@ async def admin_list_incidents(
     admin=Depends(require_admin),
     inc_status: Optional[str] = Query(None, alias="status"),
 ):
-    q: dict = {}
+    assigned_sites = await assigned_site_ids(admin, include_inactive=True)
+    assigned_projects = await assigned_project_ids(admin, include_inactive=True)
+    q: dict = {"$or": [
+        {"site_id": {"$in": assigned_sites}},
+        {"project_id": {"$in": assigned_projects}},
+        {"site_id": None, "project_id": None},
+        {"site_id": {"$exists": False}, "project_id": {"$exists": False}},
+    ]}
     if inc_status: q["status"] = inc_status
-    items = await db.incidents.find(q, {"_id": 0, "photos": 0, "signature_base64": 0}).sort("created_at", -1).to_list(200)
+    items = await db.incidents.find(
+        q, {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+    ).sort("created_at", -1).to_list(200)
     if items:
         sids = list({i["site_id"] for i in items if i.get("site_id")})
         if sids:
@@ -3502,12 +3849,20 @@ async def admin_list_incidents(
 
 @api.put("/admin/incidents/{inc_id}")
 async def admin_update_incident(inc_id: str, body: AdminUpdateIncidentIn, admin=Depends(require_admin)):
+    incident = await db.incidents.find_one({"id": inc_id}, {"_id": 0})
+    if not incident:
+        raise HTTPException(404, "Incident not found")
+    await require_manager_record_access(
+        admin, incident.get("site_id"), incident.get("project_id"), allow_unassigned=True,
+    )
     update: dict = {"status": body.status, "reviewed_by": admin["id"], "reviewed_at": iso(now_utc())}
     if body.notes: update["review_notes"] = body.notes
     r = await db.incidents.update_one({"id": inc_id}, {"$set": update})
     if r.matched_count == 0:
         raise HTTPException(404, "Incident not found")
-    return await db.incidents.find_one({"id": inc_id}, {"_id": 0, "photos": 0, "signature_base64": 0})
+    return await db.incidents.find_one(
+        {"id": inc_id}, {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+    )
 
 
 # ============================================================
@@ -3717,6 +4072,11 @@ async def parse_timesheet_upload(
     admin=Depends(require_admin),
 ):
     data = await file.read()
+    if not data:
+        raise HTTPException(400, "The timesheet is empty")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "The timesheet must be 10 MB or smaller")
+    await scan_upload_or_reject(Path(file.filename or "timesheet.xlsx").name, data)
     from_d = date.fromisoformat(from_date) if from_date else None
     to_d   = date.fromisoformat(to_date)   if to_date   else None
     try:
@@ -3958,10 +4318,17 @@ async def admin_list_timeclock(
     user_id: Optional[str] = None,
     active_only: bool = False,
 ):
-    q: dict = {}
+    allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
+    allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
+    q: dict = {"$or": [
+        {"site_id": {"$in": allowed_site_ids}},
+        {"project_id": {"$in": allowed_project_ids}},
+    ]}
     if user_id: q["user_id"] = user_id
     if active_only: q["clock_out"] = None
-    entries = await db.timeclock.find(q, {"_id": 0, "selfie_in": 0, "selfie_out": 0}).sort("clock_in", -1).to_list(200)
+    entries = await db.timeclock.find(
+        q, {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+    ).sort("clock_in", -1).to_list(200)
     if entries:
         uids = list({e["user_id"] for e in entries})
         sids = list({e["site_id"] for e in entries if e.get("site_id")})
@@ -3982,6 +4349,7 @@ async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, ad
     current = await db.timeclock.find_one({"id": entry_id})
     if not current:
         raise HTTPException(404, "Timeclock entry not found")
+    await require_manager_record_access(admin, current.get("site_id"), current.get("project_id"))
     merged = {**current, **update}
     if "clock_in" in update or "clock_out" in update:
         try:
@@ -4009,7 +4377,27 @@ async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, ad
     await db.timeclock.update_one({"id": entry_id}, {"$set": update})
     if current.get("shift_id") and "hours_worked" in update:
         await db.shifts.update_one({"id": current["shift_id"]}, {"$set": {"hours_worked": update["hours_worked"]}})
-    return await db.timeclock.find_one({"id": entry_id}, {"_id": 0, "selfie_in": 0, "selfie_out": 0})
+    return await db.timeclock.find_one(
+        {"id": entry_id},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+    )
+
+
+@api.get("/admin/timeclock/{entry_id}/selfies/{capture}")
+async def admin_get_timeclock_selfie(
+    entry_id: str,
+    capture: Literal["clock-in", "clock-out"],
+    admin=Depends(require_admin),
+):
+    entry = await db.timeclock.find_one({"id": entry_id}, {"_id": 0})
+    if not entry:
+        raise HTTPException(404, "Timeclock entry not found")
+    await require_manager_record_access(admin, entry.get("site_id"), entry.get("project_id"))
+    media = entry.get("selfie_in_media" if capture == "clock-in" else "selfie_out_media")
+    if not media:
+        raise HTTPException(404, "Selfie not found")
+    extension = mimetypes.guess_extension(media.get("content_type") or "") or ".img"
+    return await private_media_response(media, f"{entry_id}-{capture}{extension}")
 
 
 # ============================================================
@@ -4027,11 +4415,19 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
         f"{body.latitude:.5f},{body.longitude:.5f}"
         if location_available else "unavailable"
     )
+    active_timeclock = await db.timeclock.find_one(
+        {"user_id": user["id"], "clock_out": None},
+        {"_id": 0, "site_id": 1, "project_id": 1},
+    )
+    site_id = (active_timeclock or {}).get("site_id")
+    project_id = (active_timeclock or {}).get("project_id")
     alert = {
         "id": alert_id,
         "user_id": user["id"],
         "user_name": user["full_name"],
         "employee_number": user.get("employee_number"),
+        "site_id": site_id,
+        "project_id": project_id,
         "latitude": body.latitude,
         "longitude": body.longitude,
         "location_available": location_available,
@@ -4048,21 +4444,29 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
         "user_id": user["id"],
         "user_name": user["full_name"],
         "type": "incident",
-        "site_id": None,
+        "site_id": site_id,
+        "project_id": project_id,
         "description": f"SOS ALERT triggered by {user['full_name']}. GPS: {location_text}. {body.message or ''}".strip(),
         "severity": "critical",
         "witness_name": None,
         "witness_contact": None,
-        "photos": [],
-        "signature_base64": None,
+        "photo_media": [],
+        "photo_count": 0,
+        "attestation": {
+            "source": "sos",
+            "user_id": user["id"],
+            "user_name": user["full_name"],
+            "attested_at": iso(now),
+        },
         "status": "open",
         "sos_alert_id": alert_id,
         "created_at": iso(now),
         "audit_trail": [],
     }
     await db.incidents.insert_one(incident)
-    admins = await active_managers_with_permission(
-        "sos.manage", {"id": 1, "email": 1, "phone": 1, "_id": 0}
+    admins = await managers_with_permission_for_assignment(
+        "sos.manage", {"id": 1, "email": 1, "phone": 1, "_id": 0},
+        site_id=site_id, project_id=project_id,
     )
     admin_ids = [a["id"] for a in admins]
     push_location = f" · {body.latitude:.4f},{body.longitude:.4f}" if location_available else " · GPS unavailable"
@@ -4102,8 +4506,16 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
 
 @api.get("/sos/active")
 async def list_sos_active(admin=Depends(require_admin)):
+    allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
+    allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
+    access_filter = {"$or": [
+        {"site_id": {"$in": allowed_site_ids}},
+        {"project_id": {"$in": allowed_project_ids}},
+        {"site_id": None, "project_id": None},
+        {"site_id": {"$exists": False}, "project_id": {"$exists": False}},
+    ]}
     alerts = await db.sos_alerts.find(
-        {"status": {"$in": ["active", "acknowledged"]}}, {"_id": 0}
+        {"$and": [access_filter, {"status": {"$in": ["active", "acknowledged"]}}]}, {"_id": 0}
     ).sort("created_at", -1).to_list(50)
     uids = list({a["user_id"] for a in alerts})
     if uids:
@@ -4115,19 +4527,31 @@ async def list_sos_active(admin=Depends(require_admin)):
 
 @api.get("/sos/history")
 async def sos_history(admin=Depends(require_admin)):
-    alerts = await db.sos_alerts.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
+    allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
+    alerts = await db.sos_alerts.find({"$or": [
+        {"site_id": {"$in": allowed_site_ids}},
+        {"project_id": {"$in": allowed_project_ids}},
+        {"site_id": None, "project_id": None},
+        {"site_id": {"$exists": False}, "project_id": {"$exists": False}},
+    ]}, {"_id": 0}).sort("created_at", -1).to_list(100)
     return {"alerts": alerts}
 
 
 @api.post("/sos/{alert_id}/acknowledge")
 async def acknowledge_sos(alert_id: str, admin=Depends(require_admin)):
+    alert = await db.sos_alerts.find_one({"id": alert_id}, {"_id": 0})
+    if not alert:
+        raise HTTPException(404, "Alert not found")
+    await require_manager_record_access(
+        admin, alert.get("site_id"), alert.get("project_id"), allow_unassigned=True,
+    )
     r = await db.sos_alerts.update_one(
         {"id": alert_id, "status": "active"},
         {"$set": {"status": "acknowledged", "acknowledged_by": admin["id"], "acknowledged_at": iso(now_utc())}},
     )
     if r.matched_count == 0:
         raise HTTPException(404, "Alert not found or already acknowledged")
-    alert = await db.sos_alerts.find_one({"id": alert_id}, {"_id": 0})
     if alert:
         await send_push(
             [alert["user_id"]],
@@ -4138,6 +4562,12 @@ async def acknowledge_sos(alert_id: str, admin=Depends(require_admin)):
 
 @api.post("/sos/{alert_id}/resolve")
 async def resolve_sos(alert_id: str, admin=Depends(require_admin)):
+    alert = await db.sos_alerts.find_one({"id": alert_id}, {"_id": 0})
+    if not alert:
+        raise HTTPException(404, "Alert not found")
+    await require_manager_record_access(
+        admin, alert.get("site_id"), alert.get("project_id"), allow_unassigned=True,
+    )
     r = await db.sos_alerts.update_one(
         {"id": alert_id, "status": {"$in": ["active", "acknowledged"]}},
         {"$set": {"status": "resolved", "resolved_at": iso(now_utc()), "resolved_by": admin["id"]}},
@@ -4158,9 +4588,15 @@ _INCIDENT_STATUSES = {"submitted", "open", "under_review", "escalated", "resolve
 async def update_incident_status(inc_id: str, body: IncidentStatusIn, admin=Depends(require_admin)):
     if body.status not in _INCIDENT_STATUSES:
         raise HTTPException(400, f"Invalid status. Must be one of: {', '.join(_INCIDENT_STATUSES)}")
-    inc = await db.incidents.find_one({"id": inc_id}, {"_id": 0, "photos": 0, "signature_base64": 0})
+    inc = await db.incidents.find_one(
+        {"id": inc_id},
+        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+    )
     if not inc:
         raise HTTPException(404, "Incident not found")
+    await require_manager_record_access(
+        admin, inc.get("site_id"), inc.get("project_id"), allow_unassigned=True,
+    )
     now = now_utc()
     update: dict = {"status": body.status, "updated_at": iso(now), "last_updated_by": admin["id"]}
     if body.assigned_to:
@@ -4174,7 +4610,10 @@ async def update_incident_status(inc_id: str, body: IncidentStatusIn, admin=Depe
     elif body.status in ("escalated", "under_review"):
         label = "Escalated" if body.status == "escalated" else "Under Review"
         await notif.save_inapp(db, [inc["user_id"]], f"Incident {label}", f"Your report is now {body.status.replace('_',' ')}. {body.note or ''}".strip(), category="incident")
-    return await db.incidents.find_one({"id": inc_id}, {"_id": 0, "photos": 0, "signature_base64": 0})
+    return await db.incidents.find_one(
+        {"id": inc_id},
+        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+    )
 
 
 @api.get("/incidents/{inc_id}")
@@ -4184,9 +4623,15 @@ async def get_incident(inc_id: str, user=Depends(get_current_user)):
         enforce_manager_permission(user, "incidents.manage")
     else:
         q["user_id"] = user["id"]
-    inc = await db.incidents.find_one(q, {"_id": 0, "photos": 0, "signature_base64": 0})
+    inc = await db.incidents.find_one(
+        q, {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+    )
     if not inc:
         raise HTTPException(404, "Incident not found")
+    if user["role"] == "admin":
+        await require_manager_record_access(
+            user, inc.get("site_id"), inc.get("project_id"), allow_unassigned=True,
+        )
     return inc
 
 
@@ -4219,7 +4664,8 @@ async def location_ping(body: LocationPingIn, user=Depends(get_current_user)):
 async def live_locations(admin=Depends(require_admin)):
     """All guards currently clocked in with their last GPS ping."""
     active_entries = await db.timeclock.find(
-        {"clock_out": None}, {"_id": 0, "selfie_in": 0, "selfie_out": 0}
+        {"clock_out": None},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     ).to_list(200)
     if not active_entries:
         return {"guards": []}
@@ -4527,7 +4973,7 @@ async def calculate_payroll(body: PayrollCalculateIn, admin=Depends(require_admi
     entries = await db.timeclock.find(
         {"user_id": body.user_id, "clock_out": {"$ne": None},
          "clock_in": {"$gte": iso(ps), "$lte": iso(pe + timedelta(days=1))}},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0},
+        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     ).to_list(200)
     total_hours = sum(e.get("hours_worked") or 0 for e in entries)
     regular_hours = min(total_hours, body.overtime_threshold)

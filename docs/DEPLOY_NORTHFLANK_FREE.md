@@ -15,7 +15,7 @@ The Manager Portal remains a separately built application and the worker remains
 - Build context: `/`
 - Public port: `8080` over HTTP (Northflank terminates TLS)
 - Liveness path: `/healthz`
-- Dependency readiness path: `/api/health`
+- Dependency readiness path: `/readyz` (the API also exposes `/api/health`)
 - Manager Portal: `/manager/`
 - API: `/api/`
 - Metrics: `/internal/metrics` with `x-metrics-token`
@@ -34,6 +34,7 @@ All secrets belong in the deployment platform, never in Git.
 | Web | `CORS_ORIGINS=https://workforce.example.com,https://panel.example.com` |
 | Redis | `RATE_LIMIT_STORAGE_URI` using `rediss://` where supported |
 | Private files | `STORAGE_BACKEND=s3`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| Upload scanning | `MALWARE_SCAN_MODE=clamav`, `CLAMAV_HOST`, `CLAMAV_PORT=3310` for a private internal ClamAV service |
 | Email | `SENDGRID_API_KEY`, `SENDGRID_FROM_EMAIL` for a verified sender |
 | SMS | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` |
 | Company | `DISPATCH_PHONE` in E.164 format |

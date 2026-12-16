@@ -16,6 +16,7 @@ import { NotificationsProvider } from "@/src/context/NotificationsContext";
 import { theme } from "@/src/theme";
 import { api } from "@/src/api/client";
 import { ErrorBoundary } from "@/src/components/ErrorBoundary";
+import "@/src/background/locationTracking";
 
 // Push notification module-scope setup
 if (Platform.OS !== "web") {

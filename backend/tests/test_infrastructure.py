@@ -63,6 +63,26 @@ def test_production_rejects_local_storage(tmp_path, monkeypatch):
         ObjectStorage(tmp_path, production=True)
 
 
+def test_production_rejects_insecure_s3_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("STORAGE_BACKEND", "s3")
+    monkeypatch.setenv("S3_BUCKET", "private-test-bucket")
+    monkeypatch.setenv("S3_ENDPOINT_URL", "http://object-store.example")
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="must use HTTPS"):
+        ObjectStorage(tmp_path, production=True)
+
+
+def test_s3_static_credentials_must_be_configured_as_a_pair(tmp_path, monkeypatch):
+    monkeypatch.setenv("STORAGE_BACKEND", "s3")
+    monkeypatch.setenv("S3_BUCKET", "private-test-bucket")
+    monkeypatch.delenv("S3_ENDPOINT_URL", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "key-only")
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="configured together"):
+        ObjectStorage(tmp_path, production=False)
+
+
 def test_notification_job_is_persisted_without_logging_payload():
     database = FakeDatabase()
     job_id = asyncio.run(enqueue(database, "email", {"to": "guard@example.com", "subject": "Notice"}, "notice:1"))

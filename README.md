@@ -33,7 +33,11 @@ When local MongoDB is selected, its WiredTiger data defaults to a stable folder 
 - uploaded evidence and pay stubs use private object storage in production and short-lived scoped download tokens;
 - rate limits use shared Redis in production;
 - notification delivery uses a durable MongoDB outbox with a separate worker, retry/backoff, leases, and dead-letter state;
-- readiness checks cover MongoDB and object storage; metrics require a bearer token.
+- every uploaded document, image, selfie, incident photo and timesheet is type-checked and malware-scanned before persistence; production requires a private ClamAV service;
+- readiness checks cover MongoDB, Redis, private object storage, ClamAV and the notification-worker heartbeat; metrics require a bearer token.
+
+Before the first production release that contains private media storage, run
+`python backend/migrate_inline_media.py` once from a deployment shell. The resumable migration scans legacy MongoDB base64 selfies and incident photos, writes them to the configured private object store, and removes the inline copies only after the database update succeeds. An exit code of `2` means invalid legacy images still require manual review.
 
 ## Verification
 

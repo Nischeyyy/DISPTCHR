@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import { api, setSession, getToken, revokeSession, setUnauthorizedHandler } from '../api/client';
+import { stopDutyLocationTracking } from '../background/locationTracking';
 
 type User = {
   id: string;
@@ -61,6 +62,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Only show "session expired" if the user was actually authenticated — not on bootstrap 401s.
   useEffect(() => {
     setUnauthorizedHandler(async () => {
+      await stopDutyLocationTracking().catch(() => undefined);
       await setSession(null, null);
       setUser(null);
       if (wasAuthenticated.current) setSessionExpired(true);
@@ -91,6 +93,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
+    await stopDutyLocationTracking().catch(() => undefined);
     await revokeSession();
     setUser(null);
   };

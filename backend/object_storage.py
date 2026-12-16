@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import boto3
 from botocore.config import Config
@@ -23,6 +24,12 @@ class ObjectStorage:
             raise RuntimeError("STORAGE_BACKEND=s3 is required in production")
         if self.backend == "s3" and not self.bucket:
             raise RuntimeError("S3_BUCKET is required when STORAGE_BACKEND=s3")
+        if production and self.endpoint and urlparse(self.endpoint).scheme != "https":
+            raise RuntimeError("S3_ENDPOINT_URL must use HTTPS in production")
+        access_key = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+        secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+        if bool(access_key) != bool(secret_key):
+            raise RuntimeError("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be configured together")
         self.root.mkdir(parents=True, exist_ok=True)
         self._client = None
 

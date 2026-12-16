@@ -28,7 +28,7 @@ export default function Incidents() {
   const [witnessName, setWitnessName] = useState("");
   const [witnessPhone, setWitnessPhone] = useState("");
   const [photos, setPhotos] = useState<string[]>([]);
-  const [signed, setSigned] = useState(false);
+  const [attested, setAttested] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [items, setItems] = useState<any[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -56,18 +56,18 @@ export default function Incidents() {
   const submit = async () => {
     setError(null);
     if (description.trim().length < 10) { setError("Description too short (min 10 chars)"); return; }
-    if (!signed) { setError("Digital signature required"); return; }
+    if (!attested) { setError("You must certify the report before submitting it."); return; }
     setSubmitting(true);
     try {
       await api("/incidents", { method: "POST", body: {
         type, description: description.trim(), severity,
         witness_name: witnessName || undefined, witness_contact: witnessPhone || undefined,
-        photos, signature_base64: "signed",
+        photos, attested: true,
       } });
       hapticSuccess();
       setToast("Report submitted");
       setTimeout(() => setToast(null), 2500);
-      setDescription(""); setWitnessName(""); setWitnessPhone(""); setPhotos([]); setSigned(false);
+      setDescription(""); setWitnessName(""); setWitnessPhone(""); setPhotos([]); setAttested(false);
       setTab("history");
       await loadHistory();
     } catch (e: any) { setError(e.message); }
@@ -138,9 +138,11 @@ export default function Incidents() {
               </Pressable>
             </View>
 
-            <Text style={styles.label}>Signature</Text>
-            <Pressable testID="signature-pad" onPress={() => setSigned((v) => !v)} style={[styles.sigPad, signed && styles.sigPadSigned]} accessibilityLabel={signed ? "Signed. Tap to remove signature." : "Tap to sign."} accessibilityRole="button">
-              <Text style={[styles.sigText, signed && { color: theme.colors.text }]}>{signed ? "✓ Signed" : "Tap to sign"}</Text>
+            <Text style={styles.label}>Certification</Text>
+            <Pressable testID="incident-attestation" onPress={() => setAttested((v) => !v)} style={[styles.sigPad, attested && styles.sigPadSigned]} accessibilityLabel={attested ? "Report certified. Tap to withdraw certification." : "Certify this incident report."} accessibilityRole="checkbox" accessibilityState={{ checked: attested }}>
+              <Text style={[styles.sigText, attested && { color: theme.colors.text }]}>
+                {attested ? "✓ Certified as complete and accurate" : "I certify this report is complete and accurate to the best of my knowledge"}
+              </Text>
             </Pressable>
 
             {error && <Text style={styles.error}>{error}</Text>}

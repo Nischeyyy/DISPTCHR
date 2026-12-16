@@ -102,6 +102,16 @@ def main() -> int:
     if not access_key and not value("AWS_WEB_IDENTITY_TOKEN_FILE") and not value("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"):
         errors.append("S3 credentials are required unless the runtime supplies an AWS identity")
 
+    if value("MALWARE_SCAN_MODE") != "clamav":
+        errors.append("MALWARE_SCAN_MODE must be clamav")
+    require("CLAMAV_HOST")
+    try:
+        clamav_port = int(value("CLAMAV_PORT") or "3310")
+        if not 1 <= clamav_port <= 65535:
+            raise ValueError
+    except ValueError:
+        errors.append("CLAMAV_PORT must be between 1 and 65535")
+
     sendgrid_key = require("SENDGRID_API_KEY")
     if sendgrid_key and not sendgrid_key.startswith("SG."):
         errors.append("SENDGRID_API_KEY does not have the expected SendGrid format")

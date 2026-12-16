@@ -94,6 +94,33 @@ def test_timeclock_selfie_must_be_a_real_supported_image():
     assert server.valid_selfie_base64("not-base64") is False
 
 
+def test_incident_requires_explicit_true_attestation():
+    with pytest.raises(Exception):
+        server.IncidentIn(type="incident", description="A complete report", attested=False)
+    incident = server.IncidentIn(type="incident", description="A complete report", attested=True)
+    assert incident.attested is True
+
+
+def test_private_image_storage_uses_detected_type_and_opaque_key(monkeypatch):
+    class FakeStorage:
+        def __init__(self):
+            self.saved = None
+
+        async def put(self, key, content, content_type):
+            self.saved = (key, content, content_type)
+
+    fake = FakeStorage()
+    monkeypatch.setattr(server, "storage", fake)
+    contents = b"\x89PNG\r\n\x1a\nprivate-image"
+    media = asyncio.run(server.store_private_image("incidents/incident-1", contents))
+    assert fake.saved[0].startswith("private-media/incidents/incident-1/")
+    assert fake.saved[0].endswith(".png")
+    assert fake.saved[1] == contents
+    assert fake.saved[2] == "image/png"
+    assert media["storage_key"] == fake.saved[0]
+    assert media["byte_size"] == len(contents)
+
+
 @pytest.mark.parametrize("category,filename", [
     ("../attachments", "file.pdf"),
     ("attachments", "../file.pdf"),

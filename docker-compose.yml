@@ -12,8 +12,10 @@ services:
     ports:
       - "80"
     depends_on:
-      - api
-      - manager-portal
+      api:
+        condition: service_healthy
+      manager-portal:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost/healthz"]
@@ -49,6 +51,10 @@ services:
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      MALWARE_SCAN_MODE: clamav
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: 3310
+      CLAMAV_TIMEOUT_SECONDS: ${CLAMAV_TIMEOUT_SECONDS:-15}
       # Transactional email and SMS are required for a production release.
       SENDGRID_API_KEY: ${SENDGRID_API_KEY:?Set a SendGrid API key}
       SENDGRID_FROM_EMAIL: ${SENDGRID_FROM_EMAIL:?Set a verified sender address}
@@ -58,8 +64,11 @@ services:
       DISPATCH_PHONE: ${DISPATCH_PHONE:?Set the real company dispatch number in E.164 format}
       EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
     restart: unless-stopped
+    depends_on:
+      clamav:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8001/api/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8001/internal/live"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -87,5 +96,20 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  clamav:
+    image: clamav/clamav:1.5.5-debian13-slim
+    restart: unless-stopped
+    volumes:
+      - clamav-data:/var/lib/clamav
+    healthcheck:
+      test: ["CMD", "clamdscan", "--ping", "1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 5
+
+volumes:
+  clamav-data:
 
 # The directors' Disptchr Panel is deployed from its separate repository.

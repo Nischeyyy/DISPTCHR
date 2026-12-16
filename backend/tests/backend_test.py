@@ -60,6 +60,24 @@ def expect(response, status_code):
     return response.json() if response.content else None
 
 
+def signed_control_headers(method: str, path: str, body: bytes = b"", nonce: str | None = None):
+    timestamp = str(int(time.time()))
+    request_nonce = nonce or str(uuid.uuid4())
+    actor_id = "github-e2e-signed"
+    actor_name = "Signed%20E2E%20Request"
+    body_digest = hashlib.sha256(body).hexdigest()
+    canonical = "\n".join((method.upper(), path, timestamp, request_nonce, body_digest, actor_id, actor_name))
+    return {
+        "x-disptchr-control-key": CONTROL_KEY,
+        "x-disptchr-actor-id": actor_id,
+        "x-disptchr-actor-name": actor_name,
+        "x-disptchr-timestamp": timestamp,
+        "x-disptchr-nonce": request_nonce,
+        "x-disptchr-body-sha256": body_digest,
+        "x-disptchr-signature": hmac.new(CONTROL_KEY.encode(), canonical.encode(), hashlib.sha256).hexdigest(),
+    }
+
+
 @pytest.fixture(scope="session", autouse=True)
 def bootstrap_disposable_environment(session):
     """Create a complete disposable company dataset through public application APIs only."""
@@ -307,6 +325,13 @@ def test_root(session):
     r = session.get(f"{BASE_URL}/api/")
     assert r.status_code == 200
     assert r.json().get("status") == "online"
+
+
+def test_signed_control_request_rejects_replay(session):
+    path = "/api/control/health"
+    headers = signed_control_headers("GET", path)
+    expect(session.get(f"{BASE_URL}{path}", headers=headers), 200)
+    expect(session.get(f"{BASE_URL}{path}", headers=headers), 401)
 
 
 # ---- auth ----
@@ -725,23 +750,26 @@ class TestIncidents:
             "type": "incident",
             "description": "TEST_incident description",
             "severity": "low",
-            "photos": ["iVBORw0K"],
-            "signature_base64": "abc",
+            "photos": ["iVBORw0KGgo="],
+            "attested": True,
         }
         r = session.post(f"{BASE_URL}/api/incidents", headers=guard_headers, json=payload)
         assert r.status_code == 200
         d = r.json()
         assert d["status"] == "submitted"
-        # photos + signature must not be in response
+        # Private media metadata must not be in the response.
         assert "photos" not in d
+        assert "photo_media" not in d
         assert "signature_base64" not in d
+        assert d["photo_count"] == 1
+        assert d["attestation"]["user_id"]
 
         r2 = session.get(f"{BASE_URL}/api/incidents", headers=guard_headers)
         assert r2.status_code == 200
         items = r2.json()["incidents"]
         found = next((i for i in items if i["id"] == d["id"]), None)
         assert found is not None
-        assert "photos" not in found and "signature_base64" not in found
+        assert "photos" not in found and "photo_media" not in found and "signature_base64" not in found
 
 
 # ---- payroll ----
