@@ -70,7 +70,7 @@ The present two-service free plan has no spare service and the 512 MB applicatio
 2. Create managed Redis and the private S3-compatible bucket and credentials.
 3. Verify the SendGrid sender and Twilio sending number.
 4. Generate independent production JWT, PII-encryption, control, metrics, and panel-encryption secrets.
-5. Deploy the workforce service and verify `/healthz` and `/api/health`.
+5. Deploy the workforce service privately and verify `/healthz` and `/readyz`. Run `cd /app/backend && python check_private_storage.py` with the runtime identity. Follow the private storage procedure in `docs/PRODUCTION_READINESS.md`.
 6. Apply the Ds Panel database migration, deploy Ds Panel, and verify `/api/live` and `/api/ready`.
 7. Add the final custom domains and then set the two Ds Panel workforce URLs.
 8. Link the live Skyhawk partner-login page only after both readiness checks pass.

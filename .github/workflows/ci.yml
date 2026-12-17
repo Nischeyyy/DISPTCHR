@@ -26,7 +26,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m py_compile server.py notifications.py object_storage.py malware_scanner.py migrate_inline_media.py jobs.py job_worker.py worker_healthcheck.py
       - run: pip-audit -r requirements.txt
-      - run: bandit -q -r server.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py verify_recovery.py
+      - run: bandit -q -r server.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py verify_recovery.py check_private_storage.py
       - run: pytest tests -q
 
   disposable-api-e2e:

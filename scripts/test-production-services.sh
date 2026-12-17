@@ -68,6 +68,7 @@ if ! probe ready; then
   docker logs "$network-app" --tail 24
   exit 1
 fi
+docker exec -u disptchr -w /app/backend "$network-app" python check_private_storage.py
 docker stop -t 2 "$network-scanner" >/dev/null
 probe scanner-down
 docker start "$network-scanner" >/dev/null

@@ -57,7 +57,7 @@ Use the deployment platform's secret store. Never place real values in Git, buil
 1. Complete every local gate in `docs/PRODUCTION_READINESS.md` on the exact commit to deploy.
 2. Rotate exposed credentials and create separate staging and production values.
 3. Provision managed MongoDB, Redis, private object storage, notification providers, monitoring, and backups.
-4. Set all variables for both `api` and `notification-worker`. Keep only `edge` public.
+4. Set all variables for both `api` and `notification-worker`. Keep only `edge` public. Run `python check_private_storage.py` inside the API image with the runtime identity before accepting uploads. Follow the private storage procedure in `docs/PRODUCTION_READINESS.md`.
 5. Deploy to staging and verify `/internal/live`, `/api/health`, authenticated manager login/MFA, control-panel health, file upload/download, one notification per channel, and worker heartbeat.
 6. Restore a backup into an isolated environment and record the result.
 7. Run the smoke/load/security test plan, then promote the same image digests to production.
