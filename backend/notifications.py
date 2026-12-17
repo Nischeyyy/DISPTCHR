@@ -78,7 +78,7 @@ async def send_email(
 async def send_sms(to_phone: str, body: str) -> bool:
     """Send an SMS via Twilio. Returns True on success."""
     if not SMS_ENABLED:
-        logger.debug("SMS not configured — skipping to %s", to_phone)
+        logger.debug("SMS delivery is not configured")
         return False
     if not to_phone or not to_phone.strip():
         return False

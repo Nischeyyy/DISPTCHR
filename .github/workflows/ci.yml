@@ -141,3 +141,8 @@ jobs:
       - run: docker build --tag disptchr-manager:ci manager-portal
       - run: docker build --tag disptchr-edge:ci deploy/edge
       - run: docker build --tag disptchr-northflank:ci --file Dockerfile.northflank .
+      - name: Verify production routing configuration
+        run: |
+          docker run --rm --entrypoint nginx disptchr-edge:ci -t
+          docker run --rm --entrypoint nginx disptchr-manager:ci -t
+          docker run --rm --entrypoint /usr/sbin/nginx disptchr-northflank:ci -t

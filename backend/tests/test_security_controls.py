@@ -17,6 +17,22 @@ def request(path="/api/auth/register"):
     return Request({"type": "http", "method": "POST", "path": path, "headers": [], "client": ("127.0.0.1", 1234)})
 
 
+def test_observability_bounds_unknown_routes_and_counts_exceptions():
+    probe = request("/unmatched/private-record-123")
+    probe.scope["headers"] = [(b"x-request-id", b"untrusted request id")]
+    counter = server.HTTP_REQUESTS.labels("POST", "unmatched", "500")
+    before = counter._value.get()
+
+    async def fail(_request):
+        raise RuntimeError("unavailable")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(server.request_observability(probe, fail))
+    assert counter._value.get() == before + 1
+    assert probe.state.request_id != "untrusted request id"
+    assert b"private-record-123" not in server.generate_latest()
+
+
 def test_public_guard_registration_is_closed_by_default(monkeypatch):
     monkeypatch.setattr(server, "ALLOW_PUBLIC_REGISTRATION", False)
     body = server.RegisterIn(email="guard@example.com", password="long-enough-password", full_name="Test Guard")

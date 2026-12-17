@@ -41,7 +41,7 @@ async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
         registrations = await db.push_tokens.find(
             {"user_id": {"$in": payload.get("recipients", [])}},
             token_projection,
-        ).to_list(1000)
+        ).to_list(None)
         tokens = list(dict.fromkeys(item["device_token"] for item in registrations if item.get("device_token")))
         if not tokens:
             return
@@ -63,7 +63,7 @@ async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
             if len(tickets) != len(batch):
                 raise RuntimeError("Expo returned an incomplete push ticket response")
             for token, ticket in zip(batch_tokens, tickets):
-                if ticket.get("status") != "error":
+                if ticket.get("status") == "ok" and ticket.get("id"):
                     continue
                 if ticket.get("details", {}).get("error") == "DeviceNotRegistered":
                     await db.push_tokens.delete_many({"device_token": token})

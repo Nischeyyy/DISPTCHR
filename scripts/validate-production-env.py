@@ -111,6 +111,11 @@ def main() -> int:
             raise ValueError
     except ValueError:
         errors.append("CLAMAV_PORT must be between 1 and 65535")
+    try:
+        if not 1 <= int(value("CLAMAV_TIMEOUT_SECONDS") or "15") <= 120:
+            raise ValueError
+    except ValueError:
+        errors.append("CLAMAV_TIMEOUT_SECONDS must be between 1 and 120")
 
     sendgrid_key = require("SENDGRID_API_KEY")
     if sendgrid_key and not sendgrid_key.startswith("SG."):

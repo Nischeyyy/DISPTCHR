@@ -234,3 +234,30 @@ def test_worker_sends_expo_push_and_removes_expired_device_token():
     assert client.requests[0][1][0]["to"] == "ExponentPushToken[active]"
     assert client.requests[0][1][0]["data"] == {"screen": "schedule"}
     assert database.push_tokens.deleted == [{"device_token": "ExponentPushToken[expired]"}]
+
+
+def test_push_worker_delivers_beyond_first_thousand_registrations():
+    class ManyTokens:
+        def find(self, query, projection):
+            return self
+
+        async def to_list(self, length):
+            return [{"device_token": f"token-{i}"} for i in range(1001)][:length]
+
+    batches = []
+
+    class Client:
+        async def post(self, path, json):
+            batches.append(json)
+            response = PushResponse()
+            response.json = lambda: {"data": [{"status": "ok", "id": m["to"]} for m in json]}
+            return response
+
+    database = PushDatabase()
+    database.push_tokens = ManyTokens()
+    job = {"kind": "push", "payload": {
+        "recipients": ["guard-1"], "data": {"title": "Notice", "message": "Test"},
+    }}
+    asyncio.run(job_worker.deliver(job, Client(), database))
+    assert [len(batch) for batch in batches] == [100] * 10 + [1]
+    assert batches[-1][0]["to"] == "token-1000"

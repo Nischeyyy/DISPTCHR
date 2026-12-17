@@ -907,14 +907,21 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 @app.middleware("http")
 async def request_observability(request: Request, call_next):
-    request_id = request.headers.get("x-request-id", "")[:100] or str(uuid.uuid4())
+    request_id = request.headers.get("x-request-id", "")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", request_id):
+        request_id = str(uuid.uuid4())
     request.state.request_id = request_id
     started = time.perf_counter()
-    response = await call_next(request)
-    route = request.scope.get("route")
-    route_path = getattr(route, "path", request.url.path)
-    HTTP_REQUESTS.labels(request.method, route_path, str(response.status_code)).inc()
-    HTTP_LATENCY.labels(request.method, route_path).observe(time.perf_counter() - started)
+    status = 500
+    method = request.method if request.method in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"} else "OTHER"
+    try:
+        response = await call_next(request)
+        status = response.status_code
+    finally:
+        # Never use arbitrary paths or record identifiers as Prometheus labels.
+        route_path = getattr(request.scope.get("route"), "path", "unmatched")
+        HTTP_REQUESTS.labels(method, route_path, str(status)).inc()
+        HTTP_LATENCY.labels(method, route_path).observe(time.perf_counter() - started)
     response.headers["X-Request-ID"] = request_id
     return response
 
@@ -944,7 +951,7 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
     logger.error(
         "Unhandled exception on %s %s",
         request.method,
-        request.url.path,
+        getattr(request.scope.get("route"), "path", "unmatched"),
         exc_info=exc,
     )
     return JSONResponse(
@@ -4585,7 +4592,7 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
         notif.save_inapp(db, [user["id"]], "SOS Alert Sent", "Your emergency alert has been sent to authorized response managers.", category="sos"),
         return_exceptions=True,
     )
-    logger.warning("SOS triggered by user %s; GPS %s", user["id"], location_text)
+    logger.warning("SOS alert recorded: %s", alert["id"])
     return alert
 
 

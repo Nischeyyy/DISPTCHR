@@ -1,11 +1,11 @@
 # Production readiness report
 
-**Assessment date:** 2026-12-16
+**Assessment date** 2026-12-17
 **Scope:** `Nischeyyy/DISPTCHR` workforce API, Manager Portal, guard application, and the integrated `Nischeyyy/disptchr-panel` directors' website.
 
 ## Release decision
 
-The application code and local integrated runtime are green. Production release is **not yet authorized** because the external production environment, credentials, company accounts, real provider delivery, backup restoration, and store signing have not been supplied or exercised. Those are release blockers, not application placeholders.
+**Production remains on hold.** The code checks below cover disposable test systems. Live credentials, provider delivery, backup recovery, device signing and a deployed staging environment still need verification.
 
 No fake business records, demo accounts, default passwords, or development authentication bypasses are permitted in production. The local workforce database is intentionally empty. The locally imported Master Timesheet is held only in the ignored Panel development database; its source workbook is not part of the current Git tree.
 
@@ -15,14 +15,13 @@ No fake business records, demo accounts, default passwords, or development authe
 | --- | --- | --- |
 | Workforce backend syntax | Green | all production Python modules compile |
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
-| Backend automated tests | Green | 67 core/security tests passed and 27 API workflows passed against a fresh disposable MongoDB database without using company data |
+| Backend automated tests | Green | 73 core and security tests and a separate suite of 27 API workflows against disposable MongoDB |
 | Manager Portal | Green | 17 tests passed and production build passed |
-| Disptchr Panel database | Green | schema v25 is required; production rejects local PostgreSQL and requires TLS; the application has no local data fallback |
-| Disptchr Panel | Green | TypeScript passed; 13 test files with 38 full-stack/unit tests passed; production build passed; dependency audit reports 0 vulnerabilities |
+| Ds Panel database | Green | Schema 26 repairs double-encoded JSON fields. Five business workflows passed on PostgreSQL 17. Production verifies the database certificate and hostname. |
+| Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/49992093237) passed across 47 tests, TypeScript, production build, container build and liveness. |
 | Guard application | Green | lint and TypeScript passed; production configuration validation passed; dependency audit reports 0 vulnerabilities |
 | Native bundles | Green | production-style Expo exports completed for iOS and Android |
 | Integrated local runtime | Green | API, gateway, Manager Portal, Disptchr Panel, control connection, MongoDB, and notification worker health verified |
-| Unfinished-code scan | Green | no TODO, FIXME, coming-soon, not-implemented, fake-data, or placeholder-feature markers in application code; HTML input placeholder text and test mocks are legitimate |
 
 ## Completed full-stack capabilities
 
@@ -57,12 +56,13 @@ No fake business records, demo accounts, default passwords, or development authe
 
 - Master Timesheet import preserves immutable source rows, provenance, row numbers, modified time, SHA-256 fingerprint, and searchable normalized records.
 - Client and subcontractor invoices include editable drafts, line items, integrity validation, enforced forward-only lifecycle transitions, immutable paid/void states, audit history, and generated PDF output.
-- Reconciliation covers selected periods, trailing biweekly totals, YTD totals, client and subcontractor comparisons, duplicates, missing or extreme hours, unmatched accounts, and invoice line/total integrity.
+- The standalone Reconciliation Center was removed from scope. QuickBooks payment matching remains part of the accounting integration.
 - Document Manager is a unified file-explorer workspace with nested folders, bulk drag-and-drop uploads, search/sort/filter controls, tags, favourites, employee association, inherited file/folder permissions, private downloads, storage quotas, attributed activity history, version restoration, copy/move operations, and a recoverable recycle bin. PDF and image files preview inline, DOCX files use a read-only escaped text preview, and XLSX files open in Spreadsheet Studio. Internal shares and token-hashed external links enforce expiry, revocation and optional download limits. Official generated/imported records remain protected from permanent deletion.
 - Audit cases enforce forward-only review/resolution/closure, cannot close with open findings, and lock findings after resolution so concluded evidence cannot be rewritten.
 - Record imports are content-fingerprinted per destination to prevent accidental duplicate ingestion, preserve their source artifact, report invalid rows, and leave summary-only invoice imports in an editable draft state until line integrity is established.
 - Spreadsheet Studio provides a file-explorer workspace with organization sharing, recoverable deletion, FortuneSheet editing, PostgreSQL persistence, version history, and ExcelJS `.xlsx` import/export.
-- TanStack records grids provide consistent sorting, search, pagination and column controls for invoice registers, the Master Timesheet, audit cases/findings, and reconciliation runs/findings while server-side filtering and paging remain authoritative for large datasets.
+- TanStack grids provide sorting, search, pagination and column controls for invoice registers, the Master Timesheet and audit cases.
+- Linked Excel files inherit Document Manager access. Email delivery checks attachment access again at send time. Storage migration verifies downloaded bytes before removing a source copy. A failed storage read preserves the external link download allowance.
 - Report builder, complete PDF reports, audit cases, findings, evidence, activity export, letterhead generation, licensing records, and record import are database-backed and audited.
 - Employment Package creates and stores six separate PDFs: employment summary/acceptance, employee information, direct-deposit authorization, emergency contact, policy/confidentiality, and licence/work eligibility.
 
@@ -71,7 +71,7 @@ No fake business records, demo accounts, default passwords, or development authe
 These items cannot truthfully be marked green from source code or a local machine:
 
 1. **Credential rotation:** rotate every MongoDB password and signing/control secret ever pasted into a chat before using production.
-2. **Production infrastructure:** provision managed MongoDB, PostgreSQL, Redis, private S3-compatible storage, backups, point-in-time recovery, monitoring, log retention, and alert escalation.
+2. Provision managed MongoDB, PostgreSQL, Redis, private S3-compatible storage, ClamAV, backups, point-in-time recovery, monitoring, log retention and alert escalation. Back up the panel database before applying schema 26. Verify recovery in an isolated environment.
 3. **Delivery providers and dispatch line:** configure verified SendGrid, Twilio, Expo Push, and Sentry accounts, provide the real company `DISPATCH_PHONE`, and prove real email, SMS, push, call-link, and error delivery in staging.
 4. **Initial identity:** provision the first real director account and enroll its MFA. No default director exists.
 5. **Business data:** approve and import real manager, guard, site, rate, invoice, and operational data. The workforce development database contains no invented records.
