@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { canResolveSos, isActiveSos, sosCreatedAt, sosMapUrl } from './sosAlerts.js';
+import { canResolveSos, hasNewSos, isActiveSos, sosCreatedAt, sosMapUrl } from './sosAlerts.js';
 
 describe('SOS API contract', () => {
+  it('alarms on replacement alerts even if the total has not changed', () => {
+    const previous = new Set(['first']);
+    expect(hasNewSos(previous, [{ id: 'second', status: 'active' }])).toBe(true);
+    expect(hasNewSos(previous, [{ id: 'first', status: 'active' }])).toBe(false);
+    expect(hasNewSos(previous, [{ id: 'second', status: 'acknowledged' }])).toBe(false);
+  });
+
   it('uses backend lifecycle states for manager actions', () => {
     expect(isActiveSos({ status: 'active' })).toBe(true);
     expect(isActiveSos({ status: 'triggered' })).toBe(false);

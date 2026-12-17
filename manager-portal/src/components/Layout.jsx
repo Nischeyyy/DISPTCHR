@@ -5,7 +5,8 @@ import {
   Megaphone, ShieldCheck, Radio, LogOut, Menu, X, Bird,
   ChevronDown, PhoneCall, QrCode
 } from 'lucide-react';
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { hasNewSos, isActiveSos } from '../domain/sosAlerts.js';
 import { api } from '../api/client.js';
 import { hasManagerPermission, MANAGER_PERMISSIONS } from '../auth/permissions.js';
 
@@ -101,7 +102,8 @@ export default function Layout() {
   const [sosAlerts, setSosAlerts] = useState([]);
   const [sosBannerDismissed, setSosBannerDismissed] = useState(false);
   const [user, setUser] = useState(() => JSON.parse(localStorage.getItem('mgr_user') || '{}'));
-  const prevSosCount = useRef(0);
+  const previousSos = useRef(new Set());
+  const [sosUnavailable, setSosUnavailable] = useState(false);
   const canUseSos = hasManagerPermission(user, MANAGER_PERMISSIONS.sos);
   const visibleNavGroups = NAV_GROUPS
     .map(group => ({ ...group, items: group.items.filter(item => hasManagerPermission(user, item.permission)) }))
@@ -112,29 +114,35 @@ export default function Layout() {
 
   const sosCount = sosAlerts.length;
   useEffect(() => {
-    if (sosCount > prevSosCount.current) {
+    if (hasNewSos(previousSos.current, sosAlerts)) {
       setSosBannerDismissed(false);
       playAlarm();
     }
-    prevSosCount.current = sosCount;
-  }, [sosCount]);
-
-  const pollSos = useCallback(async () => {
-    if (!canUseSos) {
-      setSosAlerts([]);
-      return;
-    }
-    try {
-      const data = await api.sosActive();
-      setSosAlerts(data.alerts || []);
-    } catch (_) {}
-  }, [canUseSos]);
+    previousSos.current = new Set(sosAlerts.map(alert => alert.id));
+  }, [sosAlerts]);
 
   useEffect(() => {
-    pollSos();
-    const t = setInterval(pollSos, 4000);
-    return () => clearInterval(t);
-  }, [pollSos]);
+    if (!canUseSos) {
+      setSosAlerts([]);
+      setSosUnavailable(false);
+      return;
+    }
+    let cancelled = false;
+    let timer;
+    async function poll() {
+      try {
+        const data = await api.sosActive();
+        if (cancelled) return;
+        setSosAlerts(data.alerts.filter(isActiveSos));
+        setSosUnavailable(false);
+      } catch {
+        if (!cancelled) setSosUnavailable(true);
+      }
+      if (!cancelled) timer = setTimeout(poll, 4000);
+    }
+    poll();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [canUseSos]);
 
   useEffect(() => {
     let active = true;
@@ -167,7 +175,7 @@ export default function Layout() {
   }
 
   const onSosPage = location.pathname.includes('sos');
-  const showBanner = sosCount > 0 && !sosBannerDismissed && !onSosPage;
+  const showBanner = canUseSos && sosCount > 0 && !sosBannerDismissed && !onSosPage;
 
   const sidebar = (
     <div className="flex flex-col h-full bg-white">
@@ -246,6 +254,11 @@ export default function Layout() {
       <div className="flex-1 flex flex-col overflow-hidden bg-white">
 
         {/* === GLOBAL SOS EMERGENCY BANNER === */}
+        {canUseSos && sosUnavailable && (
+          <div role="alert" className="px-4 py-2 bg-amber-100 text-amber-950">
+            SOS updates unavailable. Alerts may be out of date. Retrying automatically.
+          </div>
+        )}
         {showBanner && (
           <div className="flex-shrink-0 bg-red-600 text-white px-4 py-3 flex items-center gap-3 z-30 animate-pulse">
             <PhoneCall size={20} className="flex-shrink-0" />
@@ -254,7 +267,7 @@ export default function Layout() {
                 EMERGENCY — {sosCount} active SOS alert{sosCount > 1 ? 's' : ''}
               </span>
               <span className="text-red-200 text-sm ml-2 hidden sm:inline">
-                {sosAlerts.map(a => a.guard_name || a.user_id).filter(Boolean).join(', ')}
+                {sosAlerts.map(a => a.user_name || a.user?.full_name).filter(Boolean).join(', ')}
               </span>
             </div>
             <button

@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import signal
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -19,14 +20,175 @@ MONGO_URL = os.environ["MONGO_URL"]
 DB_NAME = os.environ["DB_NAME"]
 EXPO_ACCESS_TOKEN = os.environ.get("EXPO_ACCESS_TOKEN", "")
 MAX_ATTEMPTS = 8
+HEARTBEAT_SECONDS = 20
+LEASE = timedelta(minutes=5)
+RECEIPT_DELAY = timedelta(minutes=15)
+
+
+class LostLease(RuntimeError):
+    """Another worker now owns the job."""
+
+
+class Suppressed(RuntimeError):
+    """An alert is closed or its original recipient has lost access."""
 
 
 def iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
 
+async def claim_job(db):
+    now = datetime.now(timezone.utc)
+    return await db.notification_jobs.find_one_and_update(
+        {"$or": [
+            {"status": "queued", "available_at": {"$lte": iso(now)}},
+            {"status": "processing", "leased_until": {"$lte": iso(now)}},
+        ]},
+        {"$set": {"status": "processing", "lease_id": str(uuid.uuid4()),
+                  "leased_until": iso(now + LEASE), "updated_at": iso(now)}},
+        sort=[("available_at", 1), ("created_at", 1)],
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+async def checkpoint(db, job, changes):
+    now = datetime.now(timezone.utc)
+    changes.setdefault("$set", {})["updated_at"] = iso(now)
+    result = await db.notification_jobs.update_one(
+        {"_id": job["_id"], "status": "processing", "lease_id": job["lease_id"],
+         "leased_until": {"$gt": iso(now)}}, changes,
+    )
+    if not result.matched_count:
+        raise LostLease()
+
+
+async def active_devices(db, recipients):
+    # Evaluate live preferences and revocation at dispatch, even for queued work.
+    # Process at most 100 devices in memory before contacting Expo.
+    after = ""
+    while True:
+        page = await db.push_devices.find({
+            "user_id": {"$in": recipients}, "_id": {"$gt": after},
+            "expires_at": {"$gt": datetime.now(timezone.utc)},
+        }).sort("_id", 1).limit(100).to_list(100)
+        if not page:
+            return
+        after = page[-1]["_id"]
+        allowed = await db.users.distinct("id", {
+            "id": {"$in": [item["user_id"] for item in page]},
+            "role": "employee", "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
+            "preferences.push_notifications": {"$ne": False},
+        })
+        sessions = await db.refresh_tokens.distinct("family_id", {
+            "user_id": {"$in": allowed}, "family_id": {"$in": [item["family_id"] for item in page]},
+            "expires_at": {"$gt": datetime.now(timezone.utc)}, "revoked_at": None,
+        })
+        yield [item for item in page if item["family_id"] in sessions and item["user_id"] in allowed]
+
+
+async def remove_expired_device(db, entry):
+    await db.push_devices.delete_one({"_id": entry["device"], "registration_id": entry["registration"]})
+
+
+async def send_push_batches(job, client, db):
+    accepted = job.setdefault("tickets", [])
+    sent = {entry["device"] for entry in accepted}
+    failed = False
+    async for page in active_devices(db, job["payload"]["recipients"]):
+        devices = [item for item in page if item["_id"] not in sent]
+        if not devices:
+            continue
+        messages = [{
+            "to": item["device_token"], "sound": "default",
+            "title": "Disptchr", "body": "Open the app to view your update.",
+            "data": {"screen": "notifications"},
+        } for item in devices]
+        response = await client.post("/--/api/v2/push/send", json=messages)
+        response.raise_for_status()
+        tickets = response.json().get("data")
+        if not isinstance(tickets, list) or len(tickets) != len(devices):
+            raise RuntimeError("Incomplete push response")
+        saved, expired = [], []
+        for item, ticket in zip(devices, tickets):
+            entry = {"device": item["_id"], "registration": item["registration_id"]}
+            if isinstance(ticket, dict) and ticket.get("status") == "ok" and isinstance(ticket.get("id"), str) and ticket["id"]:
+                saved.append({**entry, "ticket": ticket["id"]})
+            elif isinstance(ticket, dict) and (ticket.get("details") or {}).get("error") == "DeviceNotRegistered":
+                expired.append(entry)
+            else:
+                failed = True
+        if saved:
+            # Persist successful destinations before the next network call.
+            await checkpoint(db, job, {"$push": {"tickets": {"$each": saved}}})
+            accepted.extend(saved)
+            sent.update(entry["device"] for entry in saved)
+        for entry in expired:
+            await remove_expired_device(db, entry)
+    if failed:
+        raise RuntimeError("One or more push messages were rejected")
+
+
+async def check_receipts(job, client, db):
+    # Never retry the send to handle an unavailable receipt.
+    pending = job["tickets"]
+    for offset in range(0, len(pending), 1000):
+        batch = pending[offset:offset + 1000]
+        response = await client.post("/--/api/v2/push/getReceipts", json={"ids": [e["ticket"] for e in batch]})
+        response.raise_for_status()
+        receipts = response.json()["data"]
+        resolved = []
+        rejected = 0
+        for entry in batch:
+            receipt = receipts.get(entry["ticket"])
+            if not isinstance(receipt, dict) or receipt.get("status") not in {"ok", "error"}:
+                continue
+            if receipt["status"] == "error":
+                rejected += 1
+                if (receipt.get("details") or {}).get("error") == "DeviceNotRegistered":
+                    await remove_expired_device(db, entry)
+            resolved.append(entry["ticket"])
+        if resolved:
+            await checkpoint(db, job, {
+                "$pull": {"tickets": {"ticket": {"$in": resolved}}},
+                "$inc": {"receipt_errors": rejected, "receipt_ok": len(resolved) - rejected},
+            })
+            job["receipt_errors"] = job.get("receipt_errors", 0) + rejected
+        if len(resolved) < len(batch):
+            raise RuntimeError("Push receipts outstanding")
+
+
+async def check_sos_recipient(db, job):
+    # Also covers queued messages from earlier API versions.
+    key = job.get("idempotency_key", "")
+    if not key.startswith("sos:"):
+        return
+    parts = key.split(":")
+    if len(parts) != 4 or parts[2] != job["kind"] or parts[2] not in {"email", "sms"}:
+        raise Suppressed()
+    _, alert_id, channel, manager_id = parts
+    alert = await db.sos_alerts.find_one({"id": alert_id, "status": "active"}, {"site_id": 1, "project_id": 1})
+    if not alert:
+        raise Suppressed()
+    contact = "email" if channel == "email" else "phone"
+    if not await db.users.find_one({
+        "id": manager_id, "role": "admin", "access_status": "active", "manager_permissions": "sos.manage",
+        contact: job["payload"]["to"],
+    }, {"_id": 1}):
+        raise Suppressed()
+    for field, collection in (("project_id", db.projects), ("site_id", db.sites)):
+        if alert.get(field):
+            assignment = await collection.find_one({"id": alert[field]}, {"assignment_scope": 1, "manager_ids": 1})
+            if not assignment or (assignment.get("assignment_scope", "all") != "all"
+                                  and manager_id not in (assignment.get("manager_ids") or [])):
+                raise Suppressed()
+            break
+
+
 async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
+    if job.get("phase") == "receipts":
+        return await check_receipts(job, push_client, db)
     payload = job["payload"]
+    await check_sos_recipient(db, job)
     if job["kind"] == "email":
         if not await notif.send_email(payload["to"], payload["subject"], payload["html"], payload.get("text")):
             raise RuntimeError("Email provider unavailable or rejected message")
@@ -36,43 +198,69 @@ async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
     elif job["kind"] == "push":
         if db is None:
             raise RuntimeError("Push delivery requires the database")
-        token_projection = {"_id": 0}
-        token_projection.update(device_token=1)
-        registrations = await db.push_tokens.find(
-            {"user_id": {"$in": payload.get("recipients", [])}},
-            token_projection,
-        ).to_list(None)
-        tokens = list(dict.fromkeys(item["device_token"] for item in registrations if item.get("device_token")))
-        if not tokens:
-            return
-        data = payload["data"]
-        messages = [{
-            "to": token,
-            "sound": "default",
-            "title": data["title"],
-            "body": data["message"],
-            "data": {key: value for key, value in data.items() if key not in {"title", "message"}},
-        } for token in tokens]
-        failures = []
-        for offset in range(0, len(messages), 100):
-            batch = messages[offset:offset + 100]
-            batch_tokens = tokens[offset:offset + 100]
-            response = await push_client.post("/--/api/v2/push/send", json=batch)
-            response.raise_for_status()
-            tickets = response.json().get("data", [])
-            if len(tickets) != len(batch):
-                raise RuntimeError("Expo returned an incomplete push ticket response")
-            for token, ticket in zip(batch_tokens, tickets):
-                if ticket.get("status") == "ok" and ticket.get("id"):
-                    continue
-                if ticket.get("details", {}).get("error") == "DeviceNotRegistered":
-                    await db.push_tokens.delete_many({"device_token": token})
-                else:
-                    failures.append(ticket.get("message", "Expo rejected push notification"))
-        if failures:
-            raise RuntimeError("; ".join(failures[:5]))
+        await send_push_batches(job, push_client, db)
     else:
         raise RuntimeError(f"Unsupported job kind: {job['kind']}")
+
+
+async def heartbeat(db):
+    await db.worker_health.update_one({"worker": "notifications"}, {"$set": {
+        "worker": "notifications", "heartbeat_at": iso(datetime.now(timezone.utc)), "process_id": os.getpid()
+    }}, upsert=True)
+
+
+async def process_job(db, job, push_client):
+    delivery = asyncio.create_task(deliver(job, push_client, db))
+    try:
+        while not delivery.done():
+            done, _ = await asyncio.wait({delivery}, timeout=HEARTBEAT_SECONDS)
+            if not done:
+                await checkpoint(db, job, {"$set": {"leased_until": iso(datetime.now(timezone.utc) + LEASE)}})
+                await heartbeat(db)
+        try:
+            delivery.result()
+            failure = None
+        except LostLease:
+            raise
+        except Suppressed:
+            await checkpoint(db, job, {
+                "$set": {"status": "suppressed", "purge_at": datetime.now(timezone.utc) + timedelta(days=30)},
+                "$unset": {"payload": "", "lease_id": "", "leased_until": "", "last_error": ""},
+            })
+            return
+        except Exception as exc:
+            # Provider exceptions can include credentials, addresses and device tokens.
+            failure = type(exc).__name__
+        now = datetime.now(timezone.utc)
+        attempts = int(job.get("attempts", 0)) + int(bool(failure))
+        unset = {"leased_until": "", "lease_id": ""}
+        if failure and attempts < MAX_ATTEMPTS:
+            fields = {"status": "queued", "attempts": attempts, "last_error": failure,
+                      "available_at": iso(now + timedelta(seconds=min(3600, 2 ** attempts * 15)))}
+        elif job.get("tickets") and job.get("phase") != "receipts":
+            fields = {"status": "queued", "phase": "receipts", "available_at": iso(now + RECEIPT_DELAY),
+                      "attempts": 0, "send_attempts_failed": attempts, "send_failed": bool(failure),
+                      "accepted_count": len(job["tickets"])}
+            unset.update(payload="", last_error="")
+        else:
+            dead = bool(failure or job.get("send_failed") or job.get("receipt_errors"))
+            fields = {"status": "dead" if dead else "completed", "attempts": attempts,
+                      "purge_at": now + timedelta(days=90 if dead else 30)}
+            if dead:
+                fields["last_error"] = failure or "Push delivery rejected"
+            else:
+                fields["completed_at"] = iso(now)
+                unset["last_error"] = ""
+            unset.update(payload="", tickets="")
+        await checkpoint(db, job, {"$set": fields, "$unset": unset})
+        if failure:
+            logger.warning("Job %s failed attempt %d (%s)", job["id"], attempts, failure)
+    except LostLease:
+        logger.warning("Notification job %s lost lease", job["id"])
+    finally:
+        if not delivery.done():
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
 
 
 async def run() -> None:
@@ -89,19 +277,9 @@ async def run() -> None:
         while not stop.is_set():
             now = datetime.now(timezone.utc)
             if now >= next_heartbeat:
-                await db.worker_health.update_one({"worker": "notifications"}, {"$set": {
-                    "worker": "notifications", "heartbeat_at": iso(now), "process_id": os.getpid()
-                }}, upsert=True)
-                next_heartbeat = now + timedelta(seconds=20)
-            job = await db.notification_jobs.find_one_and_update(
-                {"$or": [
-                    {"status": "queued", "available_at": {"$lte": iso(now)}},
-                    {"status": "processing", "leased_until": {"$lte": iso(now)}},
-                ]},
-                {"$set": {"status": "processing", "leased_until": iso(now + timedelta(minutes=5)), "updated_at": iso(now)}},
-                sort=[("available_at", 1), ("created_at", 1)],
-                return_document=ReturnDocument.AFTER,
-            )
+                await heartbeat(db)
+                next_heartbeat = now + timedelta(seconds=HEARTBEAT_SECONDS)
+            job = await claim_job(db)
             if not job:
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=1.0)
@@ -109,23 +287,10 @@ async def run() -> None:
                     pass
                 continue
             try:
-                await deliver(job, push_client, db)
-                await db.notification_jobs.update_one({"_id": job["_id"]}, {"$set": {
-                    "status": "completed", "completed_at": iso(datetime.now(timezone.utc)),
-                    "updated_at": iso(datetime.now(timezone.utc)),
-                    "purge_at": datetime.now(timezone.utc) + timedelta(days=30),
-                }, "$unset": {"payload": "", "leased_until": ""}})
+                await process_job(db, job, push_client)
             except Exception as exc:
-                attempts = int(job.get("attempts", 0)) + 1
-                dead = attempts >= MAX_ATTEMPTS
-                delay = min(3600, 2 ** attempts * 15)
-                await db.notification_jobs.update_one({"_id": job["_id"]}, {"$set": {
-                    "status": "dead" if dead else "queued", "attempts": attempts,
-                    "available_at": iso(datetime.now(timezone.utc) + timedelta(seconds=delay)),
-                    "last_error": str(exc)[:500], "updated_at": iso(datetime.now(timezone.utc)),
-                    **({"purge_at": datetime.now(timezone.utc) + timedelta(days=90)} if dead else {}),
-                }, "$unset": {"leased_until": ""}})
-                logger.warning("Job %s failed on attempt %s", job.get("id"), attempts)
+                # Leave the job leased for recovery if a database operation failed.
+                logger.error("Could not persist job %s (%s)", job["id"], type(exc).__name__)
     client.close()
 
 

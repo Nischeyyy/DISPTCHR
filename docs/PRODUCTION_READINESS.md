@@ -15,11 +15,11 @@ No fake business records, demo accounts, default passwords, or development authe
 | --- | --- | --- |
 | Workforce backend syntax | Green | all production Python modules compile |
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
-| Backend automated tests | Green | 73 core and security tests and a separate suite of 27 API workflows against disposable MongoDB |
-| Manager Portal | Green | 17 tests passed and production build passed |
+| Backend automated tests | Green | 75 core and security tests, 28 API workflows and 6 worker and monitoring tests against disposable MongoDB |
+| Manager Portal | Green | 18 tests passed and production build passed |
 | Ds Panel database | Green | Schema 26 repairs double-encoded JSON fields. Five business workflows passed on PostgreSQL 17. Production verifies the database certificate and hostname. |
 | Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/49992093237) passed across 47 tests, TypeScript, production build, container build and liveness. |
-| Guard application | Green | lint and TypeScript passed; production configuration validation passed; dependency audit reports 0 vulnerabilities |
+| Guard application | Green | Five session and retry tests, lint, TypeScript and production configuration checks passed |
 | Native bundles | Green | production-style Expo exports completed for iOS and Android |
 | Integrated local runtime | Green | API, gateway, Manager Portal, Disptchr Panel, control connection, MongoDB, and notification worker health verified |
 
@@ -65,6 +65,14 @@ No fake business records, demo accounts, default passwords, or development authe
 - Linked Excel files inherit Document Manager access. Email delivery checks attachment access again at send time. Storage migration verifies downloaded bytes before removing a source copy. A failed storage read preserves the external link download allowance.
 - Report builder, complete PDF reports, audit cases, findings, evidence, activity export, letterhead generation, licensing records, and record import are database-backed and audited.
 - Employment Package creates and stores six separate PDFs: employment summary/acceptance, employee information, direct-deposit authorization, emergency contact, policy/confidentiality, and licence/work eligibility.
+
+## Notification rollout and recovery
+
+1. Stop old notification workers before deploying the new worker and API together. Mixing versions can resend accepted pushes or mishandle receipt jobs. Retain the new worker for pending receipts during any API rollback.
+2. Existing guards must reopen the updated app and allow notifications. A valid refresh session can renew automatically. Otherwise sign in again. The worker ignores legacy push tokens. A shared phone belongs to its latest registered account. Offline sign-out clears local credentials but remote revocation requires connectivity. Push previews omit alert content.
+3. Scrape the private `/internal/metrics` route with the deployment metrics token. Alert on scrape failures, worker heartbeat age over 90 seconds, rising `disptchr_notification_due_jobs`, or any `disptchr_notification_dead_jobs`. Route `disptchr_sos_unacknowledged` and `disptchr_sos_oldest_seconds` to the response team and agree escalation thresholds before launch.
+4. Verify in staging that guards can see their own alert status and managers can acknowledge and close it. Exercise no GPS, no manager, loss of connectivity and revoked manager permission. A saved alert or queued message does not confirm human acknowledgement. Closed or no-longer-authorized SOS messages are suppressed on dispatch.
+5. A worker saves accepted push tickets before sending another batch. Receipt polling begins after 15 minutes and does not resend. Lost responses and crashes between provider acceptance and a database write can still duplicate delivery. Review dead jobs by ID and provider records before attempting a new send. Terminal jobs remove payloads and tickets. Failed job metadata expires after 90 days, other terminal metadata after 30 days.
 
 ## External release blockers
 

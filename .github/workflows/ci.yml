@@ -58,6 +58,10 @@ jobs:
       - uses: actions/setup-python@v7
         with: { python-version: "3.12", cache: pip, cache-dependency-path: backend/requirements-dev.txt }
       - run: pip install -r requirements-dev.txt
+      - name: Exercise notification recovery on disposable MongoDB
+        run: python -m pytest tests/test_worker_mongo.py -q
+        env:
+          DISPTCHR_TEST_MONGO_PORT: "27017"
       - name: Run complete API workflow
         run: |
           uvicorn server:app --host 127.0.0.1 --port 8000 > /tmp/disptchr-e2e-api.log 2>&1 &
@@ -96,6 +100,7 @@ jobs:
       - run: yarn install --frozen-lockfile
       - run: npx expo-doctor
       - run: yarn lint
+      - run: node --test scripts/client.test.cjs
       - run: npx tsc --noEmit
       - run: yarn audit --groups dependencies --level moderate
       - run: yarn validate:production

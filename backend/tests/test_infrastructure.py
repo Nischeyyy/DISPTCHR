@@ -134,6 +134,23 @@ class ProviderClient:
         return ProviderResponse(self.status_code)
 
 
+def test_email_template_treats_user_input_as_plain_text():
+    html = notifications.email_template("<b>name</b>", ["<img src=x>", "A & B"], "Open", "javascript:invalid")
+    assert "&lt;b&gt;name&lt;/b&gt;" in html and "A &amp; B" in html
+    assert "<img" not in html and "javascript:" not in html
+
+
+def test_sendgrid_omits_empty_content(monkeypatch):
+    ProviderClient.requests = []
+    ProviderClient.status_code = 202
+    monkeypatch.setattr(notifications, "EMAIL_ENABLED", True)
+    monkeypatch.setattr(notifications.httpx, "AsyncClient", ProviderClient)
+    assert not asyncio.run(notifications.send_email("guard@example.invalid", "Test", "", " "))
+    assert asyncio.run(notifications.send_email("guard@example.invalid", "Test", "<p>Test</p>"))
+    assert len(ProviderClient.requests) == 1
+    assert ProviderClient.requests[0][1]["json"]["content"] == [{"type": "text/html", "value": "<p>Test</p>"}]
+
+
 def test_sendgrid_http_delivery_uses_authenticated_provider_request(monkeypatch):
     ProviderClient.requests = []
     ProviderClient.status_code = 202
@@ -177,29 +194,25 @@ def test_notification_provider_rejection_is_reported(monkeypatch):
     assert asyncio.run(notifications.send_email("guard@example.invalid", "Notice", "<p>Notice</p>")) is False
 
 
-class PushCursor:
-    async def to_list(self, _limit):
-        return [
-            {"device_token": "ExponentPushToken[active]"},
-            {"device_token": "ExponentPushToken[expired]"},
-        ]
-
-
-class PushTokens:
-    def __init__(self):
-        self.deleted = []
-
-    def find(self, query, projection):
-        assert query == {"user_id": {"$in": ["guard-1"]}}
-        return PushCursor()
-
-    async def delete_many(self, query):
-        self.deleted.append(query)
-
-
 class PushDatabase:
-    def __init__(self):
-        self.push_tokens = PushTokens()
+    def __init__(self, tokens=None):
+        from unittest.mock import AsyncMock
+        self.push_devices = AsyncMock()
+        self.notification_jobs = AsyncMock()
+        self.notification_jobs.update_one.return_value.matched_count = 1
+        self.users = AsyncMock()
+        self.users.distinct.return_value = ["guard-1"]
+        self.refresh_tokens = AsyncMock()
+        self.refresh_tokens.distinct.return_value = ["family"]
+        if tokens is None:
+            tokens = ["ExponentPushToken[active]", "ExponentPushToken[expired]"]
+        from unittest.mock import MagicMock
+        self.push_devices.find = MagicMock()
+        rows = [{"_id": str(i), "device_token": token, "user_id": "guard-1",
+                 "family_id": "family", "registration_id": f"reg-{i}"} for i, token in enumerate(tokens)]
+        self.push_devices.find.return_value.sort.return_value.limit.return_value.to_list = AsyncMock(
+            side_effect=[rows[i:i+100] for i in range(0, len(rows), 100)] + [[]],
+        )
 
 
 class PushResponse:
@@ -225,25 +238,20 @@ class PushClient:
 def test_worker_sends_expo_push_and_removes_expired_device_token():
     database = PushDatabase()
     client = PushClient()
-    job = {"kind": "push", "payload": {
+    job = {"_id": 1, "lease_id": "lease", "kind": "push", "payload": {
         "recipients": ["guard-1"],
         "data": {"title": "Shift changed", "message": "Your shift moved", "screen": "schedule"},
     }}
     asyncio.run(job_worker.deliver(job, client, database))
     assert client.requests[0][0] == "/--/api/v2/push/send"
     assert client.requests[0][1][0]["to"] == "ExponentPushToken[active]"
-    assert client.requests[0][1][0]["data"] == {"screen": "schedule"}
-    assert database.push_tokens.deleted == [{"device_token": "ExponentPushToken[expired]"}]
+    assert client.requests[0][1][0]["data"] == {"screen": "notifications"}
+    assert "Shift changed" not in str(client.requests) and "Your shift moved" not in str(client.requests)
+    database.push_devices.delete_one.assert_awaited_once_with({"_id": "1", "registration_id": "reg-1"})
+    assert job["tickets"] == [{"device": "0", "registration": "reg-0", "ticket": "ticket-1"}]
 
 
 def test_push_worker_delivers_beyond_first_thousand_registrations():
-    class ManyTokens:
-        def find(self, query, projection):
-            return self
-
-        async def to_list(self, length):
-            return [{"device_token": f"token-{i}"} for i in range(1001)][:length]
-
     batches = []
 
     class Client:
@@ -253,9 +261,8 @@ def test_push_worker_delivers_beyond_first_thousand_registrations():
             response.json = lambda: {"data": [{"status": "ok", "id": m["to"]} for m in json]}
             return response
 
-    database = PushDatabase()
-    database.push_tokens = ManyTokens()
-    job = {"kind": "push", "payload": {
+    database = PushDatabase([f"token-{i}" for i in range(1001)])
+    job = {"_id": 1, "lease_id": "lease", "kind": "push", "payload": {
         "recipients": ["guard-1"], "data": {"title": "Notice", "message": "Test"},
     }}
     asyncio.run(job_worker.deliver(job, Client(), database))

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
 import Badge from '../components/Badge.jsx';
@@ -16,26 +16,33 @@ export default function SosAlerts() {
   const [acting, setActing] = useState(null);
   const [loadError, setLoadError] = useState('');
 
-  async function load() {
-    setLoadError('');
+  const sequence = useRef(0);
+  const load = useCallback(async () => {
+    const request = ++sequence.current;
     try {
-      const [a, h] = await Promise.all([api.sosActive(), api.sosHistory()]);
-      setActive(a.alerts || []);
-      setHistory(h.alerts || []);
+      const result = await (tab === 'active' ? api.sosActive() : api.sosHistory());
+      if (request !== sequence.current) return;
+      if (tab === 'active') setActive(result.alerts);
+      else setHistory(result.alerts);
+      setLoadError('');
     } catch (error) {
-      setLoadError(error.message || 'Unable to load SOS alerts.');
+      if (request === sequence.current) setLoadError(error.message || 'Unable to load SOS alerts.');
     } finally {
-      setLoading(false);
+      if (request === sequence.current) setLoading(false);
     }
-  }
-  useEffect(() => { load(); }, []);
-
-  // Auto-refresh every 20s when viewing active
-  useEffect(() => {
-    if (tab !== 'active') return;
-    const t = setInterval(load, 3000);
-    return () => clearInterval(t);
   }, [tab]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer;
+    async function poll() {
+      await load();
+      if (!cancelled && tab === 'active') timer = setTimeout(poll, 4000);
+    }
+    setLoading(true);
+    poll();
+    return () => { cancelled = true; sequence.current++; clearTimeout(timer); };
+  }, [load, tab]);
 
   async function ack(id) {
     setActing(id);
@@ -48,18 +55,21 @@ export default function SosAlerts() {
   }
 
   const list = tab === 'active' ? active : history;
+  const pending = active.filter(isActiveSos).length;
+  const subtitle = loading ? 'Checking alerts…' : loadError ? 'Unable to refresh alerts'
+    : tab === 'history' ? 'Latest 100 resolved alerts' : `${pending} awaiting acknowledgement`;
 
   return (
     <div>
-      <PageHeader title="SOS Alerts" subtitle={active.length > 0 ? `⚠ ${active.length} active alert${active.length > 1 ? 's' : ''}` : 'No active alerts'} />
+      <PageHeader title="SOS Alerts" subtitle={subtitle} />
 
-      {active.length > 0 && (
+      {tab === 'active' && !loading && !loadError && pending > 0 && (
         <div className="mb-6 bg-red-50 border border-red-200 rounded-xl p-4 flex items-center gap-4 shadow-sm">
           <div className="w-10 h-10 rounded-full bg-red-100 flex items-center justify-center flex-shrink-0 animate-pulse">
             <AlertTriangle size={20} className="text-red-600" />
           </div>
           <div>
-            <p className="text-red-900 font-bold text-lg">{active.length} guard{active.length > 1 ? 's need' : ' needs'} immediate attention</p>
+            <p className="text-red-900 font-bold text-lg">{pending} SOS alert{pending > 1 ? 's need' : ' needs'} immediate attention</p>
             <p className="text-red-700 text-sm">Please review and acknowledge alerts below immediately.</p>
           </div>
         </div>
@@ -67,7 +77,7 @@ export default function SosAlerts() {
 
       <div className="flex gap-2 mb-6">
         {['active', 'history'].map(t => (
-          <button key={t} onClick={() => setTab(t)}
+          <button key={t} disabled={!!acting} onClick={() => setTab(t)}
             className={`px-5 py-2 rounded-full text-sm font-medium transition-colors ${tab === t ? 'bg-gray-900 text-white shadow-sm' : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'}`}>
             {t === 'active' ? `Active Alerts (${active.length})` : 'Resolved History'}
           </button>
@@ -79,7 +89,7 @@ export default function SosAlerts() {
           <EmptyState
             icon={AlertTriangle}
             title={tab === 'active' ? 'No active SOS alerts' : 'No alert history'}
-            subtitle={tab === 'active' ? 'All guards are safe' : 'Past alerts will appear here'}
+            subtitle={tab === 'active' ? 'Checking for new alerts automatically' : 'Resolved alerts will appear here'}
           />
         ) : (
           <div className="space-y-4">

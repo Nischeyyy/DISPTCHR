@@ -167,6 +167,9 @@ if IS_PRODUCTION:
 HTTP_REQUESTS = Counter("disptchr_http_requests_total", "HTTP requests", ["method", "route", "status"])
 HTTP_LATENCY = Histogram("disptchr_http_request_duration_seconds", "HTTP request duration", ["method", "route"])
 NOTIFICATION_DEAD_JOBS = Gauge("disptchr_notification_dead_jobs", "Notification jobs awaiting operator review")
+NOTIFICATION_DUE = Gauge("disptchr_notification_due_jobs", "Jobs ready to send or waiting on an expired lease")
+SOS_UNACKNOWLEDGED = Gauge("disptchr_sos_unacknowledged", "Alerts awaiting acknowledgement")
+SOS_OLDEST = Gauge("disptchr_sos_oldest_seconds", "Age of the oldest unacknowledged alert")
 NOTIFICATION_WORKER_AGE_SECONDS = Gauge("disptchr_notification_worker_heartbeat_age_seconds", "Seconds since the notification worker heartbeat")
 
 SENSITIVE_USER_FIELDS = (
@@ -420,7 +423,7 @@ async def active_managers_with_permission(permission: str, projection: dict) -> 
             "manager_permissions": permission,
         },
         projection,
-    ).to_list(500)
+    ).to_list(None)
 
 
 async def managers_with_permission_for_assignment(
@@ -435,10 +438,12 @@ async def managers_with_permission_for_assignment(
         assignment = await db.projects.find_one(
             {"id": project_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1},
         )
-    if assignment is None and site_id:
+    elif site_id:
         assignment = await db.sites.find_one(
             {"id": site_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1},
         )
+    if (site_id or project_id) and not assignment:
+        return []
     if not assignment or assignment.get("assignment_scope", "all") == "all":
         return managers
     allowed = set(assignment.get("manager_ids") or [])
@@ -620,10 +625,10 @@ async def get_current_user(request: Request, creds: Optional[HTTPAuthorizationCr
     token = creds.credentials if creds else request.cookies.get(SESSION_COOKIE_NAME)
     if not token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
-    return await _user_from_access_token(token)
+    return await _user_from_access_token(token, request)
 
 
-async def _user_from_access_token(token: str) -> dict:
+async def _user_from_access_token(token: str, request: Optional[Request] = None) -> dict:
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         if payload.get("typ") != "access":
@@ -652,18 +657,22 @@ async def _user_from_access_token(token: str) -> dict:
         }, {"_id": 0, "id": 1})
         if not session:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Manager session has expired or was revoked")
+    elif user.get("role") == "employee":
+        family_id = payload.get("jti")
+        if not family_id or not await db.refresh_tokens.find_one({
+            "user_id": user_id, "family_id": family_id,
+            "expires_at": {"$gt": now_utc()}, "revoked_at": None,
+        }, {"_id": 1}):
+            raise HTTPException(401, "Employee session has expired or was revoked")
+        if request is not None:
+            request.state.employee_session = family_id
     return user
 
 
-async def send_push(recipients: list[str], data: dict, idempotency_key: Optional[str] = None):
-    if not recipients:
-        return
-    if "title" not in data or "message" not in data:
-        return
-    payload = {"recipients": recipients, "data": data}
-    if idempotency_key:
-        payload["$idempotency_key"] = idempotency_key
-    await enqueue_job(db, "push", payload, idempotency_key)
+async def send_push(recipients: list[str]):
+    if recipients:
+        # No private data in provider payloads or on the lock screen.
+        await enqueue_job(db, "push", {"recipients": recipients})
 
 
 async def queue_email(to: str, subject: str, html: str, text: str = "", idempotency_key: Optional[str] = None):
@@ -963,10 +972,35 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 api = APIRouter(prefix="/api")
 
 
+async def collect_delivery_metrics():
+    now = now_utc()
+    dead, due, worker, active, oldest = await asyncio.gather(
+        db.notification_jobs.count_documents({"status": "dead"}),
+        db.notification_jobs.count_documents({"$or": [
+            {"status": "queued", "available_at": {"$lte": iso(now)}},
+            {"status": "processing", "leased_until": {"$lte": iso(now)}},
+        ]}),
+        db.worker_health.find_one({"worker": "notifications"}, {"_id": 0, "heartbeat_at": 1}),
+        db.sos_alerts.count_documents({"status": "active"}),
+        db.sos_alerts.find_one({"status": "active"}, {"_id": 0, "created_at": 1}, sort=[("created_at", 1)]),
+    )
+    age = max(0.0, (now - parse_datetime_utc(worker["heartbeat_at"])).total_seconds()) if worker and worker.get("heartbeat_at") else None
+    NOTIFICATION_WORKER_AGE_SECONDS.set(age if age is not None else float("inf"))
+    NOTIFICATION_DEAD_JOBS.set(dead)
+    NOTIFICATION_DUE.set(due)
+    SOS_UNACKNOWLEDGED.set(active)
+    SOS_OLDEST.set(max(0.0, (now - parse_datetime_utc(oldest["created_at"])).total_seconds()) if oldest else 0)
+    return dead, age
+
+
 @app.get("/internal/metrics", include_in_schema=False)
 async def metrics(request: Request):
     if not METRICS_TOKEN or not hmac.compare_digest(request.headers.get("x-metrics-token", ""), METRICS_TOKEN):
         raise HTTPException(404, "Not found")
+    try:
+        await collect_delivery_metrics()
+    except Exception:
+        raise HTTPException(503, "Notification metrics unavailable")
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
@@ -993,15 +1027,10 @@ async def health():
         elif IS_PRODUCTION:
             raise RuntimeError("Shared Redis is not configured")
 
-        dead_jobs = await db.notification_jobs.count_documents({"status": "dead"})
-        NOTIFICATION_DEAD_JOBS.set(dead_jobs)
+        dead_jobs, worker_age = await collect_delivery_metrics()
         dependencies["notification_dead_jobs"] = dead_jobs
 
-        worker = await db.worker_health.find_one({"worker": "notifications"}, {"_id": 0, "heartbeat_at": 1})
-        if worker and worker.get("heartbeat_at"):
-            heartbeat = parse_datetime_utc(worker["heartbeat_at"])
-            worker_age = max(0.0, (now_utc() - heartbeat).total_seconds())
-            NOTIFICATION_WORKER_AGE_SECONDS.set(worker_age)
+        if worker_age is not None:
             dependencies["notification_worker_age_seconds"] = round(worker_age, 1)
             dependencies["notification_worker"] = "connected" if worker_age <= 90 else "stale"
         else:
@@ -1011,7 +1040,7 @@ async def health():
             raise RuntimeError("Notification worker heartbeat is unavailable or stale")
         return {"status": "ok", "dependencies": dependencies}
     except Exception as exc:
-        logger.warning("Health check failed: %s", exc)
+        logger.warning("Health check failed: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Required dependency unavailable")
 
 
@@ -1040,7 +1069,9 @@ async def ensure_indexes():
     )
     await db.payroll.create_index("id", unique=True)
     await db.payroll.create_index("period_key", unique=True, sparse=True)
-    await db.push_tokens.create_index([("user_id", 1), ("device_token", 1)], unique=True)
+    # Legacy push_tokens have no session binding and must never be used for delivery.
+    await db.push_devices.create_index([("user_id", 1), ("family_id", 1)])
+    await db.push_devices.create_index("expires_at", expireAfterSeconds=0)
     await db.refresh_tokens.create_index("token_digest", unique=True)
     await db.refresh_tokens.create_index("expires_at", expireAfterSeconds=0)
     await db.refresh_tokens.create_index([("user_id", 1), ("family_id", 1)])
@@ -1085,6 +1116,7 @@ async def ensure_indexes():
     await db.notification_jobs.create_index("id", unique=True)
     await db.notification_jobs.create_index("idempotency_key", unique=True, sparse=True)
     await db.notification_jobs.create_index([("status", 1), ("available_at", 1), ("created_at", 1)])
+    await db.notification_jobs.create_index([("status", 1), ("leased_until", 1)])
     await db.notification_jobs.create_index("purge_at", expireAfterSeconds=0, sparse=True)
     await db.control_request_nonces.create_index("nonce", unique=True)
     await db.control_request_nonces.create_index("expires_at", expireAfterSeconds=0)
@@ -1180,8 +1212,9 @@ async def register(request: Request, body: RegisterIn):
         "created_at": iso(now_utc()),
     }
     await db.users.insert_one(user)
-    token = create_access_token(user_id, user["email"], "employee")
-    refresh_token = await create_refresh_token(user_id)
+    family_id = str(uuid.uuid4())
+    token = create_access_token(user_id, user["email"], "employee", session_id=family_id)
+    refresh_token = await create_refresh_token(user_id, family_id)
     result = {"access_token": token, "refresh_token": refresh_token, "user": safe_user_document(user)}
     result.update(token_type=OAUTH_SCHEME)
     return result
@@ -1197,8 +1230,9 @@ async def login(request: Request, response: Response, body: LoginIn):
         raise HTTPException(403, "This account has been disabled by company administration")
     if user.get("role") == "admin":
         raise HTTPException(403, "Manager accounts must sign in through the Manager Portal")
-    token = create_access_token(user["id"], user["email"], user["role"])
-    refresh_token = await create_refresh_token(user["id"])
+    family_id = str(uuid.uuid4())
+    token = create_access_token(user["id"], user["email"], user["role"], session_id=family_id)
+    refresh_token = await create_refresh_token(user["id"], family_id)
     result = {"access_token": token, "refresh_token": refresh_token, "user": safe_user_document(user)}
     result.update(token_type=OAUTH_SCHEME)
     return result
@@ -1260,9 +1294,18 @@ async def refresh_access_token(request: Request, body: RefreshTokenIn):
         await db.refresh_tokens.delete_many({"family_id": current["family_id"]})
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Account access is unavailable")
     replacement = await create_refresh_token(user["id"], current["family_id"])
+    # A concurrent logout, replay or password reset may have revoked the family
+    # between consuming the old refresh token and inserting the replacement.
+    if not await db.refresh_tokens.find_one({"token_digest": digest, "revoked_at": None}):
+        await db.refresh_tokens.delete_many({"family_id": current["family_id"]})
+        raise HTTPException(401, "Session has been revoked")
+    await db.push_devices.update_many(
+        {"user_id": user["id"], "family_id": current["family_id"]},
+        {"$set": {"expires_at": now_utc() + timedelta(days=REFRESH_TOKEN_DAYS)}},
+    )
     user.pop("_id", None)
     result = {
-        "access_token": create_access_token(user["id"], user["email"], user["role"]),
+        "access_token": create_access_token(user["id"], user["email"], user["role"], session_id=current["family_id"]),
         "refresh_token": replacement,
         "user": user,
     }
@@ -1275,6 +1318,7 @@ async def logout_native(body: RefreshTokenIn):
     current = await db.refresh_tokens.find_one({"token_digest": refresh_token_digest(body.refresh_token)})
     if current:
         await db.refresh_tokens.delete_many({"family_id": current["family_id"]})
+        await db.push_devices.delete_many({"user_id": current["user_id"], "family_id": current["family_id"]})
 
 
 @api.post("/auth/logout", status_code=204)
@@ -1345,7 +1389,7 @@ async def forgot_password(request: Request, body: ForgotPasswordIn):
         [
             f"Hi {user.get('full_name', 'there')},",
             "We received a request to reset your password. Click the button below — "
-            "the link expires in <strong>30 minutes</strong>.",
+            "the link expires in 30 minutes.",
             "If you didn't request this, you can safely ignore this email.",
         ],
         cta_text="Reset Password",
@@ -1916,7 +1960,7 @@ async def claim_shift(shift_id: str, user=Depends(get_current_user)):
     except Exception:
         await db.open_shifts.update_one({"id": shift_id}, {"$pull": {"claimed_by": user["id"]}})
         raise
-    await send_push([user["id"]], {"title": "Shift Claimed", "message": f"You claimed {s['role']} on {s['start'][:10]}"})
+    await send_push([user["id"]])
     await notif.save_inapp(db, [user["id"]], "Shift Claimed ✓", f"You claimed {s['role']} on {s['start'][:10]}.", category="shift")
     return {"status": "claimed", "shift_id": new_shift["id"]}
 
@@ -1981,10 +2025,7 @@ async def promote_open_shift_waitlist(shift_id: str) -> Optional[str]:
                 {"$pull": {"claimed_by": next_uid}, "$addToSet": {"waitlist": next_uid}},
             )
             raise
-        await send_push([next_uid], {
-            "title": "Spot Available!",
-            "message": f"You've been promoted from the waitlist for a {reserved['role']} shift on {reserved['start'][:10]}",
-        })
+        await send_push([next_uid])
         await notif.save_inapp(
             db, [next_uid], "Waitlist Promoted 🎉",
             f"You got a spot for {reserved['role']} on {reserved['start'][:10]}.", category="shift",
@@ -2600,17 +2641,34 @@ async def onboarding_agreements(body: OnboardingAgreementsIn, user=Depends(get_c
 # PUSH NOTIFICATIONS
 # ============================================================
 @api.post("/register-push", status_code=201)
-async def register_push(body: RegisterPushIn, user=Depends(get_current_user)):
-    if not re.fullmatch(r"(?:ExponentPushToken|ExpoPushToken)\[[^\]]+\]", body.device_token):
+async def register_push(request: Request, body: RegisterPushIn, user=Depends(get_current_user)):
+    session = getattr(request.state, "employee_session", None)
+    if not session or (body.user_id and body.user_id != user["id"]):
+        raise HTTPException(403, "Push registration requires the current employee session")
+    if not re.fullmatch(r"(?:ExponentPushToken|ExpoPushToken)\[[A-Za-z0-9_-]+\]", body.device_token):
         raise HTTPException(400, "Invalid Expo push token")
-    registration = body.model_dump()
-    registration["user_id"] = user["id"]
-    await db.push_tokens.update_one(
-        {"user_id": user["id"], "device_token": body.device_token},
-        {"$set": registration},
+    device_id = hashlib.sha256(body.device_token.encode()).hexdigest()
+    # One device belongs to exactly one account. The registration ID also
+    # prevents a delayed provider response from removing a newer registration.
+    await db.push_devices.update_one(
+        {"_id": device_id},
+        {"$set": {
+            "user_id": user["id"], "family_id": session, "registration_id": str(uuid.uuid4()),
+            "device_token": body.device_token, "platform": body.platform,
+            "expires_at": now_utc() + timedelta(days=REFRESH_TOKEN_DAYS),
+        }},
         upsert=True,
     )
+    await db.push_devices.delete_many({"user_id": user["id"], "family_id": session, "_id": {"$ne": device_id}})
     return {"status": "registered"}
+
+
+@api.delete("/register-push", status_code=204)
+async def unregister_push(request: Request, user=Depends(get_current_user)):
+    session = getattr(request.state, "employee_session", None)
+    if not session:
+        raise HTTPException(403, "Employee session required")
+    await db.push_devices.delete_many({"user_id": user["id"], "family_id": session})
 
 
 
@@ -3684,7 +3742,9 @@ async def admin_create_shift(body: AdminCreateShiftIn, admin=Depends(require_adm
         "created_by": admin["id"], "created_at": iso(now_utc()),
     }
     await db.shifts.insert_one(shift); shift.pop("_id", None)
-    await send_push([body.user_id], {"title": "New Shift Assigned", "message": f"{body.role} shift on {body.start[:10]}"})
+    await notif.save_inapp(db, [body.user_id], "New shift assigned",
+                           f"{body.role} shift on {body.start[:10]}", category="shift")
+    await send_push([body.user_id])
     return shift
 
 
@@ -3728,10 +3788,7 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
             }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
         )
         await release_open_shift_claim(current)
-        await send_push([current["user_id"]], {
-            "title": "Shift Cancelled",
-            "message": f"Your shift on {current['start'][:10]} was cancelled by management.",
-        })
+        await send_push([current["user_id"]])
         await notif.save_inapp(
             db, [current["user_id"]], "Shift Cancelled",
             f"Your shift on {current['start'][:10]} was cancelled by management.", category="shift",
@@ -3754,10 +3811,7 @@ async def admin_delete_shift(shift_id: str, admin=Depends(require_admin)):
         }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
     )
     await release_open_shift_claim(shift)
-    await send_push([shift["user_id"]], {
-        "title": "Shift Removed",
-        "message": f"Your shift on {shift['start'][:10]} was removed by management.",
-    })
+    await send_push([shift["user_id"]])
     await notif.save_inapp(
         db, [shift["user_id"]], "Shift Removed",
         f"Your shift on {shift['start'][:10]} was removed by management.", category="shift",
@@ -3845,7 +3899,8 @@ async def admin_create_announcement(body: AdminCreateAnnouncementIn, admin=Depen
         guard_filter = {"role": "employee", "id": {"$in": scheduled_ids}}
     else:
         guard_filter = {"role": "employee"}
-    guards = await db.users.find(guard_filter, {"id": 1, "email": 1, "_id": 0}).to_list(500)
+    guard_filter["access_status"] = {"$ne": "disabled"}
+    guards = await db.users.find(guard_filter, {"id": 1, "email": 1, "_id": 0}).to_list(None)
     guard_ids = [g["id"] for g in guards]
     ann = {
         "id": str(uuid.uuid4()), "title": body.title, "body": body.body,
@@ -3854,7 +3909,7 @@ async def admin_create_announcement(body: AdminCreateAnnouncementIn, admin=Depen
         "posted_at": iso(now_utc()), "read_by": [], "recipient_ids": guard_ids,
     }
     await db.announcements.insert_one(ann); ann.pop("_id", None)
-    await send_push(guard_ids, {"title": body.title, "message": body.body[:120]})
+    await send_push(guard_ids)
     ann_html = notif.email_template(
         body.title,
         [body.body],
@@ -4340,14 +4395,14 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
     status_changed = current.get("status") != updated.get("status")
     if status_changed and updated.get("status") in {"released", "paid"} and not str(updated["user_id"]).startswith("ext:"):
         status_label = "Paid" if updated["status"] == "paid" else "Released"
-        await send_push([updated["user_id"]], {"title": f"Payroll {status_label}", "message": f"Pay for {updated.get('period_end','')[:10]} is {status_label.lower()}."})
+        await send_push([updated["user_id"]])
         guard = await db.users.find_one({"id": updated["user_id"]}, {"_id": 0, "email": 1, "full_name": 1})
         pay_html = notif.email_template(
             f"Your pay is {status_label.lower()}",
             [
                 f"Hi {guard.get('full_name', 'there') if guard else 'there'},",
-                f"Your pay for the period ending <strong>{updated.get('period_end','')[:10]}</strong> is {status_label.lower()}.",
-                f"Net pay: <strong>${updated.get('net', 0):.2f}</strong> (Gross: ${updated.get('gross', 0):.2f})",
+                f"Your pay for the period ending {updated.get('period_end','')[:10]} is {status_label.lower()}.",
+                f"Net pay: ${updated.get('net', 0):.2f} (Gross: ${updated.get('gross', 0):.2f})",
             ],
             cta_text="View Pay Stub",
             cta_link="disptchr://payroll",
@@ -4561,22 +4616,16 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
         site_id=site_id, project_id=project_id,
     )
     admin_ids = [a["id"] for a in admins]
-    push_location = f" · {body.latitude:.4f},{body.longitude:.4f}" if location_available else " · GPS unavailable"
-    await send_push(
-        admin_ids,
-        {"title": f"🆘 SOS — {user['full_name']}", "message": f"{body.message or 'Guard needs immediate assistance'}{push_location}"},
-        idempotency_key=f"sos-{alert_id}",
-    )
     # SOS is critical, but only active managers explicitly assigned SOS access
     # may receive precise guard location or contact details.
     sos_html = notif.email_template(
         f"🆘 SOS ALERT — {user['full_name']}",
         [
-            f"<strong style='color:#EF4444'>EMERGENCY — Guard needs immediate assistance.</strong>",
-            f"<strong>Guard:</strong> {user['full_name']} (#{user.get('employee_number', 'N/A')})",
-            f"<strong>GPS:</strong> {location_text}",
-            f"<strong>Message:</strong> {body.message or 'No message provided'}",
-            f"<strong>Time:</strong> {iso(now)}",
+            "EMERGENCY — Guard needs immediate assistance.",
+            f"Guard: {user['full_name']} (#{user.get('employee_number', 'N/A')})",
+            f"GPS: {location_text}",
+            f"Message: {body.message or 'No message provided'}",
+            f"Time: {iso(now)}",
         ],
     )
     sms_body = (
@@ -4584,15 +4633,35 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
         f"GPS: {location_text}. "
         f"{body.message or 'Immediate assistance required.'}"
     )
-    await asyncio.gather(
+    queued = await asyncio.gather(
         *[queue_email(a["email"], f"🆘 SOS ALERT — {user['full_name']}", sos_html, "",
             f"sos:{alert['id']}:email:{a['id']}") for a in admins if a.get("email")],
         *[queue_sms(a["phone"], sms_body, f"sos:{alert['id']}:sms:{a['id']}") for a in admins if a.get("phone")],
-        notif.save_inapp(db, admin_ids, f"🆘 SOS — {user['full_name']}", body.message or "Guard needs immediate assistance", category="sos"),
-        notif.save_inapp(db, [user["id"]], "SOS Alert Sent", "Your emergency alert has been sent to authorized response managers.", category="sos"),
         return_exceptions=True,
     )
+    dispatch = "queued" if any(result is None for result in queued) else "portal_only" if admins else "unassigned"
+    if dispatch != "queued" or any(isinstance(result, BaseException) for result in queued):
+        logger.error("SOS %s external notification incomplete (%s)", alert_id, dispatch)
+    alert["dispatch"] = dispatch
+    await db.sos_alerts.update_one({"id": alert_id}, {"$set": {"dispatch": dispatch}})
+    await asyncio.gather(
+        notif.save_inapp(db, admin_ids, "SOS recorded", "Review active alerts in the Manager Portal.", category="sos"),
+        notif.save_inapp(db, [user["id"]], "SOS recorded",
+                         "No authorized supervisor is assigned." if not admins else "Supervisor acknowledgement pending.",
+                         category="sos"),
+    )
     logger.warning("SOS alert recorded: %s", alert["id"])
+    return alert
+
+
+@api.get("/sos/{alert_id}/status")
+async def own_sos_status(alert_id: str, user=Depends(get_current_user)):
+    alert = await db.sos_alerts.find_one(
+        {"id": alert_id, "user_id": user["id"]},
+        {"_id": 0, "status": 1, "acknowledged_at": 1, "resolved_at": 1, "dispatch": 1},
+    )
+    if not alert:
+        raise HTTPException(404, "Alert not found")
     return alert
 
 
@@ -4608,10 +4677,12 @@ async def list_sos_active(admin=Depends(require_admin)):
     ]}
     alerts = await db.sos_alerts.find(
         {"$and": [access_filter, {"status": {"$in": ["active", "acknowledged"]}}]}, {"_id": 0}
-    ).sort("created_at", -1).to_list(50)
+    ).sort("created_at", -1).to_list(None)
     uids = list({a["user_id"] for a in alerts})
     if uids:
-        um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(50)}
+        um = {u["id"]: u for u in await db.users.find(
+            {"id": {"$in": uids}}, {"_id": 0, "id": 1, "full_name": 1},
+        ).to_list(None)}
         for a in alerts:
             a["user"] = um.get(a["user_id"])
     return {"alerts": alerts}
@@ -4621,7 +4692,7 @@ async def list_sos_active(admin=Depends(require_admin)):
 async def sos_history(admin=Depends(require_admin)):
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
-    alerts = await db.sos_alerts.find({"$or": [
+    alerts = await db.sos_alerts.find({"status": "resolved", "$or": [
         {"site_id": {"$in": allowed_site_ids}},
         {"project_id": {"$in": allowed_project_ids}},
         {"site_id": None, "project_id": None},
@@ -4644,11 +4715,9 @@ async def acknowledge_sos(alert_id: str, admin=Depends(require_admin)):
     )
     if r.matched_count == 0:
         raise HTTPException(404, "Alert not found or already acknowledged")
-    if alert:
-        await send_push(
-            [alert["user_id"]],
-            {"title": "SOS Acknowledged", "message": f"Help is on the way. Acknowledged by {admin['full_name']}."},
-        )
+    message = "A supervisor acknowledged your SOS."
+    await notif.save_inapp(db, [alert["user_id"]], "SOS acknowledged", message, category="sos")
+    await send_push([alert["user_id"]])
     return {"acknowledged": True}
 
 
@@ -4666,6 +4735,7 @@ async def resolve_sos(alert_id: str, admin=Depends(require_admin)):
     )
     if r.matched_count == 0:
         raise HTTPException(404, "Alert not found or already resolved")
+    await notif.save_inapp(db, [alert["user_id"]], "SOS closed", "A supervisor closed your alert.", category="sos")
     return {"resolved": True}
 
 
@@ -4712,7 +4782,7 @@ async def apply_incident_review(inc_id: str, body: IncidentStatusIn, admin: dict
         raise HTTPException(409, "The incident changed. Reopen the report before reviewing it.")
     if body.status == "resolved":
         msg = f"Your {inc['type'].replace('_', ' ')} report has been resolved. {body.note or ''}".strip()
-        await send_push([inc["user_id"]], {"title": "Incident Resolved", "message": msg})
+        await send_push([inc["user_id"]])
         await notif.save_inapp(db, [inc["user_id"]], "Incident Resolved ✓", msg, category="incident")
     elif body.status in ("escalated", "under_review"):
         label = "Escalated" if body.status == "escalated" else "Under Review"
@@ -4859,7 +4929,7 @@ async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(get_curr
     swap.pop("active_shift_id", None)
     managers = await active_managers_with_permission("scheduling.manage", {"id": 1, "_id": 0})
     admin_ids = [manager["id"] for manager in managers]
-    await send_push(admin_ids, {"title": "Shift Swap Requested", "message": f"{user['full_name']} wants to swap their {shift['start'][:10]} shift."})
+    await notif.save_inapp(db, admin_ids, "Shift swap requested", "Review pending swaps in the Manager Portal.", category="swap")
     return swap
 
 
@@ -4888,10 +4958,10 @@ async def volunteer_swap(swap_id: str, user=Depends(get_current_user)):
         raise HTTPException(409, "Another guard already volunteered for this swap")
     managers = await active_managers_with_permission("scheduling.manage", {"id": 1, "_id": 0})
     admin_ids = [manager["id"] for manager in managers]
-    await send_push(
-        admin_ids + [swap["requester_id"]],
-        {"title": "Swap Volunteer", "message": f"{user['full_name']} wants to cover {swap['requester_name']}'s shift on {swap['start'][:10]}."},
-    )
+    await notif.save_inapp(db, admin_ids, "Swap volunteer", "A shift swap is awaiting approval.", category="swap")
+    await notif.save_inapp(db, [swap["requester_id"]], "Swap volunteer",
+                           f"A guard offered to cover your shift on {swap['start'][:10]}.", category="swap")
+    await send_push([swap["requester_id"]])
     return {"volunteered": True}
 
 
@@ -4940,10 +5010,7 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
                 "manager_note": body.reason,
             }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
         )
-        await send_push(
-            both_ids,
-            {"title": "Shift Swap Approved ✓", "message": f"The {swap['start'][:10]} shift has been transferred to {swap['volunteer_name']}."},
-        )
+        await send_push(both_ids)
         # SMS both parties + in-app
         req_user = await db.users.find_one({"id": swap["requester_id"]},  {"phone": 1, "_id": 0})
         vol_user = await db.users.find_one({"id": swap["volunteer_id"]},  {"phone": 1, "_id": 0})
@@ -4963,10 +5030,7 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
                 "manager_note": body.reason,
             }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
         )
-        await send_push(
-            both_ids,
-            {"title": "Shift Swap Rejected", "message": f"The swap request for {swap['start'][:10]} was not approved."},
-        )
+        await send_push(both_ids)
         await notif.save_inapp(db, both_ids, "Shift Swap Rejected", f"The swap request for {swap['start'][:10]} was not approved.", category="swap")
     return {"action": body.action}
 

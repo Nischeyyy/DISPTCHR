@@ -11,11 +11,18 @@ import { theme } from "@/src/theme";
 import { api } from "@/src/api/client";
 
 type Phase = "standby" | "confirm" | "sending" | "sent";
+type AlertStatus = {
+  status: "active" | "acknowledged" | "resolved";
+  dispatch?: "queued" | "portal_only" | "unassigned";
+};
 
 export default function SOSScreen() {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>("standby");
   const [message, setMessage] = useState("");
+  const [alertId, setAlertId] = useState("");
+  const [alert, setAlert] = useState<AlertStatus>();
+  const [stale, setStale] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [locationShared, setLocationShared] = useState<boolean | null>(null);
   const [pulseAnim] = useState(() => new Animated.Value(1));
@@ -30,6 +37,25 @@ export default function SOSScreen() {
     pulse.start();
     return () => pulse.stop();
   }, [pulseAnim]);
+
+  useEffect(() => {
+    if (!alertId || alert?.status === "resolved") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const current = await api<AlertStatus>(`/sos/${alertId}/status`, { timeoutMs: 8000 });
+        if (cancelled) return;
+        setStale(false);
+        setAlert(current);
+      } catch {
+        if (!cancelled) setStale(true);
+      }
+      if (!cancelled) timer = setTimeout(poll, 5000);
+    };
+    timer = setTimeout(poll, 3000);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [alertId, alert?.status]);
 
   const getLocation = async () => {
     try {
@@ -60,8 +86,9 @@ export default function SOSScreen() {
     setPhase("sending");
     setError(null);
     try {
-      const coords = await getLocation();
-      await api("/sos", {
+      const coords = await Promise.race([getLocation(), new Promise<null>(resolve => setTimeout(() => resolve(null), 4000))]);
+      const created = await api<AlertStatus & { id: string }>("/sos", {
+        timeoutMs: 15000,
         method: "POST",
         body: {
           latitude: coords?.latitude ?? null,
@@ -69,11 +96,13 @@ export default function SOSScreen() {
           message: message.trim() || undefined,
         },
       });
+      setAlertId(created.id);
+      setAlert(created);
       setLocationShared(Boolean(coords));
       if (Platform.OS !== "web") Vibration.vibrate([0, 100, 100, 100]);
       setPhase("sent");
-    } catch (e: any) {
-      setError(e.message);
+    } catch {
+      setError("Could not confirm that the SOS was recorded. Contact your supervisor directly. In immediate danger, call emergency services.");
       setPhase("confirm");
     }
   };
@@ -82,13 +111,17 @@ export default function SOSScreen() {
     return (
       <SafeAreaView style={styles.safe} edges={["top", "bottom"]}>
         <View style={styles.sentContainer}>
-          <Ionicons name="checkmark-circle" size={80} color={theme.colors.verified} />
-          <Text style={styles.sentTitle}>SOS Sent</Text>
+          <Ionicons name={alert?.status === "active" ? "warning" : "checkmark-circle"} size={80} color={alert?.status === "active" ? theme.colors.danger : theme.colors.verified} />
+          <Text style={styles.sentTitle}>{alert?.status === "resolved" ? "SOS closed" : alert?.status === "acknowledged" ? "SOS acknowledged" : "SOS recorded"}</Text>
           <Text style={styles.sentSub}>
-            {locationShared
-              ? "Authorized supervisors were notified with your GPS coordinates. Stay in a safe area and await contact."
-              : "Authorized supervisors were notified, but this device could not provide GPS coordinates. Call emergency services if you are in immediate danger."}
+            {alert?.status === "resolved" ? "A supervisor closed your alert."
+              : alert?.status === "acknowledged" ? "A supervisor acknowledged your alert."
+              : alert?.dispatch === "unassigned" ? "No authorized supervisor is assigned. Contact dispatch directly."
+              : alert?.dispatch === "portal_only" ? "Alert recorded in the portal only. Contact your supervisor directly."
+              : "Waiting for a supervisor to acknowledge your alert."}
           </Text>
+          {stale && <Text style={styles.error}>Unable to refresh the alert status.</Text>}
+          <Text style={styles.sentSub}>{locationShared ? "GPS coordinates included." : "GPS unavailable."} In immediate danger, call emergency services.</Text>
           <Pressable style={styles.doneBtn} onPress={() => router.back()} accessibilityLabel="Back to App" accessibilityRole="button">
             <Text style={styles.doneBtnText}>Back to App</Text>
           </Pressable>
@@ -127,7 +160,7 @@ export default function SOSScreen() {
               </Pressable>
             </View>
             <Text style={styles.footer}>
-              This immediately alerts authorized supervisors and auto-files a critical incident report. GPS is included when the device can provide it.
+              This files a critical incident report. In immediate danger, call emergency services.
             </Text>
           </>
         )}
@@ -138,7 +171,7 @@ export default function SOSScreen() {
               <Ionicons name="warning" size={30} color={theme.colors.danger} />
               <Text style={styles.confirmTitle}>Send Emergency Alert?</Text>
               <Text style={styles.confirmSub}>
-                Authorized supervisors will be notified immediately, a critical incident will be filed, and the app will attempt to include your GPS coordinates.
+                This sends an alert to the Manager Portal with your GPS coordinates when available. Check for a supervisor’s acknowledgement.
               </Text>
             </View>
 

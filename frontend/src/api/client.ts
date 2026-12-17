@@ -42,58 +42,96 @@ export async function setToken(token: string | null) {
   else await SecureStore.deleteItemAsync(TOKEN_KEY);
 }
 
-export async function setSession(accessToken: string | null, refreshToken: string | null) {
-  await setToken(accessToken);
-  if (Platform.OS === 'web') {
-    if (refreshToken) localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-    else localStorage.removeItem(REFRESH_TOKEN_KEY);
-  } else if (refreshToken) {
-    await SecureStore.setItemAsync(REFRESH_TOKEN_KEY, refreshToken);
-  } else {
-    await SecureStore.deleteItemAsync(REFRESH_TOKEN_KEY);
+let generation = 0;
+let sessionWrite = Promise.resolve();
+
+function persistSession(accessToken: string | null, refreshToken: string | null) {
+  const write = sessionWrite.then(async () => {
+    await setToken(accessToken);
+    if (Platform.OS === 'web') {
+      if (refreshToken) localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+      else localStorage.removeItem(REFRESH_TOKEN_KEY);
+    } else if (refreshToken) {
+      await SecureStore.setItemAsync(REFRESH_TOKEN_KEY, refreshToken);
+    } else {
+      await SecureStore.deleteItemAsync(REFRESH_TOKEN_KEY);
+    }
+  });
+  sessionWrite = write.catch(() => undefined);
+  return write;
+}
+
+export function setSession(accessToken: string | null, refreshToken: string | null) {
+  generation++;
+  refreshPromise = null;
+  return persistSession(accessToken, refreshToken);
+}
+
+function requireCurrent(expected: number) {
+  if (generation !== expected) throw new Error('SESSION_CHANGED');
+}
+
+async function request(url: string, init: RequestInit, timeoutMs = 20000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 let refreshPromise: Promise<boolean> | null = null;
-async function refreshAccessToken(): Promise<boolean> {
+async function refreshAccessToken(expected: number, rejected: string | null): Promise<boolean> {
+  requireCurrent(expected);
   if (refreshPromise) return refreshPromise;
-  refreshPromise = (async () => {
+  const pending = (async () => {
+    await sessionWrite;
+    const current = await getStoredToken();
     const refreshToken = await getStoredRefreshToken();
+    requireCurrent(expected);
+    if (current && current !== rejected) return true;
     if (!refreshToken) return false;
-    try {
-      const response = await fetch(`${BASE}/api/auth/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
-      });
-      if (!response.ok) {
-        await setSession(null, null);
-        return false;
-      }
-      const data = await response.json();
-      await setSession(data.access_token, data.refresh_token);
-      return true;
-    } catch {
-      return false;
-    }
+    const response = await request(`${BASE}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    requireCurrent(expected);
+    if (response.status === 401 || response.status === 403) return false;
+    if (!response.ok) throw new Error('Unable to refresh session. Try again later.');
+    const data = await response.json();
+    requireCurrent(expected);
+    if (!data.access_token || !data.refresh_token) throw new Error('Invalid session response');
+    await persistSession(data.access_token, data.refresh_token);
+    requireCurrent(expected);
+    return true;
   })();
-  try { return await refreshPromise; } finally { refreshPromise = null; }
+  refreshPromise = pending;
+  try { return await pending; } finally {
+    if (refreshPromise === pending) refreshPromise = null;
+  }
 }
 
 export async function revokeSession() {
+  const expected = ++generation;
+  refreshPromise = null;
+  await sessionWrite;
   const refreshToken = await getStoredRefreshToken();
+  if (expected !== generation) return;
+  await persistSession(null, null);
   if (refreshToken) {
     try {
-      await fetch(`${BASE}/api/auth/logout-native`, {
+      await request(`${BASE}/api/auth/logout-native`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh_token: refreshToken }),
-      });
+      }, 5000);
     } catch { /* Local sign-out must still succeed while offline. */ }
   }
-  await setSession(null, null);
 }
 
 export async function getToken() {
+  await sessionWrite;
   return await getStoredToken();
 }
 
@@ -120,16 +158,27 @@ export async function apiUpload<T = any>(
     type: file.type || 'image/jpeg',
   } as any);
 
+  const expected = generation;
   const send = async () => {
-    const token = await getStoredToken();
-    return fetch(`${BASE}/api${path}`, {
+    const token = await getToken();
+    requireCurrent(expected);
+    const response = await request(`${BASE}/api${path}`, {
       method: 'POST', headers: token ? { Authorization: `Bearer ${token}` } : undefined, body: form,
-    });
+    }, 90000);
+    requireCurrent(expected);
+    return { response, token };
   };
-  let res = await send();
-  if (res.status === 401 && await refreshAccessToken()) res = await send();
+  const first = await send();
+  let res = first.response;
+  if (res.status === 401 && await refreshAccessToken(expected, first.token)) res = (await send()).response;
+  if (res.status === 401) {
+    requireCurrent(expected);
+    _onUnauthorized?.();
+    throw new Error('SESSION_EXPIRED');
+  }
 
   const text = await res.text();
+  requireCurrent(expected);
   let data: any = null;
   try {
     data = text ? JSON.parse(text) : null;
@@ -153,38 +202,40 @@ function sleep(ms: number) {
 
 export async function api<T = any>(
   path: string,
-  opts: { method?: string; body?: any; auth?: boolean; skipUnauthorizedHandler?: boolean } = {}
+  opts: { method?: string; timeoutMs?: number; body?: any; auth?: boolean; skipUnauthorizedHandler?: boolean } = {}
 ): Promise<T> {
   const { method = 'GET', body, auth = true, skipUnauthorizedHandler = false } = opts;
 
+  const expected = generation;
   let refreshed = false;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const token = auth ? await getToken() : null;
     if (auth) {
-      const token = await getStoredToken();
+      requireCurrent(expected);
       if (token) headers.Authorization = `Bearer ${token}`;
     }
 
     let res: Response;
     try {
-      res = await fetch(`${BASE}/api${path}`, {
+      res = await request(`${BASE}/api${path}`, {
         method,
         headers,
         body: body ? JSON.stringify(body) : undefined,
-      });
+      }, opts.timeoutMs);
     } catch {
       // Network-level failure (offline, DNS, timeout)
       const isLastAttempt = attempt >= MAX_RETRIES - 1;
-      if (isLastAttempt) {
+      if (method !== 'GET' || isLastAttempt) {
         throw new Error('Network error — check your connection and try again.');
       }
       await sleep(Math.min(500 * 2 ** attempt, 4000));
       continue;
     }
 
-    // 401 on an authenticated call: session expired — clear it and stop retrying.
+    requireCurrent(expected);
     if (res.status === 401 && auth) {
-      if (!refreshed && await refreshAccessToken()) {
+      if (!refreshed && await refreshAccessToken(expected, token)) {
         refreshed = true;
         attempt -= 1;
         continue;
@@ -200,6 +251,7 @@ export async function api<T = any>(
     }
 
     const text = await res.text();
+    requireCurrent(expected);
     let data: any = null;
     try {
       data = text ? JSON.parse(text) : null;

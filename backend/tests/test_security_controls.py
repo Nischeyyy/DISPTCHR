@@ -192,6 +192,8 @@ class UserCollection:
 
 class RefreshDatabase:
     def __init__(self, token, user):
+        from unittest.mock import AsyncMock
+        self.push_devices = AsyncMock()
         self.refresh_tokens = RefreshTokenCollection(token)
         self.users = UserCollection(user)
 
@@ -215,6 +217,7 @@ def test_refresh_token_is_rotated_and_returns_short_lived_access_token(monkeypat
     assert len(database.refresh_tokens.inserted) == 1
     payload = server.jwt.decode(result["access_token"], server.JWT_SECRET, algorithms=[server.JWT_ALGORITHM])
     assert payload["sub"] == "guard-1"
+    assert payload["jti"] == "family-1"
     assert payload["typ"] == "access"
 
 

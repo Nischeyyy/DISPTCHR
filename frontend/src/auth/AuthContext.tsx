@@ -47,7 +47,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       const u = await api<User>('/auth/me', { skipUnauthorizedHandler: true });
       setUser(u);
-    } catch {
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'SESSION_EXPIRED') return;
       await setSession(null, null);
       setUser(null);
     }
@@ -62,11 +63,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Only show "session expired" if the user was actually authenticated — not on bootstrap 401s.
   useEffect(() => {
     setUnauthorizedHandler(async () => {
-      await stopDutyLocationTracking().catch(() => undefined);
       await setSession(null, null);
       setUser(null);
       if (wasAuthenticated.current) setSessionExpired(true);
       wasAuthenticated.current = false;
+      await stopDutyLocationTracking().catch(() => undefined);
     });
   }, []);
 

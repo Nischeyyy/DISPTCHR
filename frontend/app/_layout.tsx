@@ -1,11 +1,10 @@
 import { Stack, useRouter, useSegments } from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
-import { useEffect } from "react";
-import { Platform, View, ActivityIndicator } from "react-native";
+import { useEffect, useRef } from "react";
+import { AppState, Platform, View, ActivityIndicator } from "react-native";
 import * as Notifications from "expo-notifications";
 import { AndroidImportance } from "expo-notifications";
 import Constants from "expo-constants";
-import * as Linking from "expo-linking";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
@@ -43,6 +42,7 @@ SplashScreen.preventAutoHideAsync();
 
 function AuthGate() {
   const { user, loading } = useAuth();
+  const userId = user?.id;
   const router = useRouter();
   const segments = useSegments();
 
@@ -57,23 +57,62 @@ function AuthGate() {
   }, [user, loading, segments, router]);
 
   useEffect(() => {
-    if (!user || Platform.OS === "web") return;
-    (async () => {
+    if (!userId || Platform.OS === "web") return;
+    let cancelled = false;
+    let running = false;
+    let repeat = false;
+    const register = async (prompt = false) => {
+      if (running) { repeat = true; return; }
+      running = true;
       try {
-        const { status } = await Notifications.requestPermissionsAsync();
-        if (status !== "granted") return;
+        let permission = await Notifications.getPermissionsAsync();
+        if (cancelled) return;
+        if (prompt && permission.status === "undetermined" && permission.canAskAgain) {
+          permission = await Notifications.requestPermissionsAsync();
+        }
+        if (cancelled) return;
+        if (!permission.granted) {
+          await api("/register-push", { method: "DELETE" });
+          return;
+        }
         const projectId = Constants.easConfig?.projectId ?? Constants.expoConfig?.extra?.eas?.projectId;
         if (!projectId) return;
-        const t = await Notifications.getExpoPushTokenAsync({ projectId });
-        await api("/register-push", {
+        const token = await Notifications.getExpoPushTokenAsync({ projectId });
+        if (!cancelled) await api("/register-push", {
           method: "POST",
-          body: { user_id: user.id, platform: Platform.OS, device_token: t.data as string },
+          body: { user_id: userId, platform: Platform.OS, device_token: token.data },
         });
-      } catch (registrationError) {
-        console.warn("Push registration failed", registrationError);
+      } catch {
+        console.warn("Push registration failed. Will retry on foreground.");
+      } finally {
+        running = false;
+        if (repeat && !cancelled) { repeat = false; void register(); }
       }
-    })();
-  }, [user]);
+    };
+    void register(true);
+    const tokens = Notifications.addPushTokenListener(() => { void register(); });
+    const app = AppState.addEventListener("change", state => {
+      if (state === "active") void register();
+    });
+    return () => { cancelled = true; app.remove(); tokens.remove(); };
+  }, [userId]);
+
+  const handled = useRef<string | null>(null);
+  const canOpen = !!userId && !loading && segments[0] !== "(auth)";
+  useEffect(() => {
+    if (!canOpen || Platform.OS === "web") return;
+    const open = (response: Notifications.NotificationResponse) => {
+      const id = response.notification.request.identifier;
+      Notifications.clearLastNotificationResponse();
+      if (handled.current === id) return;
+      handled.current = id;
+      router.navigate("/(tabs)/notifications");
+    };
+    const sub = Notifications.addNotificationResponseReceivedListener(open);
+    const last = Notifications.getLastNotificationResponse();
+    if (last) open(last);
+    return () => sub.remove();
+  }, [canOpen, router]);
 
   if (loading) {
     return (
@@ -92,33 +131,11 @@ function AuthGate() {
 
 export default function RootLayout() {
   const [loaded, error] = useIconFonts();
-  const router = useRouter();
+
 
   useEffect(() => {
     if (loaded || error) SplashScreen.hideAsync();
   }, [loaded, error]);
-
-  useEffect(() => {
-    if (Platform.OS === "web") return;
-    const sub = Notifications.addNotificationResponseReceivedListener((response) => {
-      const data = response.notification.request.content.data || {};
-      const url = data.deeplink || data.action_url;
-      if (url) {
-        if (typeof url === "string" && url.startsWith("http")) Linking.openURL(url);
-        else router.push(url as any);
-      }
-    });
-    Notifications.getLastNotificationResponseAsync().then((response) => {
-      if (!response) return;
-      const data = response.notification.request.content.data || {};
-      const url = data.deeplink || data.action_url;
-      if (url) {
-        if (typeof url === "string" && url.startsWith("http")) Linking.openURL(url);
-        else router.push(url as any);
-      }
-    });
-    return () => sub.remove();
-  }, [router]);
 
   if (!loaded && !error) return null;
 

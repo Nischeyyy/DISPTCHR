@@ -390,6 +390,24 @@ class TestAuth:
         finally:
             session.cookies.clear()
 
+    def test_device_session_rotation_and_logout(self, session):
+        auth = expect(session.post(f"{BASE_URL}/api/auth/login",
+                                   json={"email": GUARD_EMAIL, "password": GUARD_PASSWORD}), 200)
+        headers = {"Authorization": f"Bearer {auth['access_token']}"}
+        device = {"device_token": f"ExpoPushToken[{uuid.uuid4().hex}]", "platform": "ios"}
+        path = f"{BASE_URL}/api/register-push"
+        expect(session.post(path, json={**device, "user_id": "someone-else"}, headers=headers), 403)
+        expect(session.post(path, json={**device, "user_id": auth["user"]["id"]}, headers=headers), 201)
+        rotated = expect(session.post(f"{BASE_URL}/api/auth/refresh",
+                                      json={"refresh_token": auth["refresh_token"]}), 200)
+        fresh = {"Authorization": f"Bearer {rotated['access_token']}"}
+        expect(session.delete(path, headers=fresh), 204)
+        expect(session.post(path, json=device, headers=fresh), 201)
+        expect(session.post(f"{BASE_URL}/api/auth/logout-native",
+                            json={"refresh_token": rotated["refresh_token"]}), 204)
+        expect(session.get(f"{BASE_URL}/api/auth/me", headers=fresh), 401)
+        expect(session.post(path, json=device, headers=headers), 401)
+
     def test_login_wrong_password(self, session):
         r = session.post(f"{BASE_URL}/api/auth/login", json={"email": GUARD_EMAIL, "password": "wrong"})
         assert r.status_code == 401
@@ -614,6 +632,10 @@ class TestSos:
         assert created["location_available"] is False
         assert created["latitude"] is None
         assert created["longitude"] is None
+        status_url = f"{BASE_URL}/api/sos/{created['id']}/status"
+        pending = expect(session.get(status_url, headers=guard_headers), 200)
+        assert pending["status"] == "active" and pending["dispatch"] == "queued"
+        assert "latitude" not in pending and "user_name" not in pending
 
         manager_headers = {"Content-Type": "application/json", "Origin": E2E_ORIGIN}
         with httpx.Client(timeout=20.0, headers=manager_headers) as manager_session:
@@ -625,12 +647,14 @@ class TestSos:
             current = next(item for item in active["alerts"] if item["id"] == created["id"])
             assert current["created_at"]
             assert current["status"] == "active"
+            assert manager_session.get(status_url).status_code == 404
 
             expect(manager_session.post(f"{BASE_URL}/api/sos/{created['id']}/acknowledge"), 200)
             acknowledged = expect(manager_session.get(f"{BASE_URL}/api/sos/active"), 200)
             current = next(item for item in acknowledged["alerts"] if item["id"] == created["id"])
             assert current["status"] == "acknowledged"
             assert current["acknowledged_at"]
+            assert expect(session.get(status_url, headers=guard_headers), 200)["status"] == "acknowledged"
 
             expect(manager_session.post(f"{BASE_URL}/api/sos/{created['id']}/resolve"), 200)
             active_after_resolution = expect(manager_session.get(f"{BASE_URL}/api/sos/active"), 200)
@@ -639,6 +663,7 @@ class TestSos:
             resolved = next(item for item in history["alerts"] if item["id"] == created["id"])
             assert resolved["status"] == "resolved"
             assert resolved["resolved_at"]
+            assert expect(session.get(status_url, headers=guard_headers), 200)["status"] == "resolved"
 
 
 # ---- time clock ----

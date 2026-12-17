@@ -1,3 +1,7 @@
+export function hasNewSos(previousIds, current) {
+  return current.some(alert => isActiveSos(alert) && !previousIds.has(alert.id));
+}
+
 export function isActiveSos(alert) {
   return alert?.status === 'active';
 }

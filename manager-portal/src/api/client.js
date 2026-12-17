@@ -8,6 +8,7 @@ async function request(method, path, body, formData) {
     method,
     headers,
     credentials: 'include',
+    ...(method === 'GET' && path.startsWith('/sos/') ? { signal: AbortSignal.timeout(10000) } : {}),
     body: formData ? formData : body ? JSON.stringify(body) : undefined,
   });
 

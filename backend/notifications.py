@@ -7,6 +7,7 @@ Development can omit external channels. Production configuration validation
 requires email and SMS credentials before the API starts.
 """
 import logging
+from html import escape
 import os
 import uuid
 from datetime import datetime, timezone
@@ -50,14 +51,16 @@ async def send_email(
     if not EMAIL_ENABLED:
         logger.debug("Email not configured — skipping message")
         return False
+    content = [{"type": mime, "value": value} for mime, value in (
+        ("text/plain", body_text), ("text/html", body_html),
+    ) if value and value.strip()]
+    if not content:
+        return False
     payload = {
         "personalizations": [{"to": [{"email": to}]}],
         "from": {"email": SENDGRID_FROM},
         "subject": subject,
-        "content": [
-            {"type": "text/plain", "value": body_text or ""},
-            {"type": "text/html", "value": body_html},
-        ],
+        "content": content,
     }
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -128,7 +131,7 @@ async def save_inapp(
     try:
         await db.notifications.insert_many(docs)
     except Exception as exc:
-        logger.warning("In-app notification save failed: %s", exc)
+        logger.warning("In-app notification save failed: %s", type(exc).__name__)
 
 
 # ── Email Templates ───────────────────────────────────────────────────────────
@@ -140,19 +143,19 @@ _BASE_STYLE = """
 
 def email_template(title: str, body_lines: list, cta_text: str = "", cta_link: str = "") -> str:
     """Wrap content in a simple dark-themed Skyhawk email shell."""
-    body_html = "".join(f"<p style='color:#D1D5DB;line-height:1.6;margin:8px 0'>{l}</p>" for l in body_lines)
+    body_html = "".join(f"<p style='color:#D1D5DB;line-height:1.6;margin:8px 0'>{escape(line)}</p>" for line in body_lines)
     cta = (
-        f"<a href='{cta_link}' style='display:inline-block;background:#3B82F6;color:#fff;"
+        f"<a href='{escape(cta_link)}' style='display:inline-block;background:#3B82F6;color:#fff;"
         f"padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:600;margin-top:20px'>"
-        f"{cta_text}</a>"
-        if cta_text and cta_link else ""
+        f"{escape(cta_text)}</a>"
+        if cta_text and cta_link.startswith(("https://", "disptchr://")) else ""
     )
     return f"""
     <div style='{_BASE_STYLE}'>
       <div style='background:#111;border:1px solid #1F2937;border-radius:12px;padding:32px;'>
         <h1 style='color:#fff;font-size:20px;margin:0 0 8px'>🦅 Skyhawk Security</h1>
         <hr style='border:none;border-top:1px solid #1F2937;margin:16px 0'>
-        <h2 style='color:#fff;font-size:18px;margin:0 0 16px'>{title}</h2>
+        <h2 style='color:#fff;font-size:18px;margin:0 0 16px'>{escape(title)}</h2>
         {body_html}
         {cta}
         <hr style='border:none;border-top:1px solid #1F2937;margin:24px 0 16px'>
