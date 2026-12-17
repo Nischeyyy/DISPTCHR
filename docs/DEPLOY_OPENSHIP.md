@@ -54,6 +54,8 @@ Use the deployment platform's secret store. Never place real values in Git, buil
 
 ## Release procedure
 
+Use a managed MongoDB replica set or sharded cluster with transactions. Standalone MongoDB is supported only for single-process development. Production startup rejects standalone databases.
+
 1. Complete every local gate in `docs/PRODUCTION_READINESS.md` on the exact commit to deploy.
 2. Rotate exposed credentials and create separate staging and production values.
 3. Provision managed MongoDB, Redis, private object storage, notification providers, monitoring, and backups.

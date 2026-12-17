@@ -26,7 +26,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m py_compile server.py notifications.py object_storage.py malware_scanner.py migrate_inline_media.py jobs.py job_worker.py worker_healthcheck.py
       - run: pip-audit -r requirements.txt
-      - run: bandit -q -r server.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py verify_recovery.py check_private_storage.py
+      - run: bandit -q -r server.py scheduling.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py verify_recovery.py check_private_storage.py
       - run: pytest tests -q
 
   disposable-api-e2e:
@@ -62,6 +62,15 @@ jobs:
         run: python -m pytest tests/test_worker_mongo.py -q
         env:
           DISPTCHR_TEST_MONGO_PORT: "27017"
+      - name: Verify concurrent scheduling with real MongoDB transactions
+        env:
+          DISPTCHR_SCHEDULE_TESTS: "1"
+        run: |
+          set -euo pipefail
+          container="$(docker create mongo:7)"
+          trap 'docker rm -v "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/bin/mongod" "$RUNNER_TEMP/mongod"
+          PATH="$RUNNER_TEMP:$PATH" python -m pytest tests/test_schedule_mongo.py -q
       - name: Run complete API workflow
         env:
           DISPTCHR_CI_RESTORE: "1"
@@ -109,6 +118,7 @@ jobs:
 
   manager-portal:
     runs-on: ubuntu-latest
+    env: { TZ: America/Toronto }
     defaults: { run: { working-directory: manager-portal } }
     steps:
       - uses: actions/checkout@v7

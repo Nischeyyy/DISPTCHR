@@ -9,6 +9,8 @@ The Manager Portal remains a separately built application and the worker remains
 
 ## Workforce service
 
+Use a managed MongoDB replica set or sharded cluster with transactions. The production API refuses to start against standalone MongoDB. Verify the scheduling tests and run the staging workflow before directing managers to this deployment.
+
 - Repository: `Nischeyyy/DISPTCHR`
 - Branch: `main`
 - Dockerfile: `/Dockerfile.northflank`

@@ -17,7 +17,7 @@ No fake business records, demo accounts, default passwords, or development authe
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
 | Backend automated tests | Green | [Workforce checks](https://github.com/Nischeyyy/DISPTCHR/actions/runs/50044612590) cover 84 core and security tests, 28 API workflows and 6 worker and monitoring tests against disposable MongoDB |
 | Packaged workforce services | Green | Encrypted private file upload and download, scanner rejection, rate limits, protected metrics and readiness recovery after independent Redis, scanner and object store outages passed in isolation. |
-| Manager Portal | Green | 18 tests passed and production build passed |
+| Manager Portal | Green | 20 tests and production build passed, including local shift times and daylight saving time validation |
 | Ds Panel database | Green | Schema 26 repairs double-encoded JSON fields. Five business workflows passed on PostgreSQL 17. Production verifies the database certificate and hostname. |
 | Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50044612994) include PostgreSQL 17 backup and restore, migration of 19 synthetic documents to encrypted storage, repeat migration, scanner rejection, private file access, TypeScript, production build, container build and liveness. |
 | Cross-application access | Green | The [paired API job](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50045132276) runs the panel client against a pinned workforce backend. It verifies manager and guard creation, assigned sites, scheduling, shift retrieval and immediate access revocation. |
@@ -26,6 +26,14 @@ No fake business records, demo accounts, default passwords, or development authe
 | Integrated local runtime | Green | API, gateway, Manager Portal, Disptchr Panel, control connection, MongoDB, and notification worker health verified |
 
 ## Completed full-stack capabilities
+
+### Scheduling consistency
+
+Production requires a MongoDB replica set or sharded cluster with transaction support. Competing requests for the same guard are serialized when managers schedule or reassign shifts, guards claim open shifts, the waitlist advances or a manager approves a swap. Clock-in marks the shift active and blocks reassignment and deletion until the time entry closes. The transaction commits before notifications are attempted. The local standalone development database only serializes scheduling in one API process and cannot roll back a partial write.
+
+Manager forms display the browser time zone and submit UTC instants. The backend still interprets legacy timestamps without an offset as UTC. Review historical times against the original site records before launch. No automatic historical conversion has been made.
+
+Run `DISPTCHR_SCHEDULE_TESTS=1 python -m pytest tests/test_schedule_mongo.py -q` in the backend test environment with a local mongod executable. The tests start a separate temporary replica set. On staging, check competing assignments across multiple API workers and confirm availability and permissions before cutover.
 
 ### Identity, access, and security
 

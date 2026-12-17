@@ -728,6 +728,8 @@ class TestTimeClock:
         assert r1.status_code == 200, r1.text
         d = r1.json()
         assert d["entry"]["clock_in"] is not None
+        current_shift = expect(session.get(f"{BASE_URL}/api/shifts/{eligible['id']}", headers=guard_headers), 200)
+        assert current_shift["status"] == "active"
         # duplicate clock-in
         r_dup = session.post(f"{BASE_URL}/api/timeclock/clock-in",
                              headers=guard_headers,
@@ -774,6 +776,8 @@ class TestTimeClock:
                 assert response.status_code == 200 and response.content == base64.b64decode(selfie)
                 assert "no-store" in response.headers["cache-control"]
 
+        completed = expect(session.get(f"{BASE_URL}/api/shifts/{eligible['id']}", headers=guard_headers), 200)
+        assert completed["status"] == "completed"
         # Not clocked in error
         r_err = session.post(f"{BASE_URL}/api/timeclock/clock-out",
                              headers=guard_headers,

@@ -126,6 +126,7 @@ export default function OpenShifts() {
                 </select>
                 <p className="mt-1 text-xs text-gray-400">Choose at least one work location.</p>
               </div>
+              <p className="col-span-2 text-xs text-gray-500">Times shown in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
               <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>
               <div><label className="label">End</label><input type="datetime-local" className="input" value={form.end} onChange={f('end')} required /></div>
               <div><label className="label">Role</label><input className="input" value={form.role} onChange={f('role')} /></div>

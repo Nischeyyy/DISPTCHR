@@ -45,7 +45,16 @@ start objects --tmpfs /data:uid=10001,gid=10001,mode=0700 -v "$tmp/tls:/certs:ro
   -e RUSTFS_SSE_S3_MASTER_KEY="$(openssl rand -base64 32)" \
   rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
 
-start mongo mongo:7
+start mongo mongo:7 --replSet ci --bind_ip_all
+for attempt in {1..40}; do
+  if docker exec "$network-mongo" mongosh --quiet --eval 'db.runCommand({ping:1}).ok' >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+docker exec "$network-mongo" mongosh --quiet --eval '
+  if (!rs.initiate({_id:"ci",members:[{_id:0,host:"mongo:27017"}]}).ok) quit(1)
+  for (let i = 0; i < 60 && !db.hello().isWritablePrimary; i++) sleep(500)
+  if (!db.hello().isWritablePrimary) quit(1)
+'
 start redis redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
 start app -v "$tmp/tls/rustfs_cert.pem:/ca.pem:ro" \
   -e APP_ENV=production -e MONGO_URL=mongodb://mongo:27017 -e DB_NAME=disptchr_ci_services \

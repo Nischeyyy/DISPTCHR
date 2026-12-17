@@ -9,9 +9,36 @@ export function sitePayload(form) {
   };
 }
 
+// datetime-local is a wall clock value. Send an unambiguous instant to guards.
+export function shiftInputTime(timestamp) {
+  if (!timestamp) return '';
+  const date = new Date(timestamp);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+function shiftTimes(form, original) {
+  const times = {};
+  for (const field of ['start', 'end']) {
+    const value = form[field];
+    if (!value) continue;
+    // Preserve seconds and the original offset on edits during the repeated fall hour.
+    if (original?.[field] && value === shiftInputTime(original[field])) {
+      times[field] = original[field];
+      continue;
+    }
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime()) || shiftInputTime(date) !== value) {
+      throw new Error('Choose a valid local time. Check for a daylight saving time change.');
+    }
+    times[field] = date.toISOString();
+  }
+  return times;
+}
+
 export function openShiftPayload(form) {
   return {
     ...form,
+    ...shiftTimes(form),
     site_id: form.site_id || undefined,
     project_id: form.project_id || undefined,
     pay_rate: form.pay_rate ? Number(form.pay_rate) : undefined,
@@ -19,8 +46,8 @@ export function openShiftPayload(form) {
   };
 }
 
-export function shiftPayload(form) {
-  return { ...form, site_id: form.site_id || null, project_id: form.project_id || null };
+export function shiftPayload(form, original) {
+  return { ...form, ...shiftTimes(form, original), site_id: form.site_id || null, project_id: form.project_id || null };
 }
 
 export function announcementPayload(form) {

@@ -30,6 +30,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from scheduling import ScheduleStore, parse_datetime_utc, validate_shift_interval
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
@@ -174,7 +175,7 @@ SOS_OLDEST = Gauge("disptchr_sos_oldest_seconds", "Age of the oldest unacknowled
 NOTIFICATION_WORKER_AGE_SECONDS = Gauge("disptchr_notification_worker_heartbeat_age_seconds", "Seconds since the notification worker heartbeat")
 
 SENSITIVE_USER_FIELDS = (
-    "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit",
+    "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit", "schedule_revision",
     "direct_deposit_encrypted", "mfa_secret_encrypted", "mfa_recovery_hashes", "mfa_last_step",
 )
 SENSITIVE_USER_PROJECTION = dict.fromkeys(SENSITIVE_USER_FIELDS, False)
@@ -229,6 +230,7 @@ client = AsyncIOMotorClient(
     retryWrites=True,
 )
 db = client[DB_NAME]
+schedules = ScheduleStore(db)
 
 # Rate limiter — shared across all routes
 limiter = Limiter(
@@ -250,24 +252,6 @@ def iso(dt: datetime) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.isoformat()
-
-
-def parse_datetime_utc(value: str) -> datetime:
-    """Parse ISO dates or datetimes and always return an aware UTC datetime."""
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def validate_shift_interval(start: str, end: str) -> None:
-    try:
-        start_at = parse_datetime_utc(start)
-        end_at = parse_datetime_utc(end)
-    except (TypeError, ValueError):
-        raise HTTPException(422, "Shift start and end must be valid ISO 8601 dates")
-    if end_at <= start_at:
-        raise HTTPException(422, "Shift end must be after shift start")
 
 
 def validate_payroll_period(period_start: str, period_end: str, pay_date: Optional[str] = None) -> None:
@@ -900,6 +884,7 @@ class OnboardingAgreementsIn(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
+        await schedules.configure(IS_PRODUCTION)
         await ensure_indexes()
         logger.info("Database indexes ensured")
     except Exception as exc:
@@ -1078,6 +1063,7 @@ async def ensure_indexes():
     await db.announcements.create_index("id", unique=True)
     await db.incidents.create_index("id", unique=True)
     await db.timeclock.create_index("id", unique=True)
+    await db.timeclock.create_index([("shift_id", 1), ("clock_out", 1)])
     # Enforce this across workers even if both requests passed the initial read.
     await db.timeclock.create_index(
         "user_id", name="one_active_clock_per_guard", unique=True,
@@ -1947,162 +1933,45 @@ async def list_open_shifts(
 
 @api.post("/open-shifts/{shift_id}/claim")
 async def claim_shift(shift_id: str, user=Depends(get_current_user)):
-    s = await db.open_shifts.find_one({"id": shift_id})
-    if not s:
-        raise HTTPException(404, "Shift not found")
-    if user["id"] in (s.get("claimed_by") or []):
-        raise HTTPException(400, "Already claimed")
-    overlap = await db.shifts.find_one({
-        "user_id": user["id"],
-        "status": {"$ne": "cancelled"},
-        "start": {"$lt": s["end"]},
-        "end": {"$gt": s["start"]},
-    })
-    if overlap:
-        raise HTTPException(409, "This shift overlaps an existing scheduled shift")
-    reserved = await db.open_shifts.find_one_and_update(
-        {
-            "id": shift_id,
-            "claimed_by": {"$ne": user["id"]},
-            "$expr": {
-                "$lt": [
-                    {"$size": {"$ifNull": ["$claimed_by", []]}},
-                    "$spots_available",
-                ]
-            },
-        },
-        {"$addToSet": {"claimed_by": user["id"]}, "$pull": {"waitlist": user["id"]}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not reserved:
-        latest = await db.open_shifts.find_one({"id": shift_id})
-        if not latest:
-            raise HTTPException(404, "Shift not found")
-        if user["id"] in (latest.get("claimed_by") or []):
-            raise HTTPException(400, "Already claimed")
-        await db.open_shifts.update_one({"id": shift_id}, {"$addToSet": {"waitlist": user["id"]}})
+    assigned, source = await schedules.run(lambda session: schedules.claim(shift_id, user["id"], session))
+    if not assigned:
         return {"status": "waitlisted"}
-    s = reserved
-    # Create a scheduled shift for the user
-    new_shift = {
-        "id": str(uuid.uuid4()), "user_id": user["id"], "site_id": s.get("site_id"),
-        "project_id": s.get("project_id"),
-        "start": s["start"], "end": s["end"], "role": s["role"],
-        "pay_rate": s["pay_rate"], "status": "scheduled",
-        "claimed_from_open": shift_id,
-        "instructions_acknowledged": False,
-    }
-    try:
-        await db.shifts.insert_one(new_shift)
-    except DuplicateKeyError:
-        await db.open_shifts.update_one({"id": shift_id}, {"$pull": {"claimed_by": user["id"]}})
-        raise HTTPException(409, "This open shift has already been claimed by this guard")
-    except Exception:
-        await db.open_shifts.update_one({"id": shift_id}, {"$pull": {"claimed_by": user["id"]}})
-        raise
     await send_push([user["id"]])
-    await notif.save_inapp(db, [user["id"]], "Shift Claimed ✓", f"You claimed {s['role']} on {s['start'][:10]}.", category="shift")
-    return {"status": "claimed", "shift_id": new_shift["id"]}
+    await notif.save_inapp(db, [user["id"]], "Shift Claimed ✓",
+                           f"You claimed {source['role']} on {source['start'][:10]}.", category="shift")
+    return {"status": "claimed", "shift_id": assigned}
 
 
-async def promote_open_shift_waitlist(shift_id: str) -> Optional[str]:
-    """Atomically promote the next eligible guard when a claimed slot opens."""
-    for _ in range(500):
-        open_shift = await db.open_shifts.find_one({"id": shift_id})
-        if not open_shift:
-            return None
-        waitlist = open_shift.get("waitlist") or []
-        claimed = open_shift.get("claimed_by") or []
-        if not waitlist or len(claimed) >= open_shift.get("spots_available", 1):
-            return None
-        next_uid = waitlist[0]
-        guard = await db.users.find_one(
-            {"id": next_uid, "role": "employee", "access_status": {"$ne": "disabled"}},
-            {"_id": 1},
-        )
-        overlap = await db.shifts.find_one({
-            "user_id": next_uid,
-            "status": {"$ne": "cancelled"},
-            "start": {"$lt": open_shift["end"]},
-            "end": {"$gt": open_shift["start"]},
-        })
-        if not guard or overlap:
-            await db.open_shifts.update_one(
-                {"id": shift_id}, {"$pull": {"waitlist": next_uid}}
-            )
-            continue
-        reserved = await db.open_shifts.find_one_and_update(
-            {
-                "id": shift_id,
-                "waitlist": next_uid,
-                "claimed_by": {"$ne": next_uid},
-                "$expr": {
-                    "$lt": [
-                        {"$size": {"$ifNull": ["$claimed_by", []]}},
-                        "$spots_available",
-                    ]
-                },
-            },
-            {"$pull": {"waitlist": next_uid}, "$addToSet": {"claimed_by": next_uid}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not reserved:
-            continue
-        promoted = {
-            "id": str(uuid.uuid4()), "user_id": next_uid, "site_id": reserved.get("site_id"),
-            "project_id": reserved.get("project_id"),
-            "start": reserved["start"], "end": reserved["end"], "role": reserved["role"],
-            "pay_rate": reserved["pay_rate"], "status": "scheduled",
-            "claimed_from_open": shift_id, "instructions_acknowledged": False,
-        }
-        try:
-            await db.shifts.insert_one(promoted)
-        except DuplicateKeyError:
-            return next_uid
-        except Exception:
-            await db.open_shifts.update_one(
-                {"id": shift_id},
-                {"$pull": {"claimed_by": next_uid}, "$addToSet": {"waitlist": next_uid}},
-            )
-            raise
-        await send_push([next_uid])
+async def notify_promotion(promotion):
+    if promotion:
+        guard, source = promotion
+        await send_push([guard])
         await notif.save_inapp(
-            db, [next_uid], "Waitlist Promoted 🎉",
-            f"You got a spot for {reserved['role']} on {reserved['start'][:10]}.", category="shift",
+            db, [guard], "Waitlist Promoted",
+            f"You got a spot for {source['role']} on {source['start'][:10]}.", category="shift",
         )
-        return next_uid
-    logger.error("Open-shift waitlist promotion did not converge for %s", shift_id)
-    return None
-
-
-async def release_open_shift_claim(shift: dict) -> None:
-    open_shift_id = shift.get("claimed_from_open")
-    user_id = shift.get("user_id")
-    if not open_shift_id or not user_id:
-        return
-    released = await db.open_shifts.update_one(
-        {"id": open_shift_id, "claimed_by": user_id},
-        {"$pull": {"claimed_by": user_id}},
-    )
-    if released.modified_count:
-        await promote_open_shift_waitlist(open_shift_id)
 
 
 @api.post("/open-shifts/{shift_id}/cancel-claim")
 async def cancel_claim(shift_id: str, user=Depends(get_current_user)):
-    before = await db.open_shifts.find_one_and_update(
-        {
-            "id": shift_id,
-            "$or": [{"claimed_by": user["id"]}, {"waitlist": user["id"]}],
-        },
-        {"$pull": {"claimed_by": user["id"], "waitlist": user["id"]}},
-        return_document=ReturnDocument.BEFORE,
-    )
-    if not before:
-        raise HTTPException(404, "Claim or waitlist entry not found")
-    await db.shifts.delete_one({"user_id": user["id"], "claimed_from_open": shift_id})
-    if user["id"] in (before.get("claimed_by") or []):
-        await promote_open_shift_waitlist(shift_id)
+    async def cancel(session):
+        source = await db.open_shifts.find_one(
+            {"id": shift_id, "$or": [{"claimed_by": user["id"]}, {"waitlist": user["id"]}]}, session=session)
+        if not source:
+            raise HTTPException(404, "Claim or waitlist entry not found")
+        if user["id"] in (source.get("claimed_by") or []):
+            assigned = await db.shifts.find_one({"user_id": user["id"], "claimed_from_open": shift_id},
+                                                {"id": 1}, session=session)
+            if assigned:
+                await schedules.check_clock(assigned["id"], session)
+            removed = await db.shifts.find_one_and_delete(
+                {"user_id": user["id"], "claimed_from_open": shift_id, "status": "scheduled"}, session=session)
+            if not removed:
+                raise HTTPException(409, "Only a scheduled claim can be cancelled")
+            await schedules.cancel_swaps(removed["id"], session)
+        return await schedules.release(shift_id, user["id"], session)
+
+    await notify_promotion(await schedules.run(cancel))
     return {"status": "cancelled"}
 
 
@@ -2266,10 +2135,14 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
         "hours_worked": None,
     }
     try:
-        await db.timeclock.insert_one(entry)
+        await schedules.run(lambda session: schedules.start_clock(sh, entry, session))
     except DuplicateKeyError as exc:
         await storage.delete(selfie_media["storage_key"])
         raise HTTPException(409, "Already clocked in. Refresh your timeclock.") from exc
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            await storage.delete(selfie_media["storage_key"])
+        raise
     entry.pop("selfie_in_media", None)
     entry.pop("_id", None)
     return {"entry": entry, "geofence_ok": geofence_ok, "distance_m": distance_m, "late_clock_in": late_clock_in}
@@ -2312,20 +2185,12 @@ async def clock_out(body: ClockOutIn, user=Depends(get_current_user)):
         update["selfie_out_media"] = await store_private_image(
             f"timeclock/{active['id']}/clock-out", selfie_bytes,
         )
-    result = await db.timeclock.update_one(
-        {"id": active["id"], "clock_out": None, "revision": active.get("revision")},
-        {"$set": update, "$inc": {"revision": 1}},
-    )
-    if not result.matched_count:
-        if selfie_bytes:
+    try:
+        await schedules.run(lambda session: schedules.update_clock(active, update, session))
+    except HTTPException as exc:
+        if selfie_bytes and exc.status_code == 409:
             await storage.delete(update["selfie_out_media"]["storage_key"])
-        raise HTTPException(409, "Time entry changed. Refresh your timeclock.")
-    # Auto-complete the associated shift
-    if active.get("shift_id"):
-        await db.shifts.update_one(
-            {"id": active["shift_id"], "status": "scheduled"},
-            {"$set": {"status": "completed", "hours_worked": hours}},
-        )
+        raise
     return {"hours_worked": hours}
 
 
@@ -3763,30 +3628,21 @@ async def admin_list_shifts(
 
 @api.post("/admin/shifts", status_code=201)
 async def admin_create_shift(body: AdminCreateShiftIn, admin=Depends(require_admin)):
-    validate_shift_interval(body.start, body.end)
-    if not await db.users.find_one({"id": body.user_id, "role": "employee"}):
-        raise HTTPException(404, "Guard not found")
+    start, end = validate_shift_interval(body.start, body.end)
     await require_manager_assignment_access(admin, body.site_id, body.project_id)
-    # Conflict detection: guard must not have an overlapping scheduled shift
-    overlap = await db.shifts.find_one({
-        "user_id": body.user_id,
-        "status": {"$ne": "cancelled"},
-        "start": {"$lt": body.end},
-        "end": {"$gt": body.start},
-    })
-    if overlap:
-        raise HTTPException(409, f"Scheduling conflict: guard already has a shift from {overlap['start'][:16]} to {overlap['end'][:16]}.")
     shift = {
-        "id": str(uuid.uuid4()), "user_id": body.user_id, "site_id": body.site_id,
-        "project_id": body.project_id,
-        "start": body.start, "end": body.end, "role": body.role, "pay_rate": body.pay_rate,
-        "notes": body.notes,
+        **body.model_dump(), "id": str(uuid.uuid4()), "start": start, "end": end,
         "status": "scheduled", "instructions_acknowledged": False,
         "created_by": admin["id"], "created_at": iso(now_utc()),
     }
-    await db.shifts.insert_one(shift); shift.pop("_id", None)
+
+    async def create(session):
+        await schedules.require_available(shift, session)
+        await db.shifts.insert_one(dict(shift), session=session)
+
+    await schedules.run(create)
     await notif.save_inapp(db, [body.user_id], "New shift assigned",
-                           f"{body.role} shift on {body.start[:10]}", category="shift")
+                           f"{body.role} shift on {start[:10]}", category="shift")
     await send_push([body.user_id])
     return shift
 
@@ -3800,60 +3656,71 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
     }
     if not update:
         raise HTTPException(400, "No fields to update")
-    current = await db.shifts.find_one({"id": shift_id})
-    if not current:
-        raise HTTPException(404, "Shift not found")
-    await require_manager_assignment_access(admin, current.get("site_id"), current.get("project_id"))
-    merged = {**current, **update}
-    if current.get("status") == "cancelled" and merged.get("status") != "cancelled":
-        raise HTTPException(409, "A cancelled shift cannot be reactivated; create a new shift")
-    validate_shift_interval(merged["start"], merged["end"])
-    if "user_id" in update and not await db.users.find_one({"id": merged["user_id"], "role": "employee"}, {"_id": 1}):
-        raise HTTPException(404, "Guard not found")
-    await require_manager_assignment_access(admin, merged.get("site_id"), merged.get("project_id"))
-    if merged.get("status") != "cancelled":
-        overlap = await db.shifts.find_one({
-            "id": {"$ne": shift_id},
-            "user_id": merged["user_id"],
-            "status": {"$ne": "cancelled"},
-            "start": {"$lt": merged["end"]},
-            "end": {"$gt": merged["start"]},
-        })
-        if overlap:
-            raise HTTPException(409, f"Scheduling conflict: guard already has a shift from {overlap['start'][:16]} to {overlap['end'][:16]}.")
-    await db.shifts.update_one({"id": shift_id}, {"$set": update})
-    if current.get("status") != "cancelled" and merged.get("status") == "cancelled":
-        await db.shift_swaps.update_many(
-            {"shift_id": shift_id, "status": {"$in": ["open", "accepted", "processing"]}},
-            {"$set": {
-                "status": "cancelled", "resolved_at": iso(now_utc()),
-                "manager_note": "The assigned shift was cancelled by management.",
-            }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
+    async def change(session):
+        current = await db.shifts.find_one({"id": shift_id}, {"_id": 0}, session=session)
+        if not current:
+            raise HTTPException(404, "Shift not found")
+        await require_manager_assignment_access(admin, current.get("site_id"), current.get("project_id"))
+        await schedules.check_clock(shift_id, session)
+        merged = {**current, **update}
+        if current.get("status") == "cancelled" and merged.get("status") != "cancelled":
+            raise HTTPException(409, "A cancelled shift cannot be reactivated. Create a new shift.")
+        await require_manager_assignment_access(admin, merged.get("site_id"), merged.get("project_id"))
+        start, end = validate_shift_interval(merged["start"], merged["end"])
+        changes = {**update, "start": start, "end": end}
+        cancelled = merged.get("status") == "cancelled"
+        reassigned = current["user_id"] != merged["user_id"]
+        if cancelled and reassigned:
+            raise HTTPException(409, "A cancelled shift cannot be reassigned")
+        if not cancelled:
+            await schedules.require_available(merged, session)
+        if reassigned:
+            await schedules.transfer_claim(current, merged["user_id"], session)
+        changed = any(merged.get(field) != current.get(field)
+                      for field in ("user_id", "site_id", "project_id", "start", "end", "role", "pay_rate", "notes"))
+        if changed or merged.get("status") != "scheduled":
+            await schedules.cancel_swaps(shift_id, session)
+        if changed:
+            changes["instructions_acknowledged"] = False
+        mutation = {"$set": changes}
+        if cancelled:
+            mutation["$unset"] = {"claimed_from_open": ""}
+        result = await db.shifts.find_one_and_update(
+            {"id": shift_id}, mutation, projection={"_id": 0}, session=session,
+            return_document=ReturnDocument.AFTER,
         )
-        await release_open_shift_claim(current)
-        await send_push([current["user_id"]])
+        promotion = None
+        just_cancelled = cancelled and current.get("status") != "cancelled"
+        if just_cancelled:
+            promotion = await schedules.release(current.get("claimed_from_open"), current["user_id"], session)
+        return result, current if just_cancelled else None, promotion
+
+    result, cancelled, promotion = await schedules.run(change)
+    await notify_promotion(promotion)
+    if cancelled:
+        await send_push([cancelled["user_id"]])
         await notif.save_inapp(
-            db, [current["user_id"]], "Shift Cancelled",
-            f"Your shift on {current['start'][:10]} was cancelled by management.", category="shift",
+            db, [cancelled["user_id"]], "Shift Cancelled",
+            f"Your shift on {cancelled['start'][:10]} was cancelled by management.", category="shift",
         )
-    return await db.shifts.find_one({"id": shift_id}, {"_id": 0})
+    return result
 
 
 @api.delete("/admin/shifts/{shift_id}", status_code=204)
 async def admin_delete_shift(shift_id: str, admin=Depends(require_admin)):
-    shift = await db.shifts.find_one({"id": shift_id})
-    if not shift:
-        raise HTTPException(404, "Shift not found")
-    await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"))
-    await db.shifts.delete_one({"id": shift_id})
-    await db.shift_swaps.update_many(
-        {"shift_id": shift_id, "status": {"$in": ["open", "accepted", "processing"]}},
-        {"$set": {
-            "status": "cancelled", "resolved_at": iso(now_utc()),
-            "manager_note": "The assigned shift was deleted by management.",
-        }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
-    )
-    await release_open_shift_claim(shift)
+    async def remove(session):
+        shift = await db.shifts.find_one({"id": shift_id}, session=session)
+        if not shift:
+            raise HTTPException(404, "Shift not found")
+        await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"))
+        await schedules.check_clock(shift_id, session)
+        await db.shifts.delete_one({"id": shift_id}, session=session)
+        await schedules.cancel_swaps(shift_id, session)
+        promotion = await schedules.release(shift.get("claimed_from_open"), shift["user_id"], session)
+        return shift, promotion
+
+    shift, promotion = await schedules.run(remove)
+    await notify_promotion(promotion)
     await send_push([shift["user_id"]])
     await notif.save_inapp(
         db, [shift["user_id"]], "Shift Removed",
@@ -3884,7 +3751,7 @@ async def admin_list_open_shifts(admin=Depends(require_admin)):
 
 @api.post("/admin/open-shifts", status_code=201)
 async def admin_create_open_shift(body: AdminCreateOpenShiftIn, admin=Depends(require_admin)):
-    validate_shift_interval(body.start, body.end)
+    body.start, body.end = validate_shift_interval(body.start, body.end)
     await require_manager_assignment_access(admin, body.site_id, body.project_id)
     shift = {"id": str(uuid.uuid4()), **body.model_dump(), "posted_at": iso(now_utc()), "claimed_by": [], "waitlist": [], "posted_by": admin["id"]}
     await db.open_shifts.insert_one(shift); shift.pop("_id", None)
@@ -3897,9 +3764,10 @@ async def admin_delete_open_shift(shift_id: str, admin=Depends(require_admin)):
     if not shift:
         raise HTTPException(404, "Open shift not found")
     await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"))
-    r = await db.open_shifts.delete_one({"id": shift_id})
+    r = await db.open_shifts.delete_one({"id": shift_id, "claimed_by.0": {"$exists": False},
+                                         "waitlist.0": {"$exists": False}})
     if r.deleted_count == 0:
-        raise HTTPException(404, "Open shift not found")
+        raise HTTPException(409, "Resolve existing claims and waitlist entries before removing this shift.")
 
 
 # ============================================================
@@ -4553,20 +4421,7 @@ async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, ad
             elapsed_seconds = max(0.0, (clock_out_at - clock_in_at).total_seconds() - break_seconds)
             update["hours_worked"] = round(elapsed_seconds / 3600, 2)
     update.update({"manually_adjusted": True, "adjusted_by": admin["id"], "adjusted_at": iso(now_utc())})
-    result = await db.timeclock.update_one(
-        {"id": entry_id, "revision": current.get("revision")},
-        {"$set": update, "$inc": {"revision": 1}},
-    )
-    if not result.matched_count:
-        raise HTTPException(409, "Time entry changed. Reopen the latest entry.")
-    if current.get("shift_id") and "hours_worked" in update:
-        shift_update = {"hours_worked": update["hours_worked"]}
-        if not current.get("clock_out") and update.get("clock_out"):
-            shift_update["status"] = "completed"
-        await db.shifts.update_one(
-            {"id": current["shift_id"], "status": {"$in": ["completed", "scheduled"]}},
-            {"$set": shift_update},
-        )
+    await schedules.run(lambda session: schedules.update_clock(current, update, session))
     return await db.timeclock.find_one(
         {"id": entry_id},
         {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
@@ -4964,8 +4819,19 @@ async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(get_curr
         "created_at": iso(now_utc()),
         "resolved_at": None,
     }
+    async def post_swap(session):
+        # Serialize the request with clock-in, edits, cancellation and transfer.
+        expected = {k: shift.get(k) for k in
+                    ("id", "user_id", "status", "start", "end", "site_id", "project_id", "role", "pay_rate")}
+        await schedules.check_clock(shift_id, session)
+        current = await db.shifts.update_one(
+            expected, {"$set": {"last_swap_requested_at": swap["created_at"]}}, session=session)
+        if not current.matched_count:
+            raise HTTPException(409, "Assignment changed. Refresh your schedule.")
+        await db.shift_swaps.insert_one(dict(swap), session=session)
+
     try:
-        await db.shift_swaps.insert_one(swap)
+        await schedules.run(post_swap)
     except DuplicateKeyError as exc:
         raise HTTPException(400, "An active swap request for this shift already exists") from exc
     swap.pop("_id", None)
@@ -5025,34 +4891,45 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
         raise HTTPException(400, "action must be 'approve' or 'reject'")
     allowed_site_ids = await assigned_site_ids(admin)
     allowed_project_ids = await assigned_project_ids(admin)
-    swap = await db.shift_swaps.find_one_and_update(
-        {"id": swap_id, "status": "accepted", "$or": [
-            {"site_id": {"$in": allowed_site_ids}}, {"project_id": {"$in": allowed_project_ids}},
-        ]},
-        {"$set": {"status": "processing", "decision_started_at": iso(now_utc()), "decision_started_by": admin["id"]}},
-        return_document=ReturnDocument.BEFORE,
-    )
-    if not swap:
-        raise HTTPException(404, "Swap not found or not in 'accepted' state")
+
+    async def decide(session):
+        swap = await db.shift_swaps.find_one(
+            {"id": swap_id, "status": "accepted", "$or": [
+                {"site_id": {"$in": allowed_site_ids}}, {"project_id": {"$in": allowed_project_ids}},
+            ]}, session=session,
+        )
+        if not swap:
+            raise HTTPException(404, "Swap not found or not in 'accepted' state")
+        if body.action == "approve":
+            current = await db.shifts.find_one(
+                {"id": swap["shift_id"], "user_id": swap["requester_id"], "status": "scheduled"},
+                session=session,
+            )
+            if not current or any(current.get(k) != swap.get(k) for k in
+                                  ("site_id", "project_id", "start", "end", "pay_rate", "role")):
+                raise HTTPException(409, "The assignment changed. Request a new swap.")
+            await require_manager_assignment_access(admin, current.get("site_id"), current.get("project_id"))
+            await schedules.check_clock(current["id"], session)
+            await schedules.require_available({**current, "user_id": swap["volunteer_id"]}, session)
+            await schedules.transfer_claim(current, swap["volunteer_id"], session)
+            await db.shifts.update_one(
+                {"id": current["id"]},
+                {"$set": {"user_id": swap["volunteer_id"], "swapped_from": swap["requester_id"],
+                          "instructions_acknowledged": False}}, session=session,
+            )
+        await db.shift_swaps.update_one(
+            {"id": swap_id, "status": "accepted"},
+            {"$set": {
+                "status": "approved" if body.action == "approve" else "rejected",
+                "resolved_at": iso(now_utc()), "approved_by": admin["id"], "manager_note": body.reason,
+            }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
+            session=session,
+        )
+        return swap
+
+    swap = await schedules.run(decide)
     both_ids = [swap["requester_id"], swap["volunteer_id"]]
     if body.action == "approve":
-        transfer = await db.shifts.update_one(
-            {"id": swap["shift_id"], "user_id": swap["requester_id"], "status": "scheduled"},
-            {"$set": {"user_id": swap["volunteer_id"], "swapped_from": swap["requester_id"]}},
-        )
-        if transfer.matched_count == 0:
-            await db.shift_swaps.update_one(
-                {"id": swap_id, "status": "processing"},
-                {"$set": {"status": "accepted"}, "$unset": {"decision_started_at": "", "decision_started_by": ""}},
-            )
-            raise HTTPException(409, "The assigned shift changed before this decision could be applied")
-        await db.shift_swaps.update_one(
-            {"id": swap_id, "status": "processing"},
-            {"$set": {
-                "status": "approved", "resolved_at": iso(now_utc()), "approved_by": admin["id"],
-                "manager_note": body.reason,
-            }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
-        )
         await send_push(both_ids)
         # SMS both parties + in-app
         req_user = await db.users.find_one({"id": swap["requester_id"]},  {"phone": 1, "_id": 0})
@@ -5066,13 +4943,6 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
             return_exceptions=True,
         )
     else:
-        await db.shift_swaps.update_one(
-            {"id": swap_id, "status": "processing"},
-            {"$set": {
-                "status": "rejected", "resolved_at": iso(now_utc()), "rejected_by": admin["id"],
-                "manager_note": body.reason,
-            }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
-        )
         await send_push(both_ids)
         await notif.save_inapp(db, both_ids, "Shift Swap Rejected", f"The swap request for {swap['start'][:10]} was not approved.", category="swap")
     return {"action": body.action}

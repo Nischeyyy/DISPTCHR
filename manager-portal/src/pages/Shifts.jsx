@@ -8,7 +8,7 @@ import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
 import { Calendar, Plus, Trash2, Edit2, Search } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
-import { shiftPayload } from '../domain/adminForms.js';
+import { shiftInputTime, shiftPayload } from '../domain/adminForms.js';
 
 const EMPTY = { user_id: '', site_id: '', project_id: '', start: '', end: '', role: 'Security Guard', status: 'scheduled', notes: '' };
 
@@ -43,7 +43,7 @@ export default function Shifts() {
 
   function openCreate() { setForm(EMPTY); setEditing(null); setError(''); setModal(true); }
   function openEdit(s) {
-    setForm({ user_id: s.user_id || '', site_id: s.site_id || '', project_id: s.project_id || '', start: s.start ? s.start.slice(0,16) : '', end: s.end ? s.end.slice(0,16) : '', role: s.role || 'Security Guard', status: s.status || 'scheduled', notes: s.notes || '' });
+    setForm({ user_id: s.user_id || '', site_id: s.site_id || '', project_id: s.project_id || '', start: shiftInputTime(s.start), end: shiftInputTime(s.end), role: s.role || 'Security Guard', status: s.status || 'scheduled', notes: s.notes || '' });
     setEditing(s); setError(''); setModal(true);
   }
 
@@ -51,7 +51,7 @@ export default function Shifts() {
     e.preventDefault(); setSaving(true); setError('');
     if (!form.site_id && !form.project_id) { setError('Select a permanent site or a temporary assignment.'); setSaving(false); return; }
     try {
-      const payload = shiftPayload(form);
+      const payload = shiftPayload(form, editing);
       editing ? await api.updateShift(editing.id, payload) : await api.createShift(payload);
       setModal(false); await load();
     } catch (err) { setError(err.message); } finally { setSaving(false); }
@@ -157,12 +157,13 @@ export default function Shifts() {
                 </select>
                 <p className="mt-1 text-xs text-gray-400">Choose at least one work location.</p>
               </div>
+              <p className="col-span-2 text-xs text-gray-500">Times shown in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
               <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>
               <div><label className="label">End</label><input type="datetime-local" className="input" value={form.end} onChange={f('end')} required /></div>
               <div><label className="label">Role / Position</label><input className="input" value={form.role} onChange={f('role')} /></div>
               <div>
                 <label className="label">Status</label>
-                <select className="input" value={form.status} onChange={f('status')}>
+                <select className="input" value={form.status} onChange={f('status')} disabled={!editing}>
                   {['scheduled','active','completed','cancelled'].map(s => <option key={s}>{s}</option>)}
                 </select>
               </div>

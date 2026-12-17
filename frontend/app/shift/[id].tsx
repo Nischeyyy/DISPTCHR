@@ -20,6 +20,7 @@ const C = {
 };
 
 const STATUS_CONFIG: Record<string, { label: string; color: string; bg: string; icon: any }> = {
+  active: { label: "On duty", color: "#0D9488", bg: "rgba(13,148,136,0.12)", icon: "time-outline" },
   scheduled: { label: "Scheduled", color: "#3B82F6", bg: "rgba(59,130,246,0.12)", icon: "calendar-outline" },
   completed: { label: "Completed", color: "#22C55E", bg: "rgba(34,197,94,0.12)", icon: "checkmark-circle-outline" },
   cancelled: { label: "Cancelled", color: "#EF4444", bg: "rgba(239,68,68,0.12)", icon: "close-circle-outline" },
