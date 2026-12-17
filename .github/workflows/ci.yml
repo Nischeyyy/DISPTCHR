@@ -181,3 +181,6 @@ jobs:
           docker run --rm --entrypoint nginx disptchr-edge:ci -t
           docker run --rm --entrypoint nginx disptchr-manager:ci -t
           docker run --rm --entrypoint /usr/sbin/nginx disptchr-northflank:ci -t
+      - name: Exercise production image with Redis, ClamAV and private S3
+        timeout-minutes: 8
+        run: bash scripts/test-production-services.sh

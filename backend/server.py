@@ -41,6 +41,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas as pdf_canvas
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 import sentry_sdk
 import notifications as notif
 from object_storage import ObjectStorage
@@ -234,6 +235,8 @@ limiter = Limiter(
     key_func=get_remote_address,
     default_limits=["300/minute"],
     storage_uri=RATE_LIMIT_STORAGE_URI,
+    storage_options={"socket_connect_timeout": 2, "socket_timeout": 2}
+    if RATE_LIMIT_STORAGE_URI != "memory://" else {},
 )
 
 # ============================================================
@@ -958,6 +961,13 @@ async def enforce_cookie_request_origin(request: Request, call_next):
     return response
 
 
+@app.exception_handler(RedisError)
+async def rate_limit_storage_unavailable(request: Request, exc: RedisError) -> JSONResponse:
+    logger.error("Shared rate limiter unavailable (%s)", type(exc).__name__)
+    return JSONResponse(status_code=503, headers={"Retry-After": "10"},
+                        content={"detail": "Request limits unavailable. Try again shortly."})
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Catch-all for unhandled exceptions — log with context, return a safe 500."""
@@ -1020,15 +1030,15 @@ async def health():
     """Readiness probe. Returns 503 if a required dependency is unreachable."""
     try:
         await db.command("ping")
-        await storage.healthcheck()
-        await malware_scanner.healthcheck()
+        async with asyncio.timeout(6):
+            await asyncio.gather(storage.healthcheck(), malware_scanner.healthcheck())
         dependencies: dict[str, str | int | float] = {
             "mongodb": "connected",
             "object_storage": "connected",
             "malware_scanner": "connected",
         }
         if redis_client is not None:
-            await redis_client.ping()
+            await asyncio.wait_for(redis_client.ping(), timeout=4)
             dependencies["redis"] = "connected"
         elif IS_PRODUCTION:
             raise RuntimeError("Shared Redis is not configured")

@@ -39,7 +39,8 @@ class ObjectStorage:
                 "s3",
                 region_name=self.region,
                 endpoint_url=self.endpoint,
-                config=Config(retries={"max_attempts": 5, "mode": "adaptive"}, signature_version="s3v4"),
+                config=Config(retries={"total_max_attempts": 3, "mode": "standard"},
+                              signature_version="s3v4", connect_timeout=3, read_timeout=20),
             )
         return self._client
 
@@ -79,7 +80,10 @@ class ObjectStorage:
         if self.backend == "local":
             return await asyncio.to_thread(self._local_path(key).read_bytes), None
         response = await asyncio.to_thread(self._s3().get_object, Bucket=self.bucket, Key=key)
-        body = await asyncio.to_thread(response["Body"].read)
+        try:
+            body = await asyncio.to_thread(response["Body"].read)
+        finally:
+            response["Body"].close()
         return body, response.get("ContentType")
 
     async def delete(self, key: str) -> None:
