@@ -1,5 +1,7 @@
 """Skyhawk Ops backend API tests"""
 import os
+import secrets
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 import uuid
 import base64
@@ -29,7 +31,8 @@ ADMIN_MEDIA_RECOVERY_CODE = ""
 SECOND_GUARD_EMAIL = ""
 SECOND_GUARD_PASSWORD = ""
 SWAP_SHIFT_ID = ""
-BOOTSTRAP_DISPOSABLE = os.environ.get("DISPTCHR_E2E_BOOTSTRAP") == "1"
+REMOTE_STAGING = os.environ.get("DISPTCHR_E2E_REMOTE") == "1"
+BOOTSTRAP_DISPOSABLE = REMOTE_STAGING or os.environ.get("DISPTCHR_E2E_BOOTSTRAP") == "1"
 CONTROL_KEY = os.environ.get("CONTROL_PANEL_API_KEY", "")
 E2E_ORIGIN = os.environ.get("DISPTCHR_E2E_ORIGIN", "http://127.0.0.1:5050")
 
@@ -49,7 +52,11 @@ def current_mfa_code():
 
 @pytest.fixture(scope="session")
 def session():
-    s = httpx.Client(timeout=20.0, follow_redirects=False)
+    def sign_request(request):
+        if request.url.path.startswith("/api/control/") and "x-disptchr-signature" not in request.headers:
+            request.headers.update(signed_control_headers(request.method, request.url.path, request.read()))
+
+    s = httpx.Client(timeout=20.0, follow_redirects=False, event_hooks={"request": [sign_request]})
     s.headers.update({"Content-Type": "application/json"})
     if BOOTSTRAP_DISPOSABLE:
         s.headers.update({"Origin": E2E_ORIGIN})
@@ -80,15 +87,11 @@ def signed_control_headers(method: str, path: str, body: bytes = b"", nonce: str
     }
 
 
-@pytest.fixture(scope="session", autouse=True)
-def bootstrap_disposable_environment(session):
-    """Create a complete disposable company dataset through public application APIs only."""
-    if not BOOTSTRAP_DISPOSABLE:
-        yield
-        return
-
+def local_disposable_database():
     database_name = os.environ.get("DB_NAME", "")
     mongo_url = os.environ.get("MONGO_URL", "")
+    assert urlsplit(BASE_URL).hostname in ("127.0.0.1", "localhost", "::1")
+    assert urlsplit(mongo_url).hostname in ("127.0.0.1", "localhost", "::1")
     assert database_name.startswith("disptchr_e2e_"), "Disposable E2E database must use the disptchr_e2e_ prefix"
     assert mongo_url, "Disposable E2E bootstrap requires MONGO_URL"
     cleanup_client = MongoClient(mongo_url, serverSelectionTimeoutMS=5000)
@@ -100,27 +103,38 @@ def bootstrap_disposable_environment(session):
     assert not non_empty_collections, (
         f"Disposable E2E database must start empty; data exists in {', '.join(non_empty_collections)}"
     )
+    return cleanup_client, database_name
+
+
+@pytest.fixture(scope="session", autouse=True)
+def bootstrap_disposable_environment(session):
+    """Use the control API for setup. Never grant the remote runner database privileges."""
+    if not BOOTSTRAP_DISPOSABLE:
+        pytest.fail("Use a disposable local or staging deployment for the mutating API suite")
+    assert BASE_URL and CONTROL_KEY, "Disposable E2E bootstrap requires its API URL and control key"
+    if REMOTE_STAGING:
+        target = urlsplit(BASE_URL)
+        assert target.scheme == "https" and target.hostname and not target.username
+        assert not target.path and not target.query and not target.fragment
+        assert E2E_ORIGIN == BASE_URL, "Use the same HTTPS origin as the Manager Portal"
+    else:
+        cleanup_client, database_name = local_disposable_database()
+    if REMOTE_STAGING or os.getenv("DISPTCHR_DISPOSABLE_STAGING") == "1":
+        check = expect(session.get(f"{BASE_URL}/api/control/disposable-check"), 200)
+        assert check.get("disposable") is True
 
     global GUARD_EMAIL, GUARD_PASSWORD, ADMIN_EMAIL, ADMIN_PASSWORD, ADMIN_MFA_SECRET
     global ADMIN_RECOVERY_CODE, ADMIN_SOS_RECOVERY_CODE, SECOND_GUARD_EMAIL, SECOND_GUARD_PASSWORD, SWAP_SHIFT_ID
     global ADMIN_MEDIA_RECOVERY_CODE
-    assert BASE_URL and CONTROL_KEY, "Disposable E2E bootstrap requires its API URL and control key"
-    GUARD_EMAIL = "guard.e2e@skyhawksecurity.ca"
-    GUARD_PASSWORD = "Guard-E2E-password-2026"
-    ADMIN_EMAIL = "manager.e2e@skyhawksecurity.ca"
-    ADMIN_PASSWORD = "Manager-E2E-password-2026"
-    SECOND_GUARD_EMAIL = "guard.cover.e2e@skyhawksecurity.ca"
-    SECOND_GUARD_PASSWORD = "Guard-Cover-E2E-password-2026"
-
-    control_headers = {
-        "x-disptchr-control-key": CONTROL_KEY,
-        "x-disptchr-actor-id": "github-e2e",
-        "x-disptchr-actor-name": "Disposable E2E Bootstrap",
-    }
-    permission_catalog = expect(session.get(f"{BASE_URL}/api/control/managers", headers=control_headers), 200)["permission_catalog"]
+    GUARD_EMAIL = "guard.e2e@example.com"
+    ADMIN_EMAIL = "manager.e2e@example.com"
+    SECOND_GUARD_EMAIL = "guard.cover.e2e@example.com"
+    GUARD_PASSWORD, ADMIN_PASSWORD, SECOND_GUARD_PASSWORD = [
+        "E2e!" + secrets.token_urlsafe(24) for _ in range(3)
+    ]
+    permission_catalog = expect(session.get(f"{BASE_URL}/api/control/managers"), 200)["permission_catalog"]
     manager = expect(session.post(
         f"{BASE_URL}/api/control/managers",
-        headers=control_headers,
         json={
             "email": ADMIN_EMAIL,
             "password": ADMIN_PASSWORD,
@@ -130,6 +144,8 @@ def bootstrap_disposable_environment(session):
         },
     ), 201)
     ADMIN_MFA_SECRET = manager["mfa_setup"]["secret"]
+    if REMOTE_STAGING or os.getenv("DISPTCHR_DISPOSABLE_STAGING") == "1":
+        expect(session.get(f"{BASE_URL}/api/control/disposable-check"), 409)
     ADMIN_RECOVERY_CODE = manager["mfa_setup"]["recovery_codes"][1]
     ADMIN_SOS_RECOVERY_CODE = manager["mfa_setup"]["recovery_codes"][2]
     ADMIN_MEDIA_RECOVERY_CODE = manager["mfa_setup"]["recovery_codes"][3]
@@ -161,7 +177,6 @@ def bootstrap_disposable_environment(session):
 
     second_guard = expect(session.post(
         f"{BASE_URL}/api/control/employees",
-        headers=control_headers,
         json={
             "email": SECOND_GUARD_EMAIL,
             "password": SECOND_GUARD_PASSWORD,
@@ -175,23 +190,22 @@ def bootstrap_disposable_environment(session):
         },
     ), 201)
     assert any(item["id"] == second_guard["id"] for item in expect(
-        session.get(f"{BASE_URL}/api/control/employees", headers=control_headers), 200
+        session.get(f"{BASE_URL}/api/control/employees"), 200
     )["employees"])
     expect(session.patch(
         f"{BASE_URL}/api/control/employees/{second_guard['id']}",
-        headers=control_headers, json={"status": "disabled"},
+        json={"status": "disabled"},
     ), 200)
     expect(session.patch(
         f"{BASE_URL}/api/control/employees/{second_guard['id']}",
-        headers=control_headers, json={"status": "active"},
+        json={"status": "active"},
     ), 200)
     expect(session.post(
         f"{BASE_URL}/api/control/employees/{second_guard['id']}/reset-password",
-        headers=control_headers, json={"new_password": SECOND_GUARD_PASSWORD},
+        json={"new_password": SECOND_GUARD_PASSWORD},
     ), 200)
     site = expect(session.post(
         f"{BASE_URL}/api/control/sites",
-        headers=control_headers,
         json={
             "name": "E2E Test Site",
             "address": "100 Test Street, Toronto, ON",
@@ -212,7 +226,6 @@ def bootstrap_disposable_environment(session):
     ), 201)
     project = expect(session.post(
         f"{BASE_URL}/api/control/projects",
-        headers=control_headers,
         json={
             "site_id": site["id"],
             "name": "E2E Main Gate",
@@ -305,9 +318,10 @@ def bootstrap_disposable_environment(session):
         json={"type": "security_licence", "name": "Ontario Security Licence", "number": "E2E-LIC-001", "expiry": expiry},
     ), 201)
 
-    yield
-    cleanup_client.drop_database(database_name)
-    cleanup_client.close()
+    yield site["id"], project["id"]
+    if not REMOTE_STAGING:
+        cleanup_client.drop_database(database_name)
+        cleanup_client.close()
 
 
 @pytest.fixture(scope="session")
@@ -336,6 +350,24 @@ def test_signed_control_request_rejects_replay(session):
     headers = signed_control_headers("GET", path)
     expect(session.get(f"{BASE_URL}{path}", headers=headers), 200)
     expect(session.get(f"{BASE_URL}{path}", headers=headers), 401)
+
+
+def test_signed_assignment_uploads(session, bootstrap_disposable_environment):
+    for owner_type, owner_id, content_type, content in (
+        ("site", bootstrap_disposable_environment[0], "application/pdf", b"%PDF-1.7\n%%EOF"),
+        ("project", bootstrap_disposable_environment[1], "image/png", b"\x89PNG\r\n\x1a\nphoto"),
+    ):
+        path = "/api/control/attachments"
+        request = httpx.Request("POST", BASE_URL + path, data={"owner_type": owner_type, "owner_id": owner_id},
+                                files={"file": ("attachment", content, content_type)})
+        body = request.read()
+        headers = {**signed_control_headers("POST", path, body), "Content-Type": request.headers["Content-Type"]}
+        expect(session.post(BASE_URL + path, headers=headers, content=body + b"x"), 401)
+        uploaded = expect(session.post(BASE_URL + path, headers=headers, content=body), 201)
+        assert "storage_key" not in uploaded and uploaded["owner_id"] == owner_id
+        response = session.get(f"{BASE_URL}{path}/{uploaded['id']}")
+        assert response.status_code == 200 and response.content == content
+        assert response.headers["content-type"] == content_type
 
 
 # ---- auth ----
@@ -409,7 +441,7 @@ class TestSchedule:
         r = session.get(f"{BASE_URL}/api/schedule?range=week", headers=guard_headers)
         shifts = r.json()["shifts"]
         if not shifts:
-            pytest.skip("no shifts to test")
+            pytest.fail("Disposable setup did not provide a shift")
         sid = shifts[0]["id"]
         r = session.get(f"{BASE_URL}/api/shifts/{sid}", headers=guard_headers)
         assert r.status_code == 200
@@ -640,7 +672,7 @@ class TestTimeClock:
                          and datetime.fromisoformat(shift["start"].replace("Z", "+00:00")) - timedelta(hours=2) <= now
                          <= datetime.fromisoformat(shift["end"].replace("Z", "+00:00")) + timedelta(hours=4)), None)
         if not eligible:
-            pytest.skip("disposable environment has no currently clockable assigned shift")
+            pytest.fail("Disposable setup did not provide a clockable shift")
         latitude = eligible["site"]["latitude"]
         longitude = eligible["site"]["longitude"]
         selfie = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100).decode()

@@ -15,7 +15,7 @@ No fake business records, demo accounts, default passwords, or development authe
 | --- | --- | --- |
 | Workforce backend syntax | Green | all production Python modules compile |
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
-| Backend automated tests | Green | 67 core/security tests passed and 26 API workflows passed against a fresh disposable MongoDB database without using company data |
+| Backend automated tests | Green | 67 core/security tests passed and 27 API workflows passed against a fresh disposable MongoDB database without using company data |
 | Manager Portal | Green | 17 tests passed and production build passed |
 | Disptchr Panel database | Green | schema v25 is required; production rejects local PostgreSQL and requires TLS; the application has no local data fallback |
 | Disptchr Panel | Green | TypeScript passed; 13 test files with 38 full-stack/unit tests passed; production build passed; dependency audit reports 0 vulnerabilities |

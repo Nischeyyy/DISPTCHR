@@ -24,7 +24,8 @@ from contextlib import asynccontextmanager
 import jwt
 import bcrypt
 from cryptography.fernet import Fernet
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, Query, Request, Response, UploadFile, File, Form
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, Query, Request, Response, UploadFile, File
+from starlette.datastructures import UploadFile as MultipartFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
@@ -2616,6 +2617,12 @@ async def require_control_panel(request: Request):
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Control panel integration is not configured")
     if not supplied_key or not hmac.compare_digest(supplied_key, CONTROL_PANEL_API_KEY):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid control panel credentials")
+    if request.method == "POST" and request.url.path.endswith("/control/attachments"):
+        length = request.headers.get("content-length", "")
+        if not length.isdigit():
+            raise HTTPException(411, "Attachment uploads require Content-Length")
+        if int(length) > MAX_UPLOAD_BYTES + 65536:
+            raise HTTPException(413, "Each attachment must be 10 MB or smaller")
 
     signature = request.headers.get("x-disptchr-signature", "")
     timestamp_text = request.headers.get("x-disptchr-timestamp", "")
@@ -2669,6 +2676,21 @@ async def require_control_panel(request: Request):
 async def control_health(_control_actor=Depends(require_control_panel)):
     await db.command("ping")
     return {"status": "ok"}
+
+
+@api.get("/control/disposable-check")
+async def control_disposable_check(_control_actor=Depends(require_control_panel)):
+    """Let a signed test runner confirm isolation without granting database access."""
+    if not DB_NAME.startswith("disptchr_e2e_") or os.getenv("DISPTCHR_DISPOSABLE_STAGING") != "1":
+        raise HTTPException(404, "Disposable staging is disabled")
+    # The signed request itself creates a nonce. Health and background workers
+    # may also have written housekeeping records before the first test.
+    for name in await db.list_collection_names():
+        if name in {"control_request_nonces", "worker_health"} or name.startswith("system."):
+            continue
+        if await db[name].find_one({}, {"_id": 1}):
+            raise HTTPException(409, "Staging must start with an empty disposable database")
+    return {"disposable": True}
 
 
 def manager_access_view(user: dict) -> dict:
@@ -3141,18 +3163,28 @@ async def control_update_project_assignment(
 
 @api.post("/control/attachments", status_code=201)
 async def control_upload_assignment_attachment(
-    owner_type: Literal["site", "project"] = Form(...),
-    owner_id: str = Form(...),
-    file: UploadFile = File(...),
+    request: Request,
     control_actor=Depends(require_control_panel),
 ):
+    # File/Form parameters would consume the stream before signature verification.
+    # Parse only after the dependency has authenticated the exact multipart bytes.
+    async with request.form(max_files=1, max_fields=2) as form:
+        owner_type, owner_id, file = form.get("owner_type"), form.get("owner_id"), form.get("file")
+        if owner_type not in ("site", "project") or not isinstance(owner_id, str) or not owner_id:
+            raise HTTPException(422, "A site or project and owner ID are required")
+        if not isinstance(file, MultipartFile):
+            raise HTTPException(422, "An attachment is required")
+        return await save_assignment_attachment(owner_type, owner_id, file, control_actor)
+
+
+async def save_assignment_attachment(owner_type: str, owner_id: str, file: MultipartFile, control_actor: dict):
     collection = db.sites if owner_type == "site" else db.projects
     if not await collection.find_one({"id": owner_id}, {"_id": 1}):
         raise HTTPException(404, f"{owner_type.title()} not found")
     allowed_types = {"application/pdf", "image/jpeg", "image/png", "image/webp"}
     if file.content_type not in allowed_types:
         raise HTTPException(400, "Use a PDF, PNG, JPEG, or WebP file")
-    contents = await file.read()
+    contents = await file.read(MAX_UPLOAD_BYTES + 1)
     if not contents:
         raise HTTPException(400, "The attachment is empty")
     if len(contents) > MAX_UPLOAD_BYTES:

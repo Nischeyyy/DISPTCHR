@@ -15,25 +15,19 @@ jobs:
     runs-on: ubuntu-latest
     environment: staging
     defaults: { run: { working-directory: backend } }
-    env:
-      DISPTCHR_E2E_ENABLED: "1"
-      DISPTCHR_E2E_BASE_URL: ${{ secrets.DISPTCHR_E2E_BASE_URL }}
-      DISPTCHR_E2E_GUARD_EMAIL: ${{ secrets.DISPTCHR_E2E_GUARD_EMAIL }}
-      DISPTCHR_E2E_GUARD_PASSWORD: ${{ secrets.DISPTCHR_E2E_GUARD_PASSWORD }}
-      DISPTCHR_E2E_MANAGER_EMAIL: ${{ secrets.DISPTCHR_E2E_MANAGER_EMAIL }}
-      DISPTCHR_E2E_MANAGER_PASSWORD: ${{ secrets.DISPTCHR_E2E_MANAGER_PASSWORD }}
-      DISPTCHR_E2E_MANAGER_MFA_SECRET: ${{ secrets.DISPTCHR_E2E_MANAGER_MFA_SECRET }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with: { python-version: "3.12", cache: pip, cache-dependency-path: backend/requirements-dev.txt }
       - run: pip install -r requirements-dev.txt
-      - name: Require disposable staging credentials
+      - name: Verify isolated staging and run all API workflows
+        env:
+          DISPTCHR_E2E_ENABLED: "1"
+          DISPTCHR_E2E_REMOTE: "1"
+          DISPTCHR_E2E_BASE_URL: ${{ secrets.DISPTCHR_E2E_BASE_URL }}
+          DISPTCHR_E2E_ORIGIN: ${{ secrets.DISPTCHR_E2E_BASE_URL }}
+          CONTROL_PANEL_API_KEY: ${{ secrets.DISPTCHR_E2E_CONTROL_KEY }}
         run: |
           : "${DISPTCHR_E2E_BASE_URL:?Missing staging base URL}"
-          : "${DISPTCHR_E2E_GUARD_EMAIL:?Missing staging guard account}"
-          : "${DISPTCHR_E2E_GUARD_PASSWORD:?Missing staging guard password}"
-          : "${DISPTCHR_E2E_MANAGER_EMAIL:?Missing staging manager account}"
-          : "${DISPTCHR_E2E_MANAGER_PASSWORD:?Missing staging manager password}"
-          : "${DISPTCHR_E2E_MANAGER_MFA_SECRET:?Missing staging manager MFA secret}"
-      - run: pytest tests/backend_test.py -q
+          : "${CONTROL_PANEL_API_KEY:?Missing staging-only control key}"
+          pytest tests/backend_test.py -q -x --tb=short

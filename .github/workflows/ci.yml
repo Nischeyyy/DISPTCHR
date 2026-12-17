@@ -51,6 +51,7 @@ jobs:
       ALLOW_PUBLIC_REGISTRATION: "false"
       DISPTCHR_E2E_ENABLED: "1"
       DISPTCHR_E2E_BOOTSTRAP: "1"
+      DISPTCHR_DISPOSABLE_STAGING: "1"
       DISPTCHR_E2E_BASE_URL: http://127.0.0.1:8000
     steps:
       - uses: actions/checkout@v7

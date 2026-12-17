@@ -60,3 +60,12 @@ See `docs/PRODUCTION_READINESS.md` for the release checklist, `docs/DEPLOY_OPENS
 ## Production dependencies
 
 Production fails closed unless real managed MongoDB, Redis, private S3-compatible storage, notification providers, strong signing/encryption keys, and HTTPS origins are configured. Apple/Google signing, EAS project binding, DNS/TLS, backups, and provider credentials are deployment-owner responsibilities; no real secret or imported employee dataset belongs in Git.
+
+### Disposable staging verification
+
+The manual GitHub workflow `Staging end-to-end verification` creates accounts, changes payroll and shifts, triggers an SOS, and stores test files. Use a dedicated short-lived deployment with isolated storage, queues and test notification destinations. Never point this workflow at operational infrastructure.
+
+1. Start the staging API with a fresh database named `disptchr_e2e_<unique run ID>`, `DISPTCHR_DISPOSABLE_STAGING=1`, and a unique control key. Allow the HTTPS Manager Portal origin in `CORS_ORIGINS`. Keep the staging flag unset on live deployments.
+2. In GitHub's protected `staging` environment set `DISPTCHR_E2E_BASE_URL` to the shared HTTPS origin without a trailing slash or path. Set `DISPTCHR_E2E_CONTROL_KEY` to that deployment's control key. Restrict the environment to trusted branches.
+3. Run the workflow on the deployed revision. It verifies isolation through a signed request before creating test accounts with random passwords. A populated database fails this check. The remote job has no database credentials and never drops a database.
+4. Retain the result, then retire that disposable deployment, including test objects, database, queues and staging credentials. Each run needs a fresh environment.
