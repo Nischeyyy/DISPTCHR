@@ -42,7 +42,7 @@ start scanner -v "$tmp/scanner:/fixture:ro" --entrypoint clamd \
 export AWS_ACCESS_KEY_ID="ci$(openssl rand -hex 10)" AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 20)"
 start objects --tmpfs /data:uid=10001,gid=10001,mode=0700 -v "$tmp/tls:/certs:ro" \
   -e RUSTFS_TLS_PATH=/certs -e RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" -e RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
-  -e RUSTFS_KMS_BACKEND=static -e RUSTFS_KMS_DEFAULT_KEY_ID=ci -e RUSTFS_KMS_STATIC_SECRET_KEY="ci:$(openssl rand -base64 32)" \
+  -e RUSTFS_SSE_S3_MASTER_KEY="$(openssl rand -base64 32)" \
   rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
 
 start mongo mongo:7
