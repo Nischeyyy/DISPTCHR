@@ -15,10 +15,10 @@ No fake business records, demo accounts, default passwords, or development authe
 | --- | --- | --- |
 | Workforce backend syntax | Green | all production Python modules compile |
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
-| Backend automated tests | Green | 75 core and security tests, 28 API workflows and 6 worker and monitoring tests against disposable MongoDB |
+| Backend automated tests | Green | 77 core and security tests, 28 API workflows and 6 worker and monitoring tests against disposable MongoDB |
 | Manager Portal | Green | 18 tests passed and production build passed |
 | Ds Panel database | Green | Schema 26 repairs double-encoded JSON fields. Five business workflows passed on PostgreSQL 17. Production verifies the database certificate and hostname. |
-| Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/49992093237) passed across 47 tests, TypeScript, production build, container build and liveness. |
+| Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50042111820) include PostgreSQL 17 backup and restore, private document verification, TypeScript, production build, container build and liveness. |
 | Guard application | Green | Five session and retry tests, lint, TypeScript and production configuration checks passed |
 | Native bundles | Green | production-style Expo exports completed for iOS and Android |
 | Integrated local runtime | Green | API, gateway, Manager Portal, Disptchr Panel, control connection, MongoDB, and notification worker health verified |
@@ -73,6 +73,18 @@ No fake business records, demo accounts, default passwords, or development authe
 3. Scrape the private `/internal/metrics` route with the deployment metrics token. Alert on scrape failures, worker heartbeat age over 90 seconds, rising `disptchr_notification_due_jobs`, or any `disptchr_notification_dead_jobs`. Route `disptchr_sos_unacknowledged` and `disptchr_sos_oldest_seconds` to the response team and agree escalation thresholds before launch.
 4. Verify in staging that guards can see their own alert status and managers can acknowledge and close it. Exercise no GPS, no manager, loss of connectivity and revoked manager permission. A saved alert or queued message does not confirm human acknowledgement. Closed or no-longer-authorized SOS messages are suppressed on dispatch.
 5. A worker saves accepted push tickets before sending another batch. Receipt polling begins after 15 minutes and does not resend. Lost responses and crashes between provider acceptance and a database write can still duplicate delivery. Review dead jobs by ID and provider records before attempting a new send. Terminal jobs remove payloads and tickets. Failed job metadata expires after 90 days, other terminal metadata after 30 days.
+
+## Backup and restore drill
+
+The panel and workforce databases are independent. A successful restore of one cannot prove recovery of the other. Coordinate the same recovery point across both and their file stores. CI uses disposable records and its own temporary storage. It does not back up company data.
+
+1. Enable managed backups and point-in-time recovery. Keep independent, encrypted copies of versioned private objects and escrow the encryption keys separately. Document the permitted loss window, target recovery time and operator responsible for restoring each service.
+2. Quiesce writes and workers, including scheduled deletion work, for a coordinated baseline. Record the database snapshot IDs, timestamp and corresponding object versions in the protected backup inventory. Use isolated frozen clones. Keep outbound messaging and external integrations disabled. Prevent automatic TTL expiry during a byte-for-byte comparison.
+3. Supply read-only `RECOVERY_MONGO_URL` and `RECOVERY_DB_NAME`, a separate random `RECOVERY_MANIFEST_KEY` of at least 32 characters, and the matching private S3 settings and read-only credentials through the deployment secret store. From the backend run `python verify_recovery.py record /secure/workforce.manifest`. Protect the fingerprint separately from the backups. Use the panel README procedure for PostgreSQL and its private documents.
+4. Restore to new isolated targets, including independent object copies. Never use the original buckets for the restore check. Point the verifier at the restored resources and run `python verify_recovery.py verify /secure/workforce.manifest` with the original manifest key. A mismatch blocks cutover. Investigate without overwriting either copy. Verification compares user collections, records, index definitions and referenced file bytes. Legacy objects without stored checksums are compared against the baseline, which cannot establish their earlier integrity.
+5. After comparison, verify key access and decryption. Invalidate restored sessions and reset links. Review pending alerts, reminders, payroll messages and deletion jobs before re-enabling workers. Check manager access, guard sign-in and scoped downloads against the restored environment. Record recovery time, recovery point, counts and failures. Retain the previous deployment until the restored services are approved.
+
+New workforce uploads, assignment attachments and pay stubs include SHA-256 checksums. Temporary download links require an active originating session and current permissions. Links issued before this change must be requested again.
 
 ## External release blockers
 

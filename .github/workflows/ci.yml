@@ -26,7 +26,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m py_compile server.py notifications.py object_storage.py malware_scanner.py migrate_inline_media.py jobs.py job_worker.py worker_healthcheck.py
       - run: pip-audit -r requirements.txt
-      - run: bandit -q -r server.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py
+      - run: bandit -q -r server.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py verify_recovery.py
       - run: pytest tests -q
 
   disposable-api-e2e:
@@ -63,6 +63,8 @@ jobs:
         env:
           DISPTCHR_TEST_MONGO_PORT: "27017"
       - name: Run complete API workflow
+        env:
+          DISPTCHR_CI_RESTORE: "1"
         run: |
           uvicorn server:app --host 127.0.0.1 --port 8000 > /tmp/disptchr-e2e-api.log 2>&1 &
           api_pid=$!
@@ -76,6 +78,34 @@ jobs:
             cat /tmp/disptchr-e2e-api.log
             exit 1
           fi
+      - name: Restore MongoDB and verify workforce records and private files
+        env:
+          MONGO_CONTAINER: ${{ job.services.mongo.id }}
+          STORAGE_BACKEND: local
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          export RECOVERY_MANIFEST_KEY="$(openssl rand -hex 32)"
+          export RECOVERY_MONGO_URL="$MONGO_URL" RECOVERY_DB_NAME="$DB_NAME" RECOVERY_TEST_UPLOADS="$PWD/uploads"
+          python verify_recovery.py record "$tmp/baseline"
+          docker exec "$MONGO_CONTAINER" mongodump --quiet --db "$DB_NAME" --archive --gzip > "$tmp/records"
+          tar -czf "$tmp/files.tgz" uploads
+          export RECOVERY_DB_NAME="${DB_NAME}_restore" RECOVERY_TEST_UPLOADS="$tmp/uploads"
+          docker exec -i "$MONGO_CONTAINER" mongorestore --stopOnError --archive --gzip \
+            --nsFrom="$DB_NAME.*" --nsTo="$RECOVERY_DB_NAME.*" < "$tmp/records"
+          tar -xzf "$tmp/files.tgz" -C "$tmp"
+          python verify_recovery.py verify "$tmp/baseline"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          path = next(p for p in (Path(os.environ["RECOVERY_TEST_UPLOADS"]) / "site-project-attachments").rglob("*") if p.is_file())
+          data = path.read_bytes()
+          path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+          PY
+          if python verify_recovery.py verify "$tmp/baseline" 2>"$tmp/error"; then exit 1; fi
+          grep -Fx "Private file integrity mismatch" "$tmp/error"
 
   manager-portal:
     runs-on: ubuntu-latest

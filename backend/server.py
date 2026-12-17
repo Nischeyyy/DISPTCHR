@@ -641,15 +641,18 @@ async def _user_from_access_token(token: str, request: Optional[Request] = None)
     except jwt.PyJWTError:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
 
+    return await _session_user(user_id, payload.get("jti"), request)
+
+
+async def _session_user(user_id: str, session_id: Optional[str], request: Optional[Request] = None) -> dict:
+    if not user_id or not session_id:
+        raise HTTPException(401, "The session is invalid")
     user = await db.users.find_one({"id": user_id}, SENSITIVE_USER_PROJECTION)
     if not user:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found")
     if user.get("access_status", "active") != "active":
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Account access is disabled")
     if user.get("role") == "admin":
-        session_id = payload.get("jti")
-        if not session_id:
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Manager session is invalid")
         session = await db.manager_sessions.find_one({
             "id": session_id,
             "user_id": user["id"],
@@ -658,14 +661,17 @@ async def _user_from_access_token(token: str, request: Optional[Request] = None)
         if not session:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Manager session has expired or was revoked")
     elif user.get("role") == "employee":
-        family_id = payload.get("jti")
-        if not family_id or not await db.refresh_tokens.find_one({
-            "user_id": user_id, "family_id": family_id,
+        if not await db.refresh_tokens.find_one({
+            "user_id": user_id, "family_id": session_id,
             "expires_at": {"$gt": now_utc()}, "revoked_at": None,
         }, {"_id": 1}):
             raise HTTPException(401, "Employee session has expired or was revoked")
         if request is not None:
-            request.state.employee_session = family_id
+            request.state.employee_session = session_id
+    else:
+        raise HTTPException(401, "Unknown account role")
+    if request is not None:
+        request.state.session_id = session_id
     return user
 
 
@@ -1518,6 +1524,7 @@ async def upload_file(request: Request, file: UploadFile = File(...), user=Depen
             "original_name": file.filename,
             "content_type": file.content_type,
             "byte_size": len(contents),
+            "sha256": hashlib.sha256(contents).hexdigest(),
             "created_at": iso(now_utc()),
         })
     except Exception:
@@ -1616,21 +1623,32 @@ async def _delete_attachment_if_unreferenced(url: str) -> None:
 
 
 async def _can_access_file(user: dict, category: str, filename: str) -> bool:
+    canonical = f"/api/files/{category}/{filename}"
+    legacy = f"/uploads/{category}/{filename}"
     if user.get("role") == "admin":
-        return True
+        permissions = normalize_manager_permissions(user.get("manager_permissions"))
+        if category == "paystubs":
+            return "payroll.manage" in permissions and bool(await db.payroll.find_one(
+                {"pay_stub_url": {"$in": [canonical, legacy]}}, {"_id": 1},
+            ))
+        if "guards.manage" in permissions and await db.wallet_documents.find_one(
+            {"attachment_url": {"$in": [canonical, legacy]}}, {"_id": 1},
+        ):
+            return True
+        return "announcements.manage" in permissions and bool(await db.community_posts.find_one(
+            {"attachments.url": {"$in": [canonical, legacy]}}, {"_id": 1},
+        ))
     stored = await db.stored_files.find_one({
         "category": category,
         "stored_name": filename,
     })
-    if stored and stored.get("owner_id") == user["id"]:
-        return True
-    canonical = f"/api/files/{category}/{filename}"
-    legacy = f"/uploads/{category}/{filename}"
     if category == "paystubs":
         return bool(await db.payroll.find_one({
             "user_id": user["id"],
             "pay_stub_url": {"$in": [canonical, legacy]},
         }))
+    if stored and stored.get("owner_id") == user["id"]:
+        return True
     if await db.wallet_documents.find_one({
         "user_id": user["id"],
         "attachment_url": {"$in": [canonical, legacy]},
@@ -1642,10 +1660,11 @@ async def _can_access_file(user: dict, category: str, filename: str) -> bool:
     }))
 
 
-def _file_access_token(user_id: str, category: str, filename: str) -> str:
+def _file_access_token(user_id: str, session_id: str, category: str, filename: str) -> str:
     now = now_utc()
     return jwt.encode({
         "sub": user_id,
+        "jti": session_id,
         "scope": "file.read",
         "file": f"{category}/{filename}",
         "iat": now,
@@ -1654,12 +1673,21 @@ def _file_access_token(user_id: str, category: str, filename: str) -> str:
 
 
 @api.get("/files/{category}/{filename}/access")
-async def create_file_access(category: str, filename: str, user=Depends(get_current_user)):
+async def create_file_access(category: str, filename: str, request: Request, user=Depends(get_current_user)):
     await _validated_file_key(category, filename)
     if not await _can_access_file(user, category, filename):
         raise HTTPException(403, "You do not have access to this file")
-    file_token = _file_access_token(user["id"], category, filename)
+    file_token = _file_access_token(user["id"], request.state.session_id, category, filename)
     return {"url": f"/api/files/{category}/{filename}?file_token={file_token}", "expires_in": 300}
+
+
+def verify_file_bytes(content: bytes, metadata: Optional[dict]):
+    # Older records predate digests and can only be checked for size.
+    if not metadata:
+        return
+    if (metadata.get("byte_size", len(content)) != len(content)
+            or ("sha256" in metadata and metadata["sha256"] != hashlib.sha256(content).hexdigest())):
+        raise HTTPException(503, "File failed integrity verification")
 
 
 @api.get("/files/{category}/{filename}")
@@ -1677,18 +1705,20 @@ async def download_file(
             raise HTTPException(401, "Invalid or expired file link") from exc
         if claims.get("scope") != "file.read" or claims.get("file") != f"{category}/{filename}":
             raise HTTPException(403, "File link does not match this file")
+        user = await _session_user(claims.get("sub"), claims.get("jti"))
     else:
         header = request.headers.get("authorization", "")
         access_token = header[7:] if header.lower().startswith("bearer ") else request.cookies.get(SESSION_COOKIE_NAME)
         if not access_token:
             raise HTTPException(401, "Not authenticated")
         user = await _user_from_access_token(access_token)
-        if not await _can_access_file(user, category, filename):
-            raise HTTPException(403, "You do not have access to this file")
+    if not await _can_access_file(user, category, filename):
+        raise HTTPException(403, "You do not have access to this file")
     content, stored_content_type = await storage.get(key)
     metadata = await db.stored_files.find_one({"category": category, "stored_name": filename})
+    verify_file_bytes(content, metadata)
     download_name = (metadata or {}).get("original_name") or filename
-    content_type = stored_content_type or (metadata or {}).get("content_type") or "application/octet-stream"
+    content_type = (metadata or {}).get("content_type") or stored_content_type or "application/octet-stream"
     return StreamingResponse(io.BytesIO(content), media_type=content_type, headers={
         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(download_name)}",
         "Cache-Control": "private, no-store",
@@ -3265,6 +3295,7 @@ async def save_assignment_attachment(owner_type: str, owner_id: str, file: Multi
     attachment = {
         "id": attachment_id, "owner_type": owner_type, "owner_id": owner_id,
         "file_name": original_name, "content_type": file.content_type, "byte_size": len(contents),
+        "sha256": hashlib.sha256(contents).hexdigest(),
         "storage_key": storage_key, "created_at": iso(now_utc()), "created_by": control_actor["id"],
     }
     try:
@@ -3282,8 +3313,9 @@ async def control_download_assignment_attachment(attachment_id: str, _control_ac
     attachment = await db.site_project_attachments.find_one({"id": attachment_id}, {"_id": 0})
     if not attachment:
         raise HTTPException(404, "Attachment not found")
-    contents, content_type = await storage.get(attachment["storage_key"])
-    return Response(content=contents, media_type=content_type or attachment["content_type"], headers={
+    contents, _ = await storage.get(attachment["storage_key"])
+    verify_file_bytes(contents, attachment)
+    return Response(content=contents, media_type=attachment["content_type"], headers={
         "Content-Disposition": f"inline; filename*=UTF-8''{quote(attachment['file_name'])}",
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
     })
@@ -3651,8 +3683,9 @@ async def admin_download_assignment_attachment(attachment_id: str, admin=Depends
         await require_assigned_site(admin, attachment["owner_id"])
     else:
         await require_assigned_project(admin, attachment["owner_id"], include_inactive=True)
-    contents, content_type = await storage.get(attachment["storage_key"])
-    return Response(content=contents, media_type=content_type or attachment["content_type"], headers={
+    contents, _ = await storage.get(attachment["storage_key"])
+    verify_file_bytes(contents, attachment)
+    return Response(content=contents, media_type=attachment["content_type"], headers={
         "Content-Disposition": f"inline; filename*=UTF-8''{quote(attachment['file_name'])}",
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
     })
@@ -5116,6 +5149,7 @@ async def _generate_pay_stub_pdf(record: dict) -> str:
         await db.stored_files.insert_one({
             "id": str(uuid.uuid4()), "category": "paystubs", "stored_name": filename,
             "owner_id": record["user_id"], "original_name": f"paystub-{record['pay_date'][:10]}.pdf",
+            "sha256": hashlib.sha256(content).hexdigest(),
             "content_type": "application/pdf", "byte_size": len(content), "created_at": iso(now_utc()),
         })
     except Exception:

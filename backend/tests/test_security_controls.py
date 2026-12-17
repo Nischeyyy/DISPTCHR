@@ -17,6 +17,34 @@ def request(path="/api/auth/register"):
     return Request({"type": "http", "method": "POST", "path": path, "headers": [], "client": ("127.0.0.1", 1234)})
 
 
+def test_private_file_integrity_detects_substitution_and_truncation():
+    import hashlib
+    metadata = {"sha256": hashlib.sha256(b"original").hexdigest(), "byte_size": 8}
+    server.verify_file_bytes(b"original", metadata)
+    for altered in (b"replaced", b"short"):
+        with pytest.raises(HTTPException) as error:
+            server.verify_file_bytes(altered, metadata)
+        assert error.value.status_code == 503
+
+
+def test_manager_files_require_permission_and_linked_record(monkeypatch):
+    from unittest.mock import AsyncMock
+    database = AsyncMock()
+    monkeypatch.setattr(server, "db", database)
+    for category, permission, collection in (
+        ("paystubs", "payroll.manage", database.payroll),
+        ("attachments", "guards.manage", database.wallet_documents),
+        ("attachments", "announcements.manage", database.community_posts),
+    ):
+        manager = {"role": "admin", "manager_permissions": ["dashboard.view"]}
+        collection.find_one.return_value = {"_id": 1}
+        assert not asyncio.run(server._can_access_file(manager, category, "test.pdf"))
+        manager["manager_permissions"] = [permission]
+        assert asyncio.run(server._can_access_file(manager, category, "test.pdf"))
+        collection.find_one.return_value = None
+        assert not asyncio.run(server._can_access_file(manager, category, "test.pdf"))
+
+
 def test_observability_bounds_unknown_routes_and_counts_exceptions():
     probe = request("/unmatched/private-record-123")
     probe.scope["headers"] = [(b"x-request-id", b"untrusted request id")]

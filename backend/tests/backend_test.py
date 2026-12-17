@@ -320,7 +320,9 @@ def bootstrap_disposable_environment(session):
 
     yield site["id"], project["id"]
     if not REMOTE_STAGING:
-        cleanup_client.drop_database(database_name)
+        # GitHub's ephemeral MongoDB service is destroyed after the recovery drill.
+        if not (os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("DISPTCHR_CI_RESTORE") == "1"):
+            cleanup_client.drop_database(database_name)
         cleanup_client.close()
 
 
@@ -403,8 +405,15 @@ class TestAuth:
         fresh = {"Authorization": f"Bearer {rotated['access_token']}"}
         expect(session.delete(path, headers=fresh), 204)
         expect(session.post(path, json=device, headers=fresh), 201)
+        contents = b"%PDF-1.4\nprivate test\n%%EOF"
+        with httpx.Client(timeout=20.0) as uploads:
+            upload = expect(uploads.post(f"{BASE_URL}/api/uploads", headers=fresh,
+                                        files={"file": ("test.pdf", contents, "application/pdf")}), 201)
+        ticket = expect(session.get(BASE_URL + upload["url"] + "/access", headers=fresh), 200)
+        assert session.get(BASE_URL + ticket["url"]).content == contents
         expect(session.post(f"{BASE_URL}/api/auth/logout-native",
                             json={"refresh_token": rotated["refresh_token"]}), 204)
+        assert session.get(BASE_URL + ticket["url"]).status_code == 401
         expect(session.get(f"{BASE_URL}/api/auth/me", headers=fresh), 401)
         expect(session.post(path, json=device, headers=headers), 401)
 
