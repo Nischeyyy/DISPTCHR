@@ -738,6 +738,19 @@ class TestTimeClock:
         assert r1.status_code == 200, r1.text
         d = r1.json()
         assert d["entry"]["clock_in"] is not None
+        if BOOTSTRAP_DISPOSABLE:
+            ping_url = f"{BASE_URL}/api/timeclock/location-ping"
+            location = {"timeclock_id": d["entry"]["id"], "latitude": latitude, "longitude": longitude, "accuracy_m": 3}
+            expect(session.post(ping_url, headers=guard_headers, json={**location, "latitude": 95}), 422)
+            expect(session.post(ping_url, headers=guard_headers, json=location), 200)
+            live_url = f"{BASE_URL}/api/ops/live-locations"
+            expect(session.get(live_url, headers=guard_headers), 403)
+            rows = expect(media_manager.get(live_url), 200)["guards"]
+            point = next(row for row in rows if row["user_id"] == d["entry"]["user_id"])
+            assert (point["last_lat"], point["last_lng"], point["accuracy_m"]) == (latitude, longitude, 3)
+            assert point["last_ping_ts"] and not point["stale"]
+            assert point["site"] is None and set(point["project"]) == {"id", "name"}
+            assert point["project"]["id"] == eligible["project_id"]
         current_shift = expect(session.get(f"{BASE_URL}/api/shifts/{eligible['id']}", headers=guard_headers), 200)
         assert current_shift["status"] == "active"
         # duplicate clock-in
@@ -788,6 +801,10 @@ class TestTimeClock:
 
         completed = expect(session.get(f"{BASE_URL}/api/shifts/{eligible['id']}", headers=guard_headers), 200)
         assert completed["status"] == "completed"
+        if BOOTSTRAP_DISPOSABLE:
+            expect(session.post(ping_url, headers=guard_headers, json=location), 409)
+            rows = expect(media_manager.get(live_url), 200)["guards"]
+            assert not any(row["user_id"] == d["entry"]["user_id"] for row in rows)
         # Not clocked in error
         r_err = session.post(f"{BASE_URL}/api/timeclock/clock-out",
                              headers=guard_headers,

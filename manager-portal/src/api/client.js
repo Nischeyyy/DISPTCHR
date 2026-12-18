@@ -8,7 +8,8 @@ async function request(method, path, body, formData) {
     method,
     headers,
     credentials: 'include',
-    ...(method === 'GET' && path.startsWith('/sos/') ? { signal: AbortSignal.timeout(10000) } : {}),
+    ...(method === 'GET' && (path.startsWith('/sos/') || path === '/ops/live-locations')
+      ? { cache: 'no-store', signal: AbortSignal.timeout(10000) } : {}),
     body: formData ? formData : body ? JSON.stringify(body) : undefined,
   });
 

@@ -227,6 +227,39 @@ def test_reassignment_and_failed_commit_do_not_leave_partial_state(replica, monk
     exercise(replica, monkeypatch, scenario)
 
 
+def test_location_scope_and_ping_lifetime(replica, monkeypatch):
+    async def scenario(db):
+        now = datetime(2026, 12, 10, 16, tzinfo=timezone.utc)
+        monkeypatch.setattr(server, "now_utc", lambda: now)
+        await db.projects.insert_one({"id": "restricted", "name": "Festival", "assignment_scope": "selected",
+                                      "manager_ids": ["manager"], "site_id": "site", "instructions": "private"})
+        await db.timeclock.insert_many([
+            {"id": "duty", "user_id": "a", "site_id": "site", "project_id": "restricted", "clock_out": None,
+             "clock_in": START, "clock_in_lat": 42, "clock_in_lng": -79},
+            {"id": "other", "user_id": "b", "site_id": "site", "clock_out": None, "clock_in": START},
+        ])
+        ping = server.LocationPingIn(timeclock_id="duty", latitude=0, longitude=0, accuracy_m=4)
+        with pytest.raises(HTTPException) as error:
+            await server.location_ping(ping, {"id": "b"})
+        assert error.value.status_code == 409
+        assert await server.location_ping(ping, {"id": "a"}) == {"ok": True}
+        visible = (await server.live_locations({"id": "another-manager"}))["guards"]
+        assert [g["user_id"] for g in visible] == ["b"]
+        assert visible[0]["stale"] is True
+        locations = {g["user_id"]: g for g in (await server.live_locations(ADMIN))["guards"]}
+        assert locations["a"]["project"] == {"id": "restricted", "name": "Festival"}
+        assert locations["a"]["last_lat"] == locations["a"]["last_lng"] == 0
+        assert locations["a"]["accuracy_m"] == 4 and not locations["a"]["stale"]
+        await db.timeclock.update_one({"id": "duty"}, {"$set": {"clock_out": END}})
+        await db.timeclock.insert_one({"id": "next", "user_id": "a", "site_id": "site", "clock_out": None})
+        with pytest.raises(HTTPException) as error:
+            await server.location_ping(ping, {"id": "a"})
+        assert error.value.status_code == 409
+        assert await db.location_pings.count_documents({}) == 1
+        assert "last_ping_ts" not in await db.timeclock.find_one({"id": "next"})
+    exercise(replica, monkeypatch, scenario)
+
+
 def test_project_only_overnight_dashboard_and_announcement_scope(replica, monkeypatch):
     async def scenario(db):
         now = datetime(2026, 12, 11, 4, 30, tzinfo=timezone.utc)

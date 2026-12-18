@@ -261,7 +261,7 @@ export async function api<T = any>(
 
     if (!res.ok) {
       const msg = (data && (data.detail || data.message)) || `Request failed (${res.status})`;
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), { status: res.status });
     }
 
     return data as T;

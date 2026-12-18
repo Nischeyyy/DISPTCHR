@@ -11,7 +11,7 @@ import { api } from "@/src/api/client";
 import { formatShiftTime } from "@/src/utils/format";
 import { assignmentDetails, clockShift } from "@/src/utils/assignment";
 import { success as hapticSuccess, impact as hapticImpact } from "@/src/utils/haptics";
-import { startDutyLocationTracking, stopDutyLocationTracking } from "@/src/background/locationTracking";
+import { sendDutyLocation, startDutyLocationTracking, stopDutyLocationTracking, trackingEnded } from "@/src/background/locationTracking";
 
 type Step = "idle" | "locating" | "camera" | "confirming";
 
@@ -57,6 +57,8 @@ export default function TimeClock() {
         if (cancelled) return;
         setActive(status.active);
         if (status.active) return;
+        await stopDutyLocationTracking().catch(() => undefined);
+        if (cancelled) return;
 
         if (shift_id) {
           const shift: AssignedShift = await api(`/shifts/${encodeURIComponent(shift_id)}`);
@@ -81,50 +83,50 @@ export default function TimeClock() {
 
   // Native background tracking is preferred. Foreground polling remains a
   // transparent fallback when the user has not granted "always" permission.
+  const dutyId = active?.id;
   useEffect(() => {
-    if (!active) return;
+    if (!dutyId) return;
     let cancelled = false;
     let fallbackTimer: ReturnType<typeof setInterval> | null = null;
     const ping = async () => {
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
+        if (cancelled) return;
         if (status !== "granted") {
           setLocationWarning("Live location sharing is paused because location permission is unavailable.");
           return;
         }
         const l = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        await api("/timeclock/location-ping", {
-          method: "POST",
-          body: { latitude: l.coords.latitude, longitude: l.coords.longitude, accuracy_m: l.coords.accuracy },
-        });
-        setLocationWarning(null);
-      } catch {
+        if (cancelled) return;
+        await sendDutyLocation(dutyId, l);
+        if (!cancelled && fallbackTimer) setLocationWarning("Keep the Time Clock screen open for live updates.");
+      } catch (error) {
+        if (cancelled) return;
+        if (trackingEnded(error)) {
+          cancelled = true;
+          setActive(null);
+          setCandidates([]);
+          setError("This clock-in has ended. Reopen Time Clock to refresh your assignments.");
+          await stopDutyLocationTracking().catch(() => undefined);
+          return;
+        }
         setLocationWarning("Live location could not be updated. Check connectivity and location services.");
       }
     };
     (async () => {
+      setLocationWarning(null);
       await ping();
-      try {
-        const backgroundStarted = await startDutyLocationTracking();
-        if (cancelled) return;
-        if (backgroundStarted) {
-          setLocationWarning(null);
-        } else {
-          setLocationWarning("Background location is not enabled. Keep the Time Clock screen open for live updates.");
-          fallbackTimer = setInterval(ping, 3 * 60 * 1000);
-        }
-      } catch {
-        if (!cancelled) {
-          setLocationWarning("Background location could not start. Keep the Time Clock screen open for live updates.");
-          fallbackTimer = setInterval(ping, 3 * 60 * 1000);
-        }
-      }
+      if (cancelled) return;
+      const started = await startDutyLocationTracking(dutyId).catch(() => false);
+      if (cancelled || started) return;
+      setLocationWarning(warning => warning || "Background location is not enabled. Keep the Time Clock screen open for live updates.");
+      fallbackTimer = setInterval(ping, 3 * 60 * 1000);
     })();
     return () => {
       cancelled = true;
       if (fallbackTimer) clearInterval(fallbackTimer);
     };
-  }, [active]);
+  }, [dutyId]);
 
   const beginClockIn = async () => {
     setError(null);
@@ -172,8 +174,6 @@ export default function TimeClock() {
         },
       });
       setActive(r.entry);
-      const backgroundStarted = await startDutyLocationTracking().catch(() => false);
-      if (!backgroundStarted) setLocationWarning("Background location is not enabled. Keep the Time Clock screen open for live updates.");
       hapticSuccess();
       setStep("idle");
       setSelfie(null);
@@ -188,9 +188,10 @@ export default function TimeClock() {
       const l = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
       const latitude = l.coords.latitude; const longitude = l.coords.longitude;
       await api("/timeclock/clock-out", { method: "POST", body: { latitude, longitude } });
+      setActive(null);
+      setCandidates(previous => previous.filter(shift => shift.id !== active.shift_id));
       await stopDutyLocationTracking().catch(() => undefined);
       hapticSuccess();
-      setActive(null);
     } catch (e: any) { setError(e.message); }
   };
 

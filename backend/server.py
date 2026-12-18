@@ -783,9 +783,10 @@ class IncidentStatusIn(BaseModel):
 
 
 class LocationPingIn(BaseModel):
-    latitude: float
-    longitude: float
-    accuracy_m: Optional[float] = None
+    timeclock_id: str = Field(min_length=1, max_length=100)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    accuracy_m: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class SwapRequestIn(BaseModel):
@@ -4713,62 +4714,69 @@ async def get_incident(inc_id: str, user=Depends(get_current_user)):
 
 @api.post("/timeclock/location-ping")
 async def location_ping(body: LocationPingIn, user=Depends(get_current_user)):
-    active = await db.timeclock.find_one({"user_id": user["id"], "clock_out": None})
-    if not active:
-        raise HTTPException(400, "Not currently clocked in")
-    ping = {
-        "timeclock_id": active["id"],
-        "user_id": user["id"],
-        "latitude": body.latitude,
-        "longitude": body.longitude,
-        "accuracy_m": body.accuracy_m,
-        "ts": iso(now_utc()),
-    }
-    await db.location_pings.insert_one(ping)
-    await db.timeclock.update_one(
-        {"id": active["id"]},
-        {"$set": {"last_ping_lat": body.latitude, "last_ping_lng": body.longitude, "last_ping_ts": iso(now_utc())}},
-    )
+    async def record(session):
+        ts = iso(now_utc())
+        # A queued phone update cannot cross a clock-out or follow a new login.
+        result = await db.timeclock.update_one(
+            {"id": body.timeclock_id, "user_id": user["id"], "clock_out": None},
+            {"$set": {"last_ping_lat": body.latitude, "last_ping_lng": body.longitude,
+                      "last_ping_accuracy_m": body.accuracy_m, "last_ping_ts": ts}},
+            session=session,
+        )
+        if not result.matched_count:
+            raise HTTPException(409, "Duty tracking ended")
+        await db.location_pings.insert_one(
+            {**body.model_dump(), "user_id": user["id"], "ts": ts}, session=session,
+        )
+
+    await schedules.run(record)
     return {"ok": True}
 
 
 @api.get("/ops/live-locations")
 async def live_locations(admin=Depends(require_admin)):
-    """All guards currently clocked in with their last GPS ping."""
+    """A project can limit location access even if its parent site is shared."""
+    site_ids = await assigned_site_ids(admin)
+    project_ids = await assigned_project_ids(admin)
     active_entries = await db.timeclock.find(
-        {"clock_out": None},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
-    ).to_list(200)
+        {"clock_out": None, "$or": [
+            {"project_id": {"$in": project_ids}},
+            {"project_id": None, "site_id": {"$in": site_ids}},
+        ]},
+        {"_id": 0, "user_id": 1, "site_id": 1, "project_id": 1, "clock_in": 1,
+         "clock_in_lat": 1, "clock_in_lng": 1, "last_ping_lat": 1, "last_ping_lng": 1,
+         "last_ping_ts": 1, "last_ping_accuracy_m": 1},
+    ).to_list(None)
     if not active_entries:
         return {"guards": []}
     uids = list({e["user_id"] for e in active_entries})
-    sids = list({e["site_id"] for e in active_entries if e.get("site_id")})
-    pids = list({e["project_id"] for e in active_entries if e.get("project_id")})
-    um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(100)}
-    sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(50)} if sids else {}
-    pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(50)} if pids else {}
+    users = {u["id"]: u async for u in db.users.find(
+        {"id": {"$in": uids}, "role": "employee", "access_status": {"$in": ["active", None]}},
+        {"_id": 0, "id": 1, "full_name": 1},
+    )}
+    names = {"_id": 0, "id": 1, "name": 1}
+    sites = {s["id"]: s async for s in db.sites.find({"id": {"$in": site_ids}}, names)}
+    projects = {p["id"]: p async for p in db.projects.find({"id": {"$in": project_ids}}, names)}
     guards = []
     for entry in active_entries:
-        ud = um.get(entry["user_id"])
+        ud = users.get(entry["user_id"])
         if not ud:
             continue
-        last_ts = entry.get("last_ping_ts") or entry["clock_in"]
+        last_ts = entry.get("last_ping_ts") or entry.get("clock_in")
         try:
-            stale = (now_utc() - datetime.fromisoformat(last_ts.replace("Z", "+00:00"))).total_seconds() > 900
-        except Exception:
+            age = (now_utc() - parse_datetime_utc(last_ts)).total_seconds()
+            stale = not 0 <= age <= 900
+        except (TypeError, ValueError, AttributeError, OverflowError):
             stale = True
         guards.append({
-            "user_id": entry["user_id"],
-            "full_name": ud.get("full_name"),
-            "employee_number": ud.get("employee_number"),
-            "photo_url": ud.get("photo_url"),
-            "site": sm.get(entry.get("site_id")),
-            "project": pm.get(entry.get("project_id")),
-            "clock_in": entry["clock_in"],
-            "last_lat": entry.get("last_ping_lat") or entry.get("clock_in_lat"),
-            "last_lng": entry.get("last_ping_lng") or entry.get("clock_in_lng"),
-            "last_ping_ts": entry.get("last_ping_ts"),
-            "stale": stale,
+            "user_id": entry["user_id"], "full_name": ud.get("full_name"),
+            "site": sites.get(entry.get("site_id")) if not entry.get("project_id") else None,
+            "project": projects.get(entry.get("project_id")),
+            "clock_in": entry.get("clock_in"),
+            "last_lat": entry.get("last_ping_lat", entry.get("clock_in_lat")),
+            "last_lng": entry.get("last_ping_lng", entry.get("clock_in_lng")),
+            "accuracy_m": entry.get("last_ping_accuracy_m"),
+            "last_ping_ts": entry.get("last_ping_ts"), "stale": stale,
         })
     return {"guards": guards}
 

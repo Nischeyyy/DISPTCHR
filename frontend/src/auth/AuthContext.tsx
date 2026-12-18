@@ -42,6 +42,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const token = await getToken();
       if (!token) {
+        await stopDutyLocationTracking().catch(() => undefined);
         setUser(null);
         return;
       }
@@ -50,6 +51,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (error) {
       if (!(error instanceof Error) || error.message !== 'SESSION_EXPIRED') return;
       await setSession(null, null);
+      await stopDutyLocationTracking().catch(() => undefined);
       setUser(null);
     }
   }, []);
