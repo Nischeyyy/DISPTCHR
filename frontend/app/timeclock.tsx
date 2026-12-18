@@ -30,7 +30,8 @@ export default function TimeClock() {
   const { shift_id } = useLocalSearchParams<{ shift_id?: string }>();
   const [permission, requestPermission] = useCameraPermissions();
   const [active, setActive] = useState<any>(null);
-  const [assignedShift, setAssignedShift] = useState<AssignedShift | null>(null);
+  const [candidates, setCandidates] = useState<AssignedShift[]>([]);
+  const [selectedShift, setSelectedShift] = useState<AssignedShift | null>(null);
   const [loadingShift, setLoadingShift] = useState(true);
   const [step, setStep] = useState<Step>("idle");
   const [loc, setLoc] = useState<Location.LocationObject | null>(null);
@@ -38,6 +39,8 @@ export default function TimeClock() {
   const [error, setError] = useState<string | null>(null);
   const [locationWarning, setLocationWarning] = useState<string | null>(null);
   const [now, setNow] = useState(new Date());
+  // Re-evaluate eligibility while idle, then keep the same assignment through confirmation.
+  const assignedShift = step === "idle" ? clockShift(candidates, now.getTime()) : selectedShift;
   const cameraRef = useRef<CameraView | null>(null);
 
   useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
@@ -45,6 +48,9 @@ export default function TimeClock() {
     let cancelled = false;
     const load = async () => {
       setLoadingShift(true);
+      setCandidates([]);
+      setSelectedShift(null);
+      setStep("idle");
       setError(null);
       try {
         const status: any = await api("/timeclock/status");
@@ -54,7 +60,7 @@ export default function TimeClock() {
 
         if (shift_id) {
           const shift: AssignedShift = await api(`/shifts/${encodeURIComponent(shift_id)}`);
-          if (!cancelled) setAssignedShift(clockShift([shift], Date.now()));
+          if (!cancelled) setCandidates([shift]);
           return;
         }
 
@@ -62,8 +68,7 @@ export default function TimeClock() {
         const from = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
         const to = new Date(nowMs + 8 * 24 * 60 * 60 * 1000).toISOString();
         const schedule: any = await api(`/schedule?start=${encodeURIComponent(from)}&end=${encodeURIComponent(to)}`);
-        const eligible = clockShift<AssignedShift>(schedule.shifts || [], nowMs);
-        if (!cancelled) setAssignedShift(eligible || null);
+        if (!cancelled) setCandidates(schedule.shifts || []);
       } catch (e: any) {
         if (!cancelled) setError(e.message || "Your assigned shift could not be loaded.");
       } finally {
@@ -127,6 +132,7 @@ export default function TimeClock() {
       setError("No assigned shift is currently inside the allowed clock-in window.");
       return;
     }
+    setSelectedShift(assignedShift);
     setStep("locating");
     try {
       const { status } = await Location.requestForegroundPermissionsAsync();

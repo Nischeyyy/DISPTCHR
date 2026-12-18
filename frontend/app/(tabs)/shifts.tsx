@@ -48,7 +48,7 @@ export default function OpenShifts() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [nextSevenDaysOnly, setNextSevenDaysOnly] = useState(false);
   const [loadError, setLoadError] = useState("");
-  const sevenDayCutoff = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const [sevenDayCutoff, setSevenDayCutoff] = useState(0);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -58,6 +58,9 @@ export default function OpenShifts() {
   const load = useCallback(async () => {
     try {
       const d = await api("/open-shifts");
+      const cutoff = new Date();
+      cutoff.setDate(cutoff.getDate() + 7);
+      setSevenDayCutoff(cutoff.getTime());
       setData(d);
       setLoadError("");
     } catch (error) {
