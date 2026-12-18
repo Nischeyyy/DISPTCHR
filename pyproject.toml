@@ -10,7 +10,7 @@ dependencies = [
     "boto3==1.44.7",
     "cryptography==50.0.2",
     "python-dotenv==1.2.2",
-    "pymongo==4.20.1",
+    "pymongo==4.20.3",
     "pydantic==2.13.5",
     "email-validator==2.4.0",
     "dnspython==2.9.2",
