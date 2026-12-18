@@ -16,6 +16,8 @@ process.env.MONGOMS_DOWNLOAD_DIR ||= binaryDirectory;
 
 const { MongoMemoryServer } = await import("mongodb-memory-server");
 const server = await MongoMemoryServer.create({
+  // A helper update must never silently upgrade an existing data directory.
+  binary: { version: process.env.MONGOMS_VERSION || "7.0.24" },
   instance: {
     port: 27017,
     ip: "127.0.0.1",

@@ -2,7 +2,8 @@
   "name": "disptchr-dev-infrastructure",
   "private": true,
   "type": "module",
+  "config": { "mongodbMemoryServer": { "disablePostinstall": true } },
   "dependencies": {
-    "mongodb-memory-server": "^10.3.0"
+    "mongodb-memory-server": "^12.0.0"
   }
 }

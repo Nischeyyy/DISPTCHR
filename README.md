@@ -23,6 +23,15 @@ The backend requires Python 3.11 or newer; production and CI use Python 3.12. Lo
 
 When local MongoDB is selected, its WiredTiger data defaults to a stable folder under the operating system's temporary-data directory instead of the repository. Cloud-synced folders such as Documents, iCloud, Dropbox, and OneDrive can create conflict copies that corrupt database engine metadata. Set `DISPTCHR_LOCAL_MONGO_DIR` to an explicit non-synced path when a different persistent development location is required.
 
+## Updating Python packages
+
+Edit `pyproject.toml` at the repository root. With uv 0.14.0, run `uv lock` and
+`bash scripts/export-dependencies.sh`. Commit the lock and both generated
+requirements files together. Use the same export step on dependency update
+branches. CI runs `bash scripts/export-dependencies.sh --check` and rejects drift.
+The API image installs the runtime export. The test export includes the same
+runtime packages and the development tools. Both verify package hashes.
+
 ## Security model
 
 - guards use short-lived access tokens and rotating, revocable refresh tokens stored in native secure storage;

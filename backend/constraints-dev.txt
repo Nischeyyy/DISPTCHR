@@ -1,1 +1,0 @@
-# Runtime dependencies are pinned in requirements.txt for supported Python 3.11+ environments.
