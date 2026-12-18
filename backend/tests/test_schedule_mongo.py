@@ -227,6 +227,70 @@ def test_reassignment_and_failed_commit_do_not_leave_partial_state(replica, monk
     exercise(replica, monkeypatch, scenario)
 
 
+def test_payroll_approval_release_and_concurrent_notification(replica, monkeypatch):
+    async def scenario(db):
+        objects = {}
+        async def put(key, data, _content_type):
+            objects[key] = data
+        async def delete(key):
+            objects.pop(key, None)
+        monkeypatch.setattr(server.storage, "put", put)
+        monkeypatch.setattr(server.storage, "delete", delete)
+        record = await server.admin_create_payroll(server.AdminCreatePayrollIn(
+            user_id="a", period_start="2026-06-01", period_end="2026-06-15",
+            hours_regular=10, pay_rate=25, tax_rate=0.1, notes="internal",
+            deductions=[{"label": "Item", "amount": 5}],
+        ), ADMIN)
+        async def update(revision, **changes):
+            return await server.admin_update_payroll(record["id"], server.AdminUpdatePayrollIn(
+                expected_revision=revision, **changes,
+            ), ADMIN)
+        assert record["net"] == 220
+        with pytest.raises(HTTPException) as error:
+            await update(0, status="paid")
+        assert error.value.status_code == 409
+        await update(0, status="approved")
+        actual_enqueue = server.enqueue_job
+        monkeypatch.setattr(server, "enqueue_job", AsyncMock(side_effect=RuntimeError("outbox unavailable")))
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await update(1, status="released")
+        assert not objects and await db.payroll.count_documents({"status": "approved"}) == 1
+        monkeypatch.setattr(server, "enqueue_job", actual_enqueue)
+        results = await asyncio.gather(update(1, status="released"), update(1, status="released"), return_exceptions=True)
+        assert sorted(200 if isinstance(r, dict) else r.status_code for r in results) == [200, 409]
+        assert len(objects) == 1 and next(iter(objects.values())).startswith(b"%PDF")
+        assert await db.stored_files.count_documents({}) == 1
+        assert await db.notification_jobs.count_documents({}) == 2
+        guard = {"id": "a", "role": "employee"}
+        period = await server.payroll_stub(record["id"], guard)
+        assert "notes" not in period and "history" not in period
+        filename = period["pay_stub_url"].split("/")[-1]
+        assert await server._can_access_file(guard, "paystubs", filename)
+        assert not await server._can_access_file({"id": "b"}, "paystubs", filename)
+        await update(2, status="paid")
+        with pytest.raises(HTTPException):
+            await update(3, pay_rate=45)
+        assert len(objects) == 1 and await db.notification_jobs.count_documents({}) == 4
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_payroll_window_uses_local_clock_in_and_excludes_next_midnight(replica, monkeypatch):
+    async def scenario(db):
+        for idx, start in enumerate(["2026-03-08T04:59:59", "2026-03-08T05:00:00",
+                                     "2026-03-09T03:59:59", "2026-03-09T04:00:00"]):
+            await db.timeclock.insert_one({"id": str(idx), "user_id": "a", "clock_in": start + "+00:00",
+                "hours_worked": 2, "clock_out": "2026-03-09T07:00:00+00:00"})
+        kwargs = dict(period_start="2026-03-08", period_end="2026-03-08", pay_date="2026-03-09",
+                      time_zone="America/Toronto", hourly_rate=20, overtime_threshold=3, overtime_multiplier=2, tax_rate=0.1)
+        row = await server.calculate_payroll(server.PayrollCalculateIn(**kwargs, user_id="a"), ADMIN)
+        assert row["shifts_count"] == 2 and row["gross"] == 100 and row["net"] == 90
+        assert all(item["date"] == "2026-03-08" for item in row["line_items"])
+        with pytest.raises(HTTPException) as error:
+            await server.calculate_payroll(server.PayrollCalculateIn(**kwargs, user_id="b"), ADMIN)
+        assert error.value.status_code == 422
+    exercise(replica, monkeypatch, scenario)
+
+
 def test_location_scope_and_ping_lifetime(replica, monkeypatch):
     async def scenario(db):
         now = datetime(2026, 12, 10, 16, tzinfo=timezone.utc)

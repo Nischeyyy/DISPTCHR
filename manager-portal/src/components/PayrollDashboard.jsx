@@ -1,3 +1,4 @@
+import { summarizePayroll } from '../domain/payroll.js';
 import { BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { TrendingUp, Clock, DollarSign, AlertTriangle } from 'lucide-react';
 
@@ -11,33 +12,10 @@ const PAID_VIA_LABELS = {
   cash: 'Cash', interac: 'Interac', '': 'Unset',
 };
 
-function calc(e) {
-  const hrs   = e.hours_regular ?? e.hours_worked ?? 0;
-  const rate  = e.pay_rate ?? e.hourly_rate ?? 0;
-  const gross = e.gross ?? e.gross_pay ?? (hrs * rate);
-  const ded   = e.total_deductions ?? (e.deductions || []).reduce((s, d) => s + (d.amount || 0), 0);
-  const net   = e.net ?? (gross - ded);
-  return { hrs, rate, gross, ded, net };
-}
-
-export default function PayrollDashboard({ entries, guardMap, anomalyCount }) {
+export default function PayrollDashboard({ entries: records, guardMap, anomalyCount }) {
+  const entries = records.filter(row => row.status !== 'cancelled');
   if (!entries.length) return null;
-
-  // Stats
-  const totalGross = entries.reduce((s, e) => s + calc(e).gross, 0);
-  const totalNet   = entries.reduce((s, e) => s + calc(e).net, 0);
-  const totalHours = entries.reduce((s, e) => s + (e.hours_regular ?? e.hours_worked ?? 0), 0);
-
-  // Gross by guard (top 10)
-  const byGuardMap = {};
-  entries.forEach(e => {
-    const name = guardMap[e.user_id]?.full_name || e.user_name || 'Unknown';
-    const short = name.split(' ')[0];
-    byGuardMap[short] = (byGuardMap[short] || 0) + calc(e).gross;
-  });
-  const byGuard = Object.entries(byGuardMap)
-    .sort((a, b) => b[1] - a[1]).slice(0, 10)
-    .map(([name, gross]) => ({ name, gross: +gross.toFixed(2) }));
+  const { byGuard, totalGross, totalNet, totalHours } = summarizePayroll(entries, guardMap);
 
   // Paid-via breakdown
   const byViaMap = {};

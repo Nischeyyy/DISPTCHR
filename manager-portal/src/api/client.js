@@ -21,7 +21,12 @@ async function request(method, path, body, formData) {
   if (res.status === 204) return null;
 
   const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || `Error ${res.status}`);
+  if (!res.ok) {
+    const detail = Array.isArray(data.detail)
+      ? data.detail.map(item => [item.loc?.slice(1).join('.'), item.msg].filter(Boolean).join(' — ')).join(', ')
+      : data.detail;
+    throw new Error(detail || `Error ${res.status}`);
+  }
   return data;
 }
 
@@ -94,12 +99,10 @@ export const api = {
   payrollGuards: () => request('GET', '/admin/payroll/guards'),
   createPayroll: (body) => request('POST', '/admin/payroll', body),
   updatePayroll: (id, body) => request('PUT', `/admin/payroll/${id}`, body),
-  bulkUpdatePayroll: (ids, patch) => Promise.all(ids.map(id => request('PUT', `/admin/payroll/${id}`, patch))),
   calculatePayroll: (body) => request('POST', '/admin/payroll/calculate', body),
   parseTimesheet: (formData, params = '') => request('POST', `/admin/payroll/parse-timesheet${params ? `?${params}` : ''}`, null, formData),
   bulkCreatePayroll: (entries) => request('POST', '/admin/payroll/bulk-create', entries),
-  deletePayroll: (id) => request('DELETE', `/admin/payroll/${id}`),
-  bulkDeletePayroll: (ids) => Promise.all(ids.map(id => request('DELETE', `/admin/payroll/${id}`))),
+  deletePayroll: (id, revision) => request('DELETE', `/admin/payroll/${id}?expected_revision=${revision}`),
   payrollStub: (id) => request('GET', `/payroll/${id}/stub`),
   payrollPreferences: () => request('GET', '/admin/preferences/payroll'),
   updatePayrollPreferences: (body) => request('PATCH', '/admin/preferences/payroll', body),

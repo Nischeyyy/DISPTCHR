@@ -110,6 +110,7 @@ async def save_inapp(
     body: str,
     category: str = "general",
     link: Optional[str] = None,
+    *, session=None, required: bool = False,
 ) -> None:
     """Persist in-app notification records for one or more users."""
     if not user_ids:
@@ -129,8 +130,10 @@ async def save_inapp(
         for uid in user_ids
     ]
     try:
-        await db.notifications.insert_many(docs)
+        await db.notifications.insert_many(docs, **({"session": session} if session is not None else {}))
     except Exception as exc:
+        if required or session is not None:
+            raise
         logger.warning("In-app notification save failed: %s", type(exc).__name__)
 
 

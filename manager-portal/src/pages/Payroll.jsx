@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo } from 'react';
 import { api } from '../api/client.js';
+import { calculationBody, canChange, locked, payrollBody, preview, statusOptions, totalHours, summarizePayroll } from '../domain/payroll.js';
 import PageHeader from '../components/PageHeader.jsx';
 import Badge from '../components/Badge.jsx';
 import Modal from '../components/Modal.jsx';
@@ -18,7 +19,9 @@ const PAID_VIA_OPTIONS = [
   { value: 'interac',        label: 'Interac e-Transfer' },
 ];
 
+const CALC = { period_start: '', period_end: '', pay_date: '', hourly_rate: '', overtime_multiplier: '', overtime_threshold: '', tax_percent: '' };
 const EMPTY = {
+  tax_percent: '', overtime_multiplier: '1.5',
   user_id: '', period_start: '', period_end: '', pay_date: '',
   hours_regular: '', hours_overtime: '0', pay_rate: '',
   status: 'submitted', notes: '', deductions: [], paid_via: '',
@@ -33,8 +36,8 @@ export default function Payroll() {
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(EMPTY);
   const [calcModal, setCalcModal] = useState(false);
-  const [calcForm, setCalcForm] = useState({ period_start: '', period_end: '', pay_date: '', hourly_rate: '' });
-  const [calcMode, setCalcMode] = useState('all'); // 'all' | 'single'
+  const [calcForm, setCalcForm] = useState(CALC);
+  const [calcMode, setCalcMode] = useState('single'); // 'all' | 'single'
   const [calcGuardSearch, setCalcGuardSearch] = useState('');
   const [calcGuardId, setCalcGuardId] = useState('');
   const [calcProgress, setCalcProgress] = useState(null); // null | { done, total, errors }
@@ -102,13 +105,31 @@ export default function Payroll() {
   function toggleSelectAll() {
     setSelectedIds(prev => prev.size === displayedEntries.length ? new Set() : new Set(displayedEntries.map(e => e.id)));
   }
-  async function bulkSetStatus(status) {
-    if (!selectedIds.size) return;
+  async function changeSelected(status) {
+    const rows = displayedEntries.filter(entry => selectedIds.has(entry.id));
+    if (rows.length !== selectedIds.size) {
+      alert('Some selected records are hidden. Clear the selection and select visible records.');
+      return;
+    }
+    if (rows.some(entry => status ? !statusOptions(entry).slice(1).includes(status) : entry.status !== 'submitted')) {
+      alert(status ? 'Select entries at a valid stage for this action.' : 'Only submitted entries can be deleted.');
+      return;
+    }
+    if (!window.confirm(`${status ? 'Set status to ' + status.replace('_', ' ') + ' for' : 'Delete'} ${rows.length} entries?`)) return;
     setBulkSaving(true);
+    const failures = [];
     try {
-      await api.bulkUpdatePayroll([...selectedIds], { status });
+      for (const row of rows) {
+        try {
+          if (status) await api.updatePayroll(row.id, { status, expected_revision: row.revision });
+          else await api.deletePayroll(row.id, row.revision);
+        } catch (err) {
+          failures.push(`${row.user?.full_name || row.guard_name_import || row.id} — ${err.message}`);
+        }
+      }
       await load();
       setSelectedIds(new Set());
+      if (failures.length) alert(`${failures.length} unchanged.\n${failures.join('\n')}`);
     } finally { setBulkSaving(false); }
   }
   // ── Link unmatched entry to guard profile ──
@@ -121,23 +142,13 @@ export default function Payroll() {
     if (!linkGuardId || !linkEntry) return;
     setLinkSaving(true);
     try {
-      await api.updatePayroll(linkEntry.id, { user_id: linkGuardId });
+      await api.updatePayroll(linkEntry.id, { expected_revision: linkEntry.revision, user_id: linkGuardId });
       await load();
       setLinkEntry(null);
     } catch (err) { alert(err.message); } finally { setLinkSaving(false); }
   }
 
-  async function bulkDelete() {
-    if (!selectedIds.size) return;
-    const count = selectedIds.size;
-    if (!window.confirm(`Delete ${count} payroll ${count === 1 ? 'entry' : 'entries'}? This cannot be undone.`)) return;
-    setBulkSaving(true);
-    try {
-      await api.bulkDeletePayroll([...selectedIds]);
-      await load();
-      setSelectedIds(new Set());
-    } finally { setBulkSaving(false); }
-  }
+
   function downloadCsv(rows, fileName) {
     if (!rows.length) return;
     const headers = Object.keys(rows[0]);
@@ -210,6 +221,7 @@ export default function Payroll() {
         api.payrollGuards(),
         api.payrollPreferences(),
       ]);
+      setSelectedIds(new Set());
       setEntries(pd.periods || pd.entries || []);
       setGuards(gd.guards || []);
       setFeatures({ ...DEFAULT_FEATURES, ...(preferences.features || {}) });
@@ -239,6 +251,8 @@ export default function Payroll() {
       deductions: e.deductions || [],
       paid_via: e.paid_via || '',
       comments: e.comments || [],
+      tax_percent: Math.round((e.tax_rate ?? 0) * 10000) / 100,
+      overtime_multiplier: e.overtime_multiplier ?? 1.5,
     });
     setEditing(e); setError(''); setNewComment(''); setModal('entry');
   }
@@ -246,13 +260,7 @@ export default function Payroll() {
   async function handleSave(e) {
     e.preventDefault(); setSaving(true); setError('');
     try {
-      const body = {
-        ...form,
-        hours_regular: Number(form.hours_regular),
-        hours_overtime: Number(form.hours_overtime) || 0,
-        pay_rate: Number(form.pay_rate),
-        deductions: form.deductions.map(d => ({ label: d.label, amount: Number(d.amount) || 0 })),
-      };
+      const body = payrollBody(form, editing);
       editing ? await api.updatePayroll(editing.id, body) : await api.createPayroll(body);
       setModal(null); await load();
     } catch (err) { setError(err.message); } finally { setSaving(false); }
@@ -327,32 +335,30 @@ export default function Payroll() {
 
   async function handleCalculate(e) {
     e.preventDefault(); setSaving(true); setError(''); setCalcProgress(null);
-    const base = {
-      period_start: calcForm.period_start,
-      period_end: calcForm.period_end,
-      pay_date: calcForm.pay_date || calcForm.period_end,
-      hourly_rate: Number(calcForm.hourly_rate) || 25,
-    };
     try {
+      const base = calculationBody(calcForm);
       if (calcMode === 'single') {
-        if (!calcGuardId) { setError('Please select a guard.'); setSaving(false); return; }
+        if (!calcGuardId) throw new Error('Please select a guard.');
         await api.calculatePayroll({ ...base, user_id: calcGuardId });
-        setCalcModal(false); await load();
       } else {
-        // All guards — iterate sequentially
-        const targetGuards = guards;
-        let done = 0, errors = 0;
-        setCalcProgress({ done: 0, total: targetGuards.length, errors: 0 });
-        for (const g of targetGuards) {
+        if (!guards.length) throw new Error('No guards available.');
+        if (!window.confirm(`Use the same rate and withholding for ${guards.length} guards?`)) return;
+        const failures = [];
+        let done = 0;
+        for (const guard of guards) {
           try {
-            await api.calculatePayroll({ ...base, user_id: g.id });
-          } catch (_) { errors++; }
-          done++;
-          setCalcProgress({ done, total: targetGuards.length, errors });
+            await api.calculatePayroll({ ...base, user_id: guard.id });
+          } catch (err) { failures.push(`${guard.full_name} — ${err.message}`); }
+          setCalcProgress({ done: ++done, total: guards.length, errors: failures.length });
         }
-        setCalcModal(false);
-        await load();
+        if (failures.length) {
+          await load();
+          setError(`${done - failures.length} saved. ${failures.length} failed.\n${failures.join('\n')}`);
+          return;
+        }
       }
+      setCalcModal(false);
+      await load();
     } catch (err) { setError(err.message); } finally { setSaving(false); setCalcProgress(null); }
   }
 
@@ -363,14 +369,14 @@ export default function Payroll() {
   // ── Anomaly detection ──
   const anomalyIds = useMemo(() => {
     const guardGross = {};
-    entries.forEach(e => {
+    entries.filter(row => row.status !== 'cancelled').forEach(e => {
       const gross = e.gross ?? e.gross_pay ?? ((e.hours_regular ?? 0) * (e.pay_rate ?? 0));
       if (!guardGross[e.user_id]) guardGross[e.user_id] = [];
       guardGross[e.user_id].push(gross);
     });
     const bad = new Set();
-    entries.forEach(e => {
-      const hrs  = e.hours_regular ?? e.hours_worked ?? 0;
+    entries.filter(row => row.status !== 'cancelled').forEach(e => {
+      const hrs  = totalHours(e);
       const rate = e.pay_rate ?? e.hourly_rate ?? 0;
       const gross = e.gross ?? e.gross_pay ?? (hrs * rate);
       const list = guardGross[e.user_id] || [];
@@ -383,7 +389,7 @@ export default function Payroll() {
   // ── Overlap detection ──
   const overlapIds = useMemo(() => {
     const byGuard = {};
-    entries.forEach(e => { (byGuard[e.user_id] = byGuard[e.user_id] || []).push(e); });
+    entries.filter(row => row.status !== 'cancelled').forEach(e => { (byGuard[e.user_id] = byGuard[e.user_id] || []).push(e); });
     const bad = new Set();
     Object.values(byGuard).forEach(list => {
       for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
@@ -425,7 +431,7 @@ export default function Payroll() {
       switch (sortKey) {
         case 'guard':      av = guardMap[a.user_id]?.full_name || ''; bv = guardMap[b.user_id]?.full_name || ''; break;
         case 'period_start': av = a.period_start || ''; bv = b.period_start || ''; break;
-        case 'hours':      av = a.hours_regular ?? a.hours_worked ?? 0; bv = b.hours_regular ?? b.hours_worked ?? 0; break;
+        case 'hours':      av = totalHours(a); bv = totalHours(b); break;
         case 'rate':       av = a.pay_rate ?? a.hourly_rate ?? 0; bv = b.pay_rate ?? b.hourly_rate ?? 0; break;
         case 'gross': {
           const ag = a.gross ?? a.gross_pay ?? ((a.hours_regular ?? 0) * (a.pay_rate ?? 0));
@@ -446,7 +452,7 @@ export default function Payroll() {
       return sortDir === 'asc' ? av - bv : bv - av;
     });
 
-  const totalGross = displayedEntries.reduce((sum, e) => sum + (e.gross ?? e.gross_pay ?? (e.hours_regular || e.hours_worked || 0) * (e.pay_rate || e.hourly_rate || 0)), 0);
+  const { totalGross } = summarizePayroll(displayedEntries, guardMap);
 
   // ── Export helpers ──
   function buildExportRows() {
@@ -464,6 +470,7 @@ export default function Payroll() {
         'OT Hours':   +(e.hours_overtime ?? 0).toFixed(2),
         'Rate ($/hr)': +rate.toFixed(2),
         'Gross ($)':   +gross.toFixed(2),
+        'Withholding ($)': +(e.tax_withheld ?? Math.max(0, gross - net - ded)).toFixed(2),
         'Deductions ($)': +ded.toFixed(2),
         'Net Pay ($)':    +net.toFixed(2),
         'Paid Via': PAID_VIA_OPTIONS.find(o=>o.value===e.paid_via)?.label || '—',
@@ -535,7 +542,7 @@ export default function Payroll() {
           </button>
 
           {/* Calculate */}
-          <button onClick={() => { setCalcForm({ period_start: '', period_end: '', pay_date: '', hourly_rate: '' }); setError(''); setCalcModal(true); }}
+          <button onClick={() => { setCalcForm(CALC); setError(''); setCalcModal(true); }}
             className="flex items-center gap-1.5 px-3 py-2 text-sm text-gray-600 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors">
             <Calculator size={14} className="text-gray-400" /> Calculate
           </button>
@@ -568,7 +575,7 @@ export default function Payroll() {
 
       {/* ── Status tabs ── */}
       <div className="flex gap-1 mb-5 border-b border-gray-100 pb-0">
-        {['', 'submitted', 'under_review', 'approved', 'released', 'paid'].map(s => {
+        {['', 'submitted', 'under_review', 'approved', 'released', 'paid', 'cancelled'].map(s => {
           const label = s ? s.replace('_', ' ').charAt(0).toUpperCase() + s.replace('_', ' ').slice(1) : 'All';
           return (
             <button key={s} onClick={() => setFilterStatus(s)}
@@ -731,7 +738,7 @@ export default function Payroll() {
 
       {/* ── Dashboard (feature) ── */}
       {features.dashboard && !loading && entries.length > 0 && (
-        <PayrollDashboard entries={entries} guardMap={guardMap} anomalyCount={anomalyIds.size} />
+        <PayrollDashboard entries={displayedEntries} guardMap={guardMap} anomalyCount={displayedEntries.filter(e => anomalyIds.has(e.id)).length} />
       )}
 
       {/* ── Unlinked guard warning banner ── */}
@@ -797,10 +804,11 @@ export default function Payroll() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {displayedEntries.map(e => {
-                    const hrs = e.hours_regular ?? e.hours_worked ?? 0;
+                    const hrs = totalHours(e);
                     const rate = e.pay_rate ?? e.hourly_rate ?? 0;
                     const gross = e.gross ?? e.gross_pay ?? (hrs * rate);
-                    const totalDed = e.total_deductions ?? (e.deductions || []).reduce((s, d) => s + (d.amount || 0), 0);
+                    const totalDed = e.net != null ? gross - e.net :
+                      (e.total_deductions ?? (e.deductions || []).reduce((s, d) => s + (d.amount || 0), 0)) + (e.tax_withheld || 0);
                     const net = e.net ?? (gross - totalDed);
                     const paidViaLabel = PAID_VIA_OPTIONS.find(o => o.value === e.paid_via)?.label || '—';
                     const isAnomaly  = features.anomaly  && anomalyIds.has(e.id);
@@ -855,14 +863,14 @@ export default function Payroll() {
                                 <Link2 size={15} />
                               </button>
                             )}
-                            {features.paystub && e.pay_stub_url && (
+                            {features.paystub && ['released', 'paid'].includes(e.status) && e.pay_stub_url && (
                               <a href={e.pay_stub_url} target="_blank" rel="noreferrer"
                                 title="Download pay stub"
                                 className="text-gray-400 hover:text-blue-600 p-1.5 rounded transition-colors">
                                 <FileText size={15} />
                               </a>
                             )}
-                            <button onClick={() => openEdit(e)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={16} /></button>
+                            {canChange(e) && <button title="Edit payroll" onClick={() => openEdit(e)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={16} /></button>}
                           </div>
                         </td>
                       </tr>
@@ -880,15 +888,16 @@ export default function Payroll() {
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 bg-gray-900 text-white px-5 py-3 rounded-2xl shadow-2xl border border-white/10">
           <span className="text-sm font-semibold">{selectedIds.size} selected</span>
           <div className="w-px h-5 bg-white/20" />
-          <button disabled={bulkSaving} onClick={() => bulkSetStatus('approved')}
+          <button disabled={bulkSaving} onClick={() => changeSelected('approved')}
             className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 transition-colors disabled:opacity-50">
             <CheckCircle2 size={14} /> Approve
           </button>
-          <button disabled={bulkSaving} onClick={() => bulkSetStatus('paid')}
+          <button disabled={bulkSaving} onClick={() => changeSelected('released')} className="btn-secondary text-gray-800">Release</button>
+          <button disabled={bulkSaving} onClick={() => changeSelected('paid')}
             className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-lg bg-green-600 hover:bg-green-700 transition-colors disabled:opacity-50">
             <DollarSign size={14} /> Mark Paid
           </button>
-          <button disabled={bulkSaving} onClick={() => bulkSetStatus('under_review')}
+          <button disabled={bulkSaving} onClick={() => changeSelected('under_review')}
             className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 transition-colors disabled:opacity-50">
             Under Review
           </button>
@@ -897,7 +906,7 @@ export default function Payroll() {
             <Download size={14} /> Export
           </button>
           <div className="w-px h-5 bg-white/20" />
-          <button disabled={bulkSaving} onClick={bulkDelete}
+          <button disabled={bulkSaving} onClick={() => changeSelected(null)}
             className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 transition-colors disabled:opacity-50">
             <Trash2 size={14} /> Delete
           </button>
@@ -956,13 +965,14 @@ export default function Payroll() {
 
       {modal === 'entry' && (
         <Modal title={editing ? 'Edit Payroll Entry' : 'Add Payroll Entry'} onClose={() => setModal(null)} size="lg">
-          <form onSubmit={handleSave} className="space-y-5">
+          <form aria-label="Payroll entry" onSubmit={handleSave} className="space-y-5">
             {error && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
 
+            <fieldset disabled={Boolean(locked(editing))} className="space-y-4">
             {/* Guard */}
             <div>
               <label className="label">Guard</label>
-              <select className="input" value={form.user_id} onChange={f('user_id')} required>
+              <select className="input" disabled={Boolean(editing?.line_items?.length)} aria-label="Guard" value={form.user_id} onChange={f('user_id')} required>
                 <option value="">— Select guard —</option>
                 {guards.map(g => <option key={g.id} value={g.id}>{g.full_name}</option>)}
               </select>
@@ -970,18 +980,22 @@ export default function Payroll() {
 
             {/* Period */}
             <div className="grid grid-cols-3 gap-3">
-              <div><label className="label">Period Start</label><input type="date" className="input" value={form.period_start} onChange={f('period_start')} required /></div>
-              <div><label className="label">Period End</label><input type="date" className="input" value={form.period_end} onChange={f('period_end')} required /></div>
-              <div><label className="label">Pay Date</label><input type="date" className="input" value={form.pay_date} onChange={f('pay_date')} /></div>
+              <div><label className="label">Period Start</label><input type="date" className="input" disabled={Boolean(editing?.line_items?.length)} aria-label="Period Start" value={form.period_start} onChange={f('period_start')} required /></div>
+              <div><label className="label">Period End</label><input type="date" className="input" disabled={Boolean(editing?.line_items?.length)} aria-label="Period End" value={form.period_end} onChange={f('period_end')} required /></div>
+              <div><label className="label">Pay Date</label><input type="date" className="input" aria-label="Pay Date" value={form.pay_date} onChange={f('pay_date')} /></div>
             </div>
 
             {/* Hours & Rate */}
             <div className="grid grid-cols-3 gap-3">
-              <div><label className="label">Hours Worked</label><input type="number" step="0.1" min="0" className="input" value={form.hours_regular} onChange={f('hours_regular')} required /></div>
-              <div><label className="label">Overtime Hours</label><input type="number" step="0.1" min="0" className="input" value={form.hours_overtime} onChange={f('hours_overtime')} /></div>
-              <div><label className="label">Hourly Rate ($)</label><input type="number" step="0.01" min="0" className="input" value={form.pay_rate} onChange={f('pay_rate')} required /></div>
+              <div><label className="label">Hours Worked</label><input type="number" step="0.01" min="0" className="input" aria-label="Hours Worked" value={form.hours_regular} onChange={f('hours_regular')} required /></div>
+              <div><label className="label">Overtime Hours</label><input type="number" step="0.01" min="0" className="input" aria-label="Overtime Hours" value={form.hours_overtime} onChange={f('hours_overtime')} /></div>
+              <div><label className="label">Hourly Rate ($)</label><input type="number" step="0.01" min="0.01" max="1000" className="input" aria-label="Hourly Rate" value={form.pay_rate} onChange={f('pay_rate')} required /></div>
             </div>
 
+            <div className="grid grid-cols-2 gap-3">
+              <label><span className="label">Withholding (%)</span><input type="number" min="0" max="100" step="0.01" required className="input" value={form.tax_percent} onChange={f('tax_percent')} /></label>
+              <label><span className="label">Overtime multiplier</span><input type="number" min="1" max="10" step="0.01" required className="input" value={form.overtime_multiplier} onChange={f('overtime_multiplier')} /></label>
+            </div>
             {/* Deductions */}
             <div>
               <div className="flex items-center justify-between mb-2">
@@ -1017,6 +1031,8 @@ export default function Payroll() {
               </div>
             </div>
 
+            </fieldset>
+            {editing?.status === 'approved' && <p className="text-sm">Save as Under Review to unlock the amounts for correction.</p>}
             {/* Paid via & Status */}
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -1027,8 +1043,8 @@ export default function Payroll() {
               </div>
               <div>
                 <label className="label">Status</label>
-                <select className="input" value={form.status} onChange={f('status')}>
-                  {['submitted','under_review','approved','released','paid','cancelled'].map(s => (
+                <select aria-label="Payroll status" className="input" value={form.status} onChange={f('status')}>
+                  {statusOptions(editing).map(s => (
                     <option key={s} value={s}>{s.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())}</option>
                   ))}
                 </select>
@@ -1036,7 +1052,7 @@ export default function Payroll() {
             </div>
 
             {/* Notes */}
-            <div><label className="label">Notes</label><textarea className="input resize-none" rows={2} value={form.notes} onChange={f('notes')} /></div>
+            <div><label className="label">Notes</label><textarea disabled={locked(editing)} className="input resize-none" rows={2} value={form.notes} onChange={f('notes')} /></div>
 
             {/* Audit trail comments (feature) */}
             {features.comments && (
@@ -1086,16 +1102,14 @@ export default function Payroll() {
             {form.hours_regular && form.pay_rate && (
               <div className="bg-gray-50 border border-gray-200 rounded-xl overflow-hidden">
                 {(() => {
-                  const gross = Number(form.hours_regular) * Number(form.pay_rate)
-                    + (Number(form.hours_overtime) || 0) * Number(form.pay_rate) * 1.5;
-                  const totalDed = form.deductions.reduce((s, d) => s + (Number(d.amount) || 0), 0);
-                  const net = gross - totalDed;
+                  const { gross, tax, totalDed, net } = preview(form);
                   return (
                     <div className="divide-y divide-gray-200">
                       <div className="flex items-center justify-between px-4 py-2.5">
                         <span className="text-gray-500 text-xs font-semibold uppercase tracking-wider">Gross Pay</span>
                         <span className="text-gray-700 font-semibold">${gross.toFixed(2)}</span>
                       </div>
+                      {tax > 0 && <div className="flex justify-between px-4 py-2.5 text-sm"><span>Withholding</span><span>−${tax.toFixed(2)}</span></div>}
                       {totalDed > 0 && (
                         <div className="flex items-center justify-between px-4 py-2.5">
                           <span className="text-gray-500 text-xs font-semibold uppercase tracking-wider">Total Deductions</span>
@@ -1388,7 +1402,7 @@ export default function Payroll() {
         return (
           <Modal title="Calculate Payroll" onClose={() => setCalcModal(false)}>
             <form onSubmit={handleCalculate} className="space-y-4">
-              {error && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
+              {error && <p role="alert" className="whitespace-pre-line text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
 
               {/* Mode toggle */}
               <div>
@@ -1463,6 +1477,13 @@ export default function Payroll() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <label><span className="label">Withholding (%)</span><input className="input" type="number" min="0" max="100" step="0.01" required value={calcForm.tax_percent} onChange={fc('tax_percent')} /></label>
+                <label><span className="label">Overtime after (hours per period)</span><input className="input" type="number" min="0" max="1000" step="0.01" required value={calcForm.overtime_threshold} onChange={fc('overtime_threshold')} /></label>
+                <label><span className="label">Overtime multiplier</span><input className="input" type="number" min="1" max="10" step="0.01" required value={calcForm.overtime_multiplier} onChange={fc('overtime_multiplier')} /></label>
+              </div>
+              <p className="text-xs text-gray-600">Includes completed shifts by clock-in date in {Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'}. Enter your approved rates for the full period.</p>
+
               {/* Progress bar when running all-guards */}
               {calcProgress && (
                 <div className="bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 space-y-2">
@@ -1475,7 +1496,7 @@ export default function Payroll() {
                       style={{ width: `${(calcProgress.done / calcProgress.total) * 100}%` }} />
                   </div>
                   {calcProgress.errors > 0 && (
-                    <p className="text-xs text-amber-600">{calcProgress.errors} guard{calcProgress.errors !== 1 ? 's' : ''} skipped (no timeclock data)</p>
+                    <p className="text-xs text-amber-600">{calcProgress.errors} guard{calcProgress.errors !== 1 ? 's' : ''} could not be calculated</p>
                   )}
                 </div>
               )}
@@ -1509,8 +1530,8 @@ export default function Payroll() {
         const hrs  = de.hours_regular ?? de.hours_worked ?? 0;
         const otHrs = de.hours_overtime ?? 0;
         const rate = de.pay_rate ?? de.hourly_rate ?? 0;
-        const regGross = hrs * rate;
-        const otGross  = otHrs * rate * 1.5;
+        const regGross = de.regular_pay ?? hrs * rate;
+        const otGross  = de.overtime_pay ?? otHrs * rate * (de.overtime_multiplier ?? 1.5);
         const gross = de.gross ?? de.gross_pay ?? (regGross + otGross);
         const deductions = de.deductions || [];
         const totalDed = de.total_deductions ?? deductions.reduce((s, d) => s + (d.amount || 0), 0);
@@ -1596,7 +1617,7 @@ export default function Payroll() {
                             </span>
                           </div>
                           <span className="text-xs text-gray-400 font-mono">
-                            ~{(hrs / de.shift_dates.length).toFixed(1)}h
+
                           </span>
                         </div>
                       ))}
@@ -1634,7 +1655,7 @@ export default function Payroll() {
                       <div className="flex items-center justify-between px-4 py-3 border-b border-gray-50">
                         <span className="text-gray-600">Overtime hours</span>
                         <div className="text-right">
-                          <span className="text-gray-400 text-xs mr-2">{otHrs.toFixed(1)}h × ${(rate * 1.5).toFixed(2)}/hr</span>
+                          <span className="text-gray-400 text-xs mr-2">{otHrs.toFixed(1)}h × ${(rate * (de.overtime_multiplier ?? 1.5)).toFixed(2)}/hr</span>
                           <span className="text-gray-900 font-medium">${otGross.toFixed(2)}</span>
                         </div>
                       </div>
@@ -1661,6 +1682,7 @@ export default function Payroll() {
                         <span className="text-gray-300 text-xs">—</span>
                       </div>
                     )}
+                    {(de.tax_withheld ?? 0) > 0 && <div className="flex justify-between px-4 py-3"><span>Withholding</span><span>−${de.tax_withheld.toFixed(2)}</span></div>}
                     {/* Net */}
                     <div className="flex items-center justify-between px-4 py-3.5 bg-gray-900">
                       <span className="text-white font-semibold">Net pay</span>
@@ -1680,10 +1702,10 @@ export default function Payroll() {
 
               {/* Footer actions */}
               <div className="px-6 py-4 border-t border-gray-100 flex items-center gap-3">
-                <button onClick={() => { setDetailEntry(null); openEdit(de); }}
+                {canChange(de) && <button onClick={() => { setDetailEntry(null); openEdit(de); }}
                   className="flex-1 flex items-center justify-center gap-2 btn-secondary text-sm">
                   <Edit2 size={14} /> Edit entry
-                </button>
+                </button>}
                 {isUnlinked && (
                   <button onClick={() => { setDetailEntry(null); openLink(de); }}
                     className="flex-1 flex items-center justify-center gap-2 text-sm px-4 py-2 rounded-lg border border-orange-200 text-orange-700 bg-orange-50 hover:bg-orange-100 transition-colors font-medium">

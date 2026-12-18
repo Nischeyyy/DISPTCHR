@@ -11,6 +11,8 @@ import { api, getProtectedFileUrl } from "@/src/api/client";
 import { formatCurrency } from "@/src/utils/format";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
+import { payDate, payDeductions } from "@/src/utils/payroll";
+
 const STAGES = [
   { id: "submitted", label: "Submitted" },
   { id: "under_review", label: "Under Review" },
@@ -61,8 +63,7 @@ export default function Payroll() {
     try {
       await Linking.openURL(await getProtectedFileUrl(path));
     } catch {
-      // The in-app detail remains available even when the operating system
-      // cannot open an external PDF viewer.
+      Alert.alert("PDF unavailable", "The file could not be opened. Refresh the payroll page and try again.");
     }
   };
 
@@ -96,11 +97,9 @@ export default function Payroll() {
       >
         {current && (
           <View testID="current-period" style={styles.currentSection}>
-            <Text style={styles.groupLabel}>Next Payday</Text>
+            <Text style={styles.groupLabel}>Pay date · {current.status.replace("_", " ")}</Text>
             <Text style={styles.payDate}>
-              {new Date(current.pay_date).toLocaleDateString("en-US", {
-                weekday: "long", month: "long", day: "numeric",
-              })}
+              {payDate(current.pay_date, true)}
             </Text>
 
             <View style={styles.metricsRow}>
@@ -176,8 +175,8 @@ export default function Payroll() {
             >
               <View style={{ flex: 1 }}>
                 <Text style={styles.periodDates}>
-                  {new Date(p.period_start).toLocaleDateString()} –{" "}
-                  {new Date(p.period_end).toLocaleDateString()}
+                  {payDate(p.period_start)} –{" "}
+                  {payDate(p.period_end)}
                 </Text>
                 <Text style={styles.periodHours}>
                   {((p.hours_regular ?? 0) + (p.hours_overtime ?? 0)).toFixed(1)}h ·{" "}
@@ -203,7 +202,7 @@ export default function Payroll() {
         {stubPeriod && (
           <SafeAreaView style={styles.safe} edges={["top"]}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Pay Stub</Text>
+              <Text style={styles.modalTitle}>{["released", "paid"].includes(stubPeriod.status) ? "Pay Stub" : "Pay Preview"}</Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 18 }}>
                 {stubPeriod.pay_stub_url && (
                   <Pressable
@@ -228,8 +227,8 @@ export default function Payroll() {
                 <View style={styles.stubHeader}>
                   <Text style={styles.stubCompany}>disptchr</Text>
                   <Text style={styles.stubPeriod}>
-                    Period: {new Date(stubPeriod.period_start).toLocaleDateString()} –{" "}
-                    {new Date(stubPeriod.period_end).toLocaleDateString()}
+                    Period: {payDate(stubPeriod.period_start)} –{" "}
+                    {payDate(stubPeriod.period_end)}
                   </Text>
                   {stubPeriod.employee_number && (
                     <Text style={styles.stubEmpNum}>Employee #{stubPeriod.employee_number}</Text>
@@ -241,13 +240,13 @@ export default function Payroll() {
                 <View style={styles.stubSection}>
                   <StubRow
                     label={`Regular (${(stubPeriod.hours_regular ?? 0).toFixed(1)}h @ ${formatCurrency(stubPeriod.hourly_rate ?? 0)}/hr)`}
-                    value={formatCurrency((stubPeriod.hours_regular ?? 0) * (stubPeriod.hourly_rate ?? 0))}
+                    value={formatCurrency(stubPeriod.regular_pay ?? (stubPeriod.hours_regular ?? 0) * (stubPeriod.hourly_rate ?? 0))}
                   />
                   {(stubPeriod.hours_overtime ?? 0) > 0 && (
                     <StubRow
                       label={`Overtime (${(stubPeriod.hours_overtime ?? 0).toFixed(1)}h @ ${stubPeriod.overtime_multiplier ?? 1.5}x)`}
                       value={formatCurrency(
-                        (stubPeriod.hours_overtime ?? 0) *
+                        stubPeriod.overtime_pay ?? (stubPeriod.hours_overtime ?? 0) *
                         (stubPeriod.hourly_rate ?? 0) *
                         (stubPeriod.overtime_multiplier ?? 1.5)
                       )}
@@ -260,11 +259,12 @@ export default function Payroll() {
                 {/* Deductions */}
                 <Text style={styles.groupLabel}>Deductions</Text>
                 <View style={styles.stubSection}>
-                  <StubRow
-                    label={`Income Tax (${Math.round((stubPeriod.tax_rate ?? 0.28) * 100)}%)`}
-                    value={`−${formatCurrency((stubPeriod.gross ?? 0) - (stubPeriod.net ?? 0))}`}
-                    last
-                  />
+                  {payDeductions(stubPeriod).length === 0
+                    ? <StubRow label="No deductions" value={formatCurrency(0)} last />
+                    : payDeductions(stubPeriod).map((row, index, rows) => (
+                      <StubRow key={index} label={row.label} value={`−${formatCurrency(row.amount)}`}
+                        last={index === rows.length - 1} />
+                    ))}
                 </View>
 
                 {/* Net Pay */}
@@ -294,9 +294,7 @@ export default function Payroll() {
 
                 <Text style={styles.stubFooter}>
                   Pay Date:{" "}
-                  {new Date(stubPeriod.pay_date).toLocaleDateString("en-US", {
-                    weekday: "long", month: "long", day: "numeric",
-                  })}
+                  {payDate(stubPeriod.pay_date, true)}
                 </Text>
               </ScrollView>
             )}

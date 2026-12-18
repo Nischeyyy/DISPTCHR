@@ -31,6 +31,9 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from scheduling import ScheduleStore, parse_datetime_utc, validate_shift_interval
+from payroll_records import (
+    FINAL, GUARD_FIELDS, check_transition, guard_period, pay_amounts, payroll_window, revision_filter,
+)
 from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field
@@ -803,10 +806,11 @@ class PayrollCalculateIn(BaseModel):
     period_start: str = Field(min_length=10, max_length=50)
     period_end: str = Field(min_length=10, max_length=50)
     pay_date: str = Field(min_length=10, max_length=50)
-    hourly_rate: float = Field(gt=0, le=1000)
-    overtime_threshold: float = Field(default=40.0, ge=0, le=1000)
-    overtime_multiplier: float = Field(default=1.5, ge=1, le=10)
-    tax_rate: float = Field(default=0.28, ge=0, le=1)
+    hourly_rate: float = Field(gt=0, le=1000, multiple_of=0.01)
+    overtime_threshold: float = Field(ge=0, le=1000, multiple_of=0.01)
+    overtime_multiplier: float = Field(ge=1, le=10, multiple_of=0.01)
+    tax_rate: float = Field(ge=0, le=1)
+    time_zone: str = Field(min_length=1, max_length=100)
 
 
 class WalletDocIn(BaseModel):
@@ -1650,7 +1654,7 @@ async def _can_access_file(user: dict, category: str, filename: str) -> bool:
     })
     if category == "paystubs":
         return bool(await db.payroll.find_one({
-            "user_id": user["id"],
+            "user_id": user["id"], "status": {"$in": list(FINAL)},
             "pay_stub_url": {"$in": [canonical, legacy]},
         }))
     if stored and stored.get("owner_id") == user["id"]:
@@ -1766,9 +1770,9 @@ async def dashboard(request: Request, user=Depends(get_current_user), time_zone:
     })
 
     # Latest payroll status
-    latest_payroll = await db.payroll.find_one(
-        {"user_id": uid}, {"_id": 0}, sort=[("period_end", -1)]
-    )
+    latest_payroll = guard_period(await db.payroll.find_one(
+        {"user_id": uid, "status": {"$ne": "cancelled"}}, GUARD_FIELDS, sort=[("period_end", -1)]
+    ))
 
     # Licence expiry
     licence_days_remaining = None
@@ -2391,8 +2395,9 @@ async def get_incident_photo(inc_id: str, photo_id: str, user=Depends(get_curren
 @api.get("/payroll")
 async def payroll(user=Depends(get_current_user)):
     periods = await db.payroll.find(
-        {"user_id": user["id"], "status": {"$ne": "cancelled"}}, {"_id": 0}
-    ).sort("period_end", -1).to_list(20)
+        {"user_id": user["id"], "status": {"$ne": "cancelled"}}, GUARD_FIELDS
+    ).sort("period_end", -1).to_list(None)
+    periods = [guard_period(period) for period in periods]
     current = periods[0] if periods else None
     total_hours = sum(p.get("hours_regular", 0) + p.get("hours_overtime", 0) for p in periods)
     total_gross = sum(p.get("gross", 0) for p in periods)
@@ -3330,7 +3335,7 @@ class AdminUpdateIncidentIn(BaseModel):
 
 class DeductionItem(BaseModel):
     label: str = Field(min_length=1, max_length=200)
-    amount: float = Field(ge=0, le=1_000_000)
+    amount: float = Field(ge=0, le=1_000_000, multiple_of=0.01)
 
 
 class PayrollCommentIn(BaseModel):
@@ -3347,9 +3352,11 @@ class AdminCreatePayrollIn(BaseModel):
     hours_regular: Optional[float] = Field(default=None, ge=0, le=1000)
     hours_worked: Optional[float] = Field(default=None, ge=0, le=1000)
     hours_overtime: float = Field(default=0.0, ge=0, le=1000)
-    pay_rate: Optional[float] = Field(default=None, gt=0, le=1000)
-    hourly_rate: Optional[float] = Field(default=None, gt=0, le=1000)
-    status: Literal["submitted", "under_review", "approved", "released", "paid", "cancelled"] = "submitted"
+    pay_rate: Optional[float] = Field(default=None, gt=0, le=1000, multiple_of=0.01)
+    hourly_rate: Optional[float] = Field(default=None, gt=0, le=1000, multiple_of=0.01)
+    status: Literal["submitted", "under_review"] = "submitted"
+    tax_rate: float = Field(default=0, ge=0, le=1)
+    overtime_multiplier: float = Field(default=1.5, ge=1, le=10, multiple_of=0.01)
     notes: Optional[str] = Field(default=None, max_length=5000)
     deductions: List[DeductionItem] = Field(default_factory=list, max_length=100)
     paid_via: Optional[Literal["cash", "cheque", "direct_deposit", "interac"]] = None
@@ -3357,6 +3364,9 @@ class AdminCreatePayrollIn(BaseModel):
 
 
 class AdminUpdatePayrollIn(BaseModel):
+    expected_revision: int = Field(ge=0)
+    tax_rate: Optional[float] = Field(default=None, ge=0, le=1)
+    overtime_multiplier: Optional[float] = Field(default=None, ge=1, le=10, multiple_of=0.01)
     status: Optional[Literal["submitted", "under_review", "approved", "released", "paid", "cancelled"]] = None
     user_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
     period_start: Optional[str] = Field(default=None, min_length=10, max_length=50)
@@ -3364,8 +3374,8 @@ class AdminUpdatePayrollIn(BaseModel):
     hours_regular: Optional[float] = Field(default=None, ge=0, le=1000)
     hours_worked: Optional[float] = Field(default=None, ge=0, le=1000)
     hours_overtime: Optional[float] = Field(default=None, ge=0, le=1000)
-    pay_rate: Optional[float] = Field(default=None, gt=0, le=1000)
-    hourly_rate: Optional[float] = Field(default=None, gt=0, le=1000)
+    pay_rate: Optional[float] = Field(default=None, gt=0, le=1000, multiple_of=0.01)
+    hourly_rate: Optional[float] = Field(default=None, gt=0, le=1000, multiple_of=0.01)
     pay_date: Optional[str] = Field(default=None, min_length=10, max_length=50)
     notes: Optional[str] = Field(default=None, max_length=5000)
     deductions: Optional[List[DeductionItem]] = Field(default=None, max_length=100)
@@ -3932,11 +3942,14 @@ async def admin_list_payroll(
     q: dict = {}
     if user_id: q["user_id"] = user_id
     if payroll_status: q["status"] = payroll_status
-    periods = await db.payroll.find(q, {"_id": 0}).sort("period_end", -1).to_list(500)
+    periods = await db.payroll.find(q, {"_id": 0}).sort("period_end", -1).to_list(None)
     if periods:
         uids = list({p["user_id"] for p in periods})
-        um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(500)}
-        for p in periods: p["user"] = um.get(p["user_id"])
+        fields = {"_id": 0, "id": 1, "full_name": 1, "employee_number": 1, "licence_number": 1}
+        um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, fields).to_list(None)}
+        for p in periods:
+            p["user"] = um.get(p["user_id"])
+            p.setdefault("revision", 0)
     return {"periods": periods}
 
 
@@ -3946,7 +3959,7 @@ async def admin_payroll_guards(admin=Depends(require_admin)):
         {"role": "employee"},
         {"_id": 0, "id": 1, "full_name": 1, "email": 1, "employee_number": 1,
          "licence_number": 1, "licence_expiry": 1, "hourly_rate": 1},
-    ).sort("full_name", 1).to_list(500)
+    ).sort("full_name", 1).to_list(None)
     return {"guards": guards}
 
 
@@ -3961,26 +3974,21 @@ async def admin_create_payroll(body: AdminCreatePayrollIn, admin=Depends(require
         raise HTTPException(422, "Pay rate is required")
     period_key = payroll_period_key(body.user_id, body.period_start, body.period_end)
     existing = await db.payroll.find_one({
+        "status": {"$ne": "cancelled"},
         "user_id": body.user_id,
         "period_start": {"$regex": f"^{re.escape(body.period_start[:10])}"},
         "period_end": {"$regex": f"^{re.escape(body.period_end[:10])}"},
     }, {"_id": 1})
     if existing:
         raise HTTPException(409, "A payroll record already exists for this guard and period")
-    gross = round(hours_reg * rate + body.hours_overtime * rate * 1.5, 2)
-    total_deductions = round(sum(d.amount for d in body.deductions), 2)
-    net = round(gross - total_deductions, 2)
-    if net < 0:
-        raise HTTPException(422, "Payroll deductions cannot exceed gross pay")
+    deductions = [d.model_dump() for d in body.deductions]
     record = {
-        "id": str(uuid.uuid4()), "user_id": body.user_id, "period_key": period_key,
+        "id": str(uuid.uuid4()), "user_id": body.user_id, "period_key": period_key, "revision": 0,
         "period_start": body.period_start, "period_end": body.period_end,
         "pay_date": body.pay_date or body.period_end,
         "hours_regular": hours_reg, "hours_overtime": body.hours_overtime,
-        "pay_rate": rate, "gross": gross,
-        "deductions": [d.model_dump() for d in body.deductions],
-        "total_deductions": total_deductions,
-        "net": net,
+        "deductions": deductions,
+        **pay_amounts(hours_reg, body.hours_overtime, rate, body.overtime_multiplier, body.tax_rate, deductions),
         "status": body.status, "notes": body.notes or "",
         "paid_via": body.paid_via,
         "comments": [
@@ -4147,7 +4155,7 @@ class BulkPayrollEntryIn(BaseModel):
     period_end: str = Field(min_length=10, max_length=50)
     pay_date: Optional[str] = Field(default=None, min_length=10, max_length=50)
     hours_regular: float = Field(ge=0, le=1000)
-    pay_rate: float = Field(gt=0, le=1000)
+    pay_rate: float = Field(gt=0, le=1000, multiple_of=0.01)
     notes: Optional[str] = Field(default="", max_length=5000)
     shift_count: Optional[int] = Field(default=None, ge=0, le=10_000)
     shift_dates: Optional[List[str]] = Field(default=None, max_length=1000)
@@ -4176,11 +4184,12 @@ async def bulk_create_payroll(entries: List[BulkPayrollEntryIn], admin=Depends(r
             raise HTTPException(409, "The import contains duplicate guard payroll periods")
         batch_keys.add(period_key)
         legacy_queries.append({
+            "status": {"$ne": "cancelled"},
             "user_id": payroll_user_id,
             "period_start": {"$regex": f"^{re.escape(e.period_start[:10])}"},
             "period_end": {"$regex": f"^{re.escape(e.period_end[:10])}"},
         })
-        gross = round(e.hours_regular * e.pay_rate, 2)
+        amounts = pay_amounts(e.hours_regular, 0, e.pay_rate, 1.5, 0, [])
         records.append({
             "id":               str(uuid.uuid4()),
             "user_id":          payroll_user_id,
@@ -4192,11 +4201,9 @@ async def bulk_create_payroll(entries: List[BulkPayrollEntryIn], admin=Depends(r
             "pay_date":         e.pay_date or e.period_end,
             "hours_regular":    e.hours_regular,
             "hours_overtime":   0.0,
-            "pay_rate":         e.pay_rate,
-            "gross":            gross,
+            **amounts,
+            "revision":         0,
             "deductions":       [],
-            "total_deductions": 0.0,
-            "net":              gross,
             "status":           "submitted",
             "notes":            e.notes or "",
             "paid_via":         None,
@@ -4210,7 +4217,7 @@ async def bulk_create_payroll(entries: List[BulkPayrollEntryIn], admin=Depends(r
     if await db.payroll.find_one({"$or": legacy_queries}, {"_id": 1}):
         raise HTTPException(409, "A payroll record already exists for one or more imported periods")
     try:
-        await db.payroll.insert_many(records)
+        await schedules.run(lambda session: db.payroll.insert_many([dict(row) for row in records], session=session))
     except DuplicateKeyError:
         await db.payroll.delete_many({"id": {"$in": [record["id"] for record in records]}})
         raise HTTPException(409, "A payroll record already exists for one or more imported periods")
@@ -4224,7 +4231,9 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
     current = await db.payroll.find_one({"id": payroll_id})
     if not current:
         raise HTTPException(404, "Payroll record not found")
-    raw = body.model_dump()
+    if body.expected_revision != current.get("revision", 0):
+        raise HTTPException(409, "Payroll changed. Refresh before editing.")
+    raw = body.model_dump(exclude_unset=True, exclude={"expected_revision"})
     if raw.get("hours_worked") is not None and raw.get("hours_regular") is None:
         raw["hours_regular"] = raw["hours_worked"]
     if raw.get("hourly_rate") is not None and raw.get("pay_rate") is None:
@@ -4250,9 +4259,10 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
             }
             for comment in incoming[len(existing_comments):]
         ]
-    update = {k: v for k, v in raw.items() if v is not None}
+    update = {k: v for k, v in raw.items() if v is not None or k == "paid_via"}
     if not update:
         raise HTTPException(400, "No fields to update")
+    check_transition(current, update)
     merged = {**current, **update}
     validate_payroll_period(merged["period_start"], merged["period_end"], merged.get("pay_date"))
     if not str(merged["user_id"]).startswith("ext:") and not await db.users.find_one(
@@ -4261,6 +4271,7 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
         raise HTTPException(404, "Guard not found")
     new_period_key = payroll_period_key(merged["user_id"], merged["period_start"], merged["period_end"])
     duplicate = await db.payroll.find_one({
+        "status": {"$ne": "cancelled"},
         "id": {"$ne": payroll_id},
         "$or": [
             {"period_key": new_period_key},
@@ -4273,61 +4284,94 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
     }, {"_id": 1})
     if duplicate:
         raise HTTPException(409, "A payroll record already exists for this guard and period")
-    hours_regular = float(merged.get("hours_regular") or 0)
-    hours_overtime = float(merged.get("hours_overtime") or 0)
-    rate = merged.get("pay_rate", merged.get("hourly_rate"))
-    if rate is None or float(rate) <= 0:
-        raise HTTPException(422, "Pay rate is required")
-    deductions = merged.get("deductions") or []
-    total_deductions = round(sum(float(item.get("amount") or 0) for item in deductions), 2)
-    gross = round(hours_regular * float(rate) + hours_overtime * float(rate) * float(merged.get("overtime_multiplier") or 1.5), 2)
-    tax_rate = float(merged.get("tax_rate") or 0)
-    net = round(gross * (1 - tax_rate) - total_deductions, 2)
-    if net < 0:
-        raise HTTPException(422, "Payroll deductions cannot exceed available net pay")
-    update.update({
-        "period_key": new_period_key,
-        "pay_rate": float(rate),
-        "gross": gross,
-        "total_deductions": total_deductions,
-        "net": net,
-        "updated_by": admin["id"],
-        "updated_at": iso(now_utc()),
-    })
+    source = current["status"]
+    target = merged["status"]
+    revision = body.expected_revision + 1
+    if source not in ("approved", "released"):
+        amounts = pay_amounts(
+            merged.get("hours_regular", merged.get("hours_worked", 0)), merged.get("hours_overtime", 0),
+            merged.get("pay_rate", merged.get("hourly_rate")), merged.get("overtime_multiplier", 1.5),
+            merged.get("tax_rate", 0), merged.get("deductions") or [],
+        )
+        update.update(amounts)
+    if merged.get("line_items") and (
+        merged["user_id"] != current["user_id"] or any(
+            merged[key][:10] != current[key][:10] for key in ("period_start", "period_end")
+        )
+    ):
+        raise HTTPException(409, "Recalculate timeclock entries for a different guard or period")
+    update.update({"period_key": new_period_key, "revision": revision,
+                   "updated_by": admin["id"], "updated_at": iso(now_utc())})
+    if target == "cancelled":
+        # Preserve the cancelled record but allow a replacement for this period.
+        update["period_key"] = f"cancelled:{payroll_id}"
+    if target != source:
+        update["history"] = [*(current.get("history") or []), {
+            "from": source, "to": target, "at": update["updated_at"], "by": admin["id"],
+        }]
+    notify = target != source and target in FINAL
+    generated = None
+    if notify:
+        guard = await db.users.find_one(
+            {"id": merged["user_id"], "role": "employee"},
+            {"_id": 0, "full_name": 1, "employee_number": 1, "email": 1},
+        )
+        if not guard:
+            raise HTTPException(404, "Guard not found")
+        if target == "released" or not current.get("pay_stub_url"):
+            update["user_name"] = guard["full_name"]
+            update["employee_number"] = guard.get("employee_number")
+            generated = await _generate_pay_stub_pdf({**merged, **update})
+            update["pay_stub_url"] = generated
+
+    async def commit(session):
+        updated = await db.payroll.find_one_and_update(
+            revision_filter(current), {"$set": update}, projection={"_id": 0},
+            return_document=ReturnDocument.AFTER, session=session,
+        )
+        if not updated:
+            raise HTTPException(409, "Payroll changed. Refresh before editing.")
+        if notify:
+            uid = updated["user_id"]
+            key = f"payroll:{payroll_id}:{target}"
+            title = f"Payroll {target}"
+            message = f"Pay for the period ending {updated['period_end'][:10]} is {target}."
+            await enqueue_job(db, "push", {"recipients": [uid]}, key + ":push", session=session)
+            if guard.get("email"):
+                html = notif.email_template(title, [message], cta_text="View Pay Stub", cta_link="disptchr://payroll")
+                await enqueue_job(db, "email", {
+                    "to": guard["email"], "subject": title, "html": html, "text": message,
+                }, key + ":email", session=session)
+            await notif.save_inapp(db, [uid], title, message, category="payroll",
+                                   session=session, required=True)
+        return updated
+
     try:
-        await db.payroll.update_one({"id": payroll_id}, {"$set": update})
-    except DuplicateKeyError:
-        raise HTTPException(409, "A payroll record already exists for this guard and period")
-    updated = await db.payroll.find_one({"id": payroll_id}, {"_id": 0})
-    status_changed = current.get("status") != updated.get("status")
-    if status_changed and updated.get("status") in {"released", "paid"} and not str(updated["user_id"]).startswith("ext:"):
-        status_label = "Paid" if updated["status"] == "paid" else "Released"
-        await send_push([updated["user_id"]])
-        guard = await db.users.find_one({"id": updated["user_id"]}, {"_id": 0, "email": 1, "full_name": 1})
-        pay_html = notif.email_template(
-            f"Your pay is {status_label.lower()}",
-            [
-                f"Hi {guard.get('full_name', 'there') if guard else 'there'},",
-                f"Your pay for the period ending {updated.get('period_end','')[:10]} is {status_label.lower()}.",
-                f"Net pay: ${updated.get('net', 0):.2f} (Gross: ${updated.get('gross', 0):.2f})",
-            ],
-            cta_text="View Pay Stub",
-            cta_link="disptchr://payroll",
-        )
-        await asyncio.gather(
-            queue_email(guard["email"], f"Your Skyhawk pay is {status_label.lower()}", pay_html, "",
-                f"payroll:{updated['id']}:{updated['status']}:email") if guard and guard.get("email") else asyncio.sleep(0),
-            notif.save_inapp(db, [updated["user_id"]], f"Payroll {status_label} 💰", f"Pay for {updated.get('period_end','')[:10]} is {status_label.lower()}. Net: ${updated.get('net', 0):.2f}", category="payroll"),
-            return_exceptions=True,
-        )
+        updated = await schedules.run(commit)
+    except Exception as exc:
+        if generated and not await db.payroll.find_one({"pay_stub_url": generated}, {"_id": 1}):
+            await _delete_stored_file(generated)
+        if isinstance(exc, DuplicateKeyError):
+            raise HTTPException(409, "Payroll already exists or changed. Refresh and try again.") from exc
+        raise
+    previous = current.get("pay_stub_url")
+    if generated and previous and previous != generated:
+        await _delete_stored_file(previous)
     return updated
 
 
 @api.delete("/admin/payroll/{payroll_id}", status_code=204)
-async def admin_delete_payroll(payroll_id: str, admin=Depends(require_admin)):
-    record = await db.payroll.find_one_and_delete({"id": payroll_id})
-    if not record:
+async def admin_delete_payroll(payroll_id: str, expected_revision: int = Query(ge=0), admin=Depends(require_admin)):
+    current = await db.payroll.find_one({"id": payroll_id})
+    if not current:
         raise HTTPException(404, "Payroll record not found")
+    if current.get("status") != "submitted":
+        raise HTTPException(409, "Only submitted payroll entries can be deleted")
+    if expected_revision != current.get("revision", 0):
+        raise HTTPException(409, "Payroll changed. Refresh before deleting.")
+    record = await db.payroll.find_one_and_delete(revision_filter(current))
+    if not record:
+        raise HTTPException(409, "Payroll changed. Refresh before deleting.")
     if record.get("pay_stub_url"):
         await _delete_stored_file(record["pay_stub_url"])
 
@@ -4968,8 +5012,8 @@ async def admin_list_swaps(admin=Depends(require_admin), status: Optional[str] =
 # ============================================================
 
 async def _generate_pay_stub_pdf(record: dict) -> str:
-    """Render a simple one-page pay stub PDF and return its served URL."""
-    filename = f"{record['id']}.pdf"
+    """Store a new immutable version so concurrent releases never share a file key."""
+    filename = f"{record['id']}-{uuid.uuid4().hex}.pdf"
     buffer = io.BytesIO()
     c = pdf_canvas.Canvas(buffer, pagesize=letter)
     width, height = letter
@@ -4992,36 +5036,32 @@ async def _generate_pay_stub_pdf(record: dict) -> str:
     c.drawString(72, y, f"Pay date: {record['pay_date'][:10]}")
     y -= 30
 
+    deductions = record.get("deductions") or []
+    withheld = record.get("tax_withheld")
+    if withheld is None:
+        withheld = round(record["gross"] - record["net"] - sum(d["amount"] for d in deductions), 2)
+    rate = record.get("pay_rate", record.get("hourly_rate"))
     rows = [
-        ("Regular hours", f"{record['hours_regular']:.2f}"),
-        ("Overtime hours", f"{record['hours_overtime']:.2f}"),
-        ("Hourly rate", f"${record['hourly_rate']:.2f}"),
-        ("Overtime multiplier", f"{record['overtime_multiplier']:.2f}x"),
+        ("Regular hours", f"{record.get('hours_regular', 0):.2f}"),
+        ("Overtime hours", f"{record.get('hours_overtime', 0):.2f}"),
+        ("Hourly rate", f"${rate:.2f}"),
+        ("Overtime multiplier", f"{record.get('overtime_multiplier', 1.5):.2f}x"),
         ("Gross pay", f"${record['gross']:.2f}"),
-        ("Tax withheld", f"${record['gross'] - record['net']:.2f}"),
+        ("Withholding", f"${withheld:.2f}"),
+        *((d["label"], f"${d['amount']:.2f}") for d in deductions),
         ("Net pay", f"${record['net']:.2f}"),
     ]
-    c.setFont("Helvetica-Bold", 10)
-    c.drawString(72, y, "Summary")
-    y -= 16
-    c.setFont("Helvetica", 10)
+    if record.get("line_items"):
+        rows.append(("Timeclock entries", "Hours"))
+        rows.extend((item["date"], f"{item['hours']:.2f}") for item in record["line_items"])
     for label, value in rows:
-        c.drawString(80, y, label)
-        c.drawRightString(300, y, value)
-        y -= 14
-
-    y -= 16
-    c.setFont("Helvetica-Bold", 10)
-    c.drawString(72, y, "Shift detail")
-    y -= 16
-    c.setFont("Helvetica", 9)
-    for item in record.get("line_items", [])[:25]:
         if y < 72:
             c.showPage()
             y = height - 72
-        c.drawString(80, y, item.get("date", ""))
-        c.drawRightString(300, y, f"{item.get('hours', 0):.2f} h")
-        y -= 12
+        c.setFont("Helvetica-Bold" if label in {"Net pay", "Timeclock entries"} else "Helvetica", 10)
+        c.drawString(80, y, label[:70])
+        c.drawRightString(width - 72, y, value)
+        y -= 15
 
     c.showPage()
     c.save()
@@ -5043,72 +5083,52 @@ async def _generate_pay_stub_pdf(record: dict) -> str:
 
 @api.post("/admin/payroll/calculate", status_code=201)
 async def calculate_payroll(body: PayrollCalculateIn, admin=Depends(require_admin)):
-    user = await db.users.find_one({"id": body.user_id}, SENSITIVE_USER_PROJECTION)
+    user = await db.users.find_one({"id": body.user_id, "role": "employee"}, {"_id": 0, "full_name": 1, "employee_number": 1})
     if not user:
-        raise HTTPException(404, "User not found")
+        raise HTTPException(404, "Guard not found")
     validate_payroll_period(body.period_start, body.period_end, body.pay_date)
     period_key = payroll_period_key(body.user_id, body.period_start, body.period_end)
     if await db.payroll.find_one({
+        "status": {"$ne": "cancelled"},
         "user_id": body.user_id,
         "period_start": {"$regex": f"^{re.escape(body.period_start[:10])}"},
         "period_end": {"$regex": f"^{re.escape(body.period_end[:10])}"},
     }, {"_id": 1}):
         raise HTTPException(409, "A payroll record already exists for this guard and period")
-    try:
-        ps = parse_datetime_utc(body.period_start)
-        pe = parse_datetime_utc(body.period_end)
-        pd_dt = parse_datetime_utc(body.pay_date)
-    except (TypeError, ValueError):
-        raise HTTPException(400, "Invalid date format. Use ISO 8601 (YYYY-MM-DD)")
-    entries = await db.timeclock.find(
+    first, after, zone = payroll_window(body.period_start, body.period_end, body.time_zone)
+    entries = db.timeclock.find(
         {"user_id": body.user_id, "clock_out": {"$ne": None},
-         "clock_in": {"$gte": iso(ps), "$lte": iso(pe + timedelta(days=1))}},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
-    ).to_list(200)
-    total_hours = sum(e.get("hours_worked") or 0 for e in entries)
-    regular_hours = min(total_hours, body.overtime_threshold)
-    overtime_hours = max(0.0, total_hours - body.overtime_threshold)
-    gross = round(regular_hours * body.hourly_rate + overtime_hours * body.hourly_rate * body.overtime_multiplier, 2)
-    net = round(gross * (1 - body.tax_rate), 2)
-    line_items = [{"date": e["clock_in"][:10], "hours": round(e.get("hours_worked") or 0, 2), "shift_id": e.get("shift_id")} for e in entries]
+         "clock_in": {"$gte": iso(first), "$lt": iso(after)}},
+        {"_id": 0, "clock_in": 1, "hours_worked": 1, "shift_id": 1},
+    ).sort("clock_in", 1)
+    line_items = []
+    async for entry in entries:
+        if entry.get("hours_worked") is None or entry["hours_worked"] < 0:
+            raise HTTPException(409, "Correct incomplete timeclock hours before calculating pay")
+        line_items.append({
+            "date": parse_datetime_utc(entry["clock_in"]).astimezone(zone).date().isoformat(),
+            "hours": entry["hours_worked"], "shift_id": entry.get("shift_id"),
+        })
+    if not line_items:
+        raise HTTPException(422, "No completed timeclock entries for this period")
+    hours = round(sum(item["hours"] for item in line_items), 2)
+    regular = min(hours, body.overtime_threshold)
+    overtime = round(hours - regular, 2)
     record = {
-        "id": str(uuid.uuid4()),
-        "user_id": body.user_id,
-        "period_key": period_key,
-        "user_name": user["full_name"],
-        "employee_number": user.get("employee_number"),
-        "period_start": iso(ps),
-        "period_end": iso(pe),
-        "pay_date": iso(pd_dt),
-        "hours_regular": round(regular_hours, 2),
-        "hours_overtime": round(overtime_hours, 2),
-        "hourly_rate": body.hourly_rate,
-        "overtime_multiplier": body.overtime_multiplier,
-        "tax_rate": body.tax_rate,
-        "gross": gross,
-        "net": net,
-        "status": "submitted",
-        "line_items": line_items,
-        "shifts_count": len(entries),
-        "pay_stub_url": None,
-        "created_at": iso(now_utc()),
-        "created_by": admin["id"],
+        "id": str(uuid.uuid4()), "user_id": body.user_id, "period_key": period_key, "revision": 0,
+        "user_name": user["full_name"], "employee_number": user.get("employee_number"),
+        "period_start": body.period_start[:10], "period_end": body.period_end[:10],
+        "pay_date": body.pay_date[:10], "time_zone": body.time_zone,
+        "hours_regular": regular, "hours_overtime": overtime, "overtime_threshold": body.overtime_threshold,
+        **pay_amounts(regular, overtime, body.hourly_rate, body.overtime_multiplier, body.tax_rate, []),
+        "status": "submitted", "line_items": line_items, "shifts_count": len(line_items),
+        "pay_stub_url": None, "created_at": iso(now_utc()), "created_by": admin["id"],
     }
     try:
         await db.payroll.insert_one(record)
-    except DuplicateKeyError:
-        raise HTTPException(409, "A payroll record already exists for this guard and period")
+    except DuplicateKeyError as exc:
+        raise HTTPException(409, "A payroll record already exists for this guard and period") from exc
     record.pop("_id", None)
-    generated_stub_url = None
-    try:
-        generated_stub_url = await _generate_pay_stub_pdf(record)
-        record["pay_stub_url"] = generated_stub_url
-        await db.payroll.update_one({"id": record["id"]}, {"$set": {"pay_stub_url": record["pay_stub_url"]}})
-    except Exception:
-        await db.payroll.delete_one({"id": record["id"]})
-        if generated_stub_url:
-            await _delete_stored_file(generated_stub_url)
-        raise
     return record
 
 
@@ -5119,10 +5139,12 @@ async def payroll_stub(period_id: str, user=Depends(get_current_user)):
         enforce_manager_permission(user, "payroll.manage")
     else:
         q["user_id"] = user["id"]
-    period = await db.payroll.find_one(q, {"_id": 0})
+        q["status"] = {"$ne": "cancelled"}
+    employee = user["role"] != "admin"
+    period = await db.payroll.find_one(q, GUARD_FIELDS if employee else {"_id": 0})
     if not period:
         raise HTTPException(404, "Payroll period not found")
-    return period
+    return guard_period(period) if employee else period
 
 
 # ============================================================

@@ -587,14 +587,16 @@ class TestShiftSwaps:
             assert open_shifts["shifts"][0]["spots_available"] == 1
             payroll_periods = expect(manager_session.get(f"{BASE_URL}/api/admin/payroll"), 200)["periods"]
             payroll_record = payroll_periods[0]
+            payroll_url = f"{BASE_URL}/api/admin/payroll/{payroll_record['id']}"
             recalculated = expect(manager_session.put(
-                f"{BASE_URL}/api/admin/payroll/{payroll_record['id']}",
+                payroll_url,
                 json={
+                    "expected_revision": payroll_record["revision"],
                     "hours_regular": 40,
                     "hours_overtime": 2,
                     "pay_rate": 30,
                     "deductions": [{"label": "Authorized deduction", "amount": 100}],
-                    "status": "released",
+                    "status": "approved",
                     "comments": [{"text": "Verified by the E2E manager."}],
                 },
             ), 200)
@@ -602,9 +604,25 @@ class TestShiftSwaps:
             assert recalculated["total_deductions"] == 100
             assert recalculated["net"] == 1190
             assert recalculated["comments"][0]["author"] == "E2E Manager"
+            assert recalculated["pay_stub_url"] is None
+            expect(manager_session.put(payroll_url, json={"expected_revision": 0, "status": "released"}), 409)
+            expect(manager_session.put(payroll_url, json={"expected_revision": 1, "pay_rate": 35}), 409)
+            published = expect(manager_session.put(
+                payroll_url, json={"expected_revision": 1, "status": "released"},
+            ), 200)
+            assert published["pay_stub_url"] and published["revision"] == 2
+            pdf = session.get(BASE_URL + published["pay_stub_url"], headers=guard_headers)
+            assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+            expect(session.get(BASE_URL + published["pay_stub_url"], headers=covering_headers), 403)
+            summary = expect(session.get(
+                f"{BASE_URL}/api/payroll/{published['id']}/stub", headers=guard_headers,
+            ), 200)
+            assert "comments" not in summary and "history" not in summary and "notes" not in summary
+            assert summary["net"] == 1190 and summary["hourly_rate"] == 30 and summary["tax_withheld"] == 0
+            expect(manager_session.delete(payroll_url + "?expected_revision=2"), 409)
             tampered = manager_session.put(
                 f"{BASE_URL}/api/admin/payroll/{payroll_record['id']}",
-                json={"comments": [{"text": "Altered historical comment."}]},
+                json={"expected_revision": 2, "comments": [{"text": "Altered historical comment."}]},
             )
             assert tampered.status_code == 409
             duplicate_payroll = manager_session.post(

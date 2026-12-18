@@ -4,8 +4,8 @@ export const FEATURE_DEFS = [
   {
     id: 'paystub',
     icon: FileText,
-    title: 'Pay Stub Generation',
-    desc: 'Download a PDF pay stub per entry directly from the table. Email delivery requires SendGrid to be configured.',
+    title: 'Pay Stub Downloads',
+    desc: 'Show PDF downloads for released and paid entries in the payroll table.',
     color: 'text-blue-600', bg: 'bg-blue-50', border: 'border-blue-200',
   },
   {
