@@ -16,15 +16,17 @@ from typing import Optional
 
 import httpx
 from dotenv import load_dotenv
+from company_identity import company_identity
 
 load_dotenv(Path(__file__).with_name(".env"))
+COMPANY = company_identity(os.environ)
 
 logger = logging.getLogger("skyhawk.notifications")
 
 # ── SendGrid ──────────────────────────────────────────────────────────────────
 SENDGRID_API_KEY  = os.environ.get("SENDGRID_API_KEY", "")
-SENDGRID_FROM     = os.environ.get("SENDGRID_FROM_EMAIL", "noreply@skyhawksecurity.com")
-EMAIL_ENABLED     = bool(SENDGRID_API_KEY)
+SENDGRID_FROM     = os.environ.get("SENDGRID_FROM_EMAIL", "")
+EMAIL_ENABLED     = bool(SENDGRID_API_KEY and SENDGRID_FROM)
 
 # ── Twilio ────────────────────────────────────────────────────────────────────
 TWILIO_SID    = os.environ.get("TWILIO_ACCOUNT_SID", "")
@@ -156,14 +158,14 @@ def email_template(title: str, body_lines: list, cta_text: str = "", cta_link: s
     return f"""
     <div style='{_BASE_STYLE}'>
       <div style='background:#111;border:1px solid #1F2937;border-radius:12px;padding:32px;'>
-        <h1 style='color:#fff;font-size:20px;margin:0 0 8px'>🦅 Skyhawk Security</h1>
+        <h1 style='color:#fff;font-size:20px;margin:0 0 8px'>{escape(COMPANY["display"])}</h1>
         <hr style='border:none;border-top:1px solid #1F2937;margin:16px 0'>
         <h2 style='color:#fff;font-size:18px;margin:0 0 16px'>{escape(title)}</h2>
         {body_html}
         {cta}
         <hr style='border:none;border-top:1px solid #1F2937;margin:24px 0 16px'>
         <p style='color:#4B5563;font-size:12px;margin:0'>
-          Skyhawk Security Operations · This is an automated message.
+          {escape(COMPANY["name"])} · This is an automated message.
         </p>
       </div>
     </div>

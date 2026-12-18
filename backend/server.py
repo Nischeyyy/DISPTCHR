@@ -49,6 +49,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 import sentry_sdk
 import notifications as notif
+from notifications import COMPANY
 from object_storage import ObjectStorage
 from malware_scanner import MalwareDetectedError, MalwareScanner, MalwareScannerUnavailableError
 from jobs import enqueue as enqueue_job
@@ -329,7 +330,9 @@ def _manager_mfa_setup(email: str) -> tuple[dict, dict]:
         "mfa_last_step": None,
         "mfa_enabled": True,
     }
-    uri = f"otpauth://totp/{quote(f'Skyhawk Manager:{email}')}?secret={secret}&issuer={quote('Skyhawk Security')}&algorithm=SHA1&digits=6&period=30"
+    issuer = COMPANY["display"] + " Manager"
+    label = quote(f"{issuer}:{email}", safe="")
+    uri = f"otpauth://totp/{label}?secret={secret}&issuer={quote(issuer, safe='')}&algorithm=SHA1&digits=6&period=30"
     return stored, {"secret": secret, "otpauth_uri": uri, "recovery_codes": recovery_codes}
 
 
@@ -911,7 +914,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Skyhawk Ops API",
+    title=f"{COMPANY['display']} Ops API",
     lifespan=lifespan,
     docs_url=None if IS_PRODUCTION else "/docs",
     redoc_url=None,
@@ -1191,7 +1194,7 @@ async def migrate_protected_file_urls():
 # ============================================================
 @api.get("/")
 async def root():
-    return {"service": "Skyhawk Ops API", "status": "online"}
+    return {"service": f"{COMPANY['display']} Ops API", "status": "online"}
 
 
 @api.post("/auth/register", response_model=AuthOut)
@@ -1401,7 +1404,7 @@ async def forgot_password(request: Request, body: ForgotPasswordIn):
     )
     reset_link = f"disptchr://reset-password?token={raw_token}"
     html = notif.email_template(
-        "Reset your Skyhawk password",
+        f"Reset your {COMPANY['display']} password",
         [
             f"Hi {user.get('full_name', 'there')},",
             "We received a request to reset your password. Click the button below — "
@@ -1413,7 +1416,7 @@ async def forgot_password(request: Request, body: ForgotPasswordIn):
     )
     await queue_email(
         user["email"],
-        "Reset your Skyhawk Security password",
+        f"Reset your {COMPANY['display']} password",
         html,
         f"Password reset link (expires in 30 min): {reset_link}",
         f"password-reset:{user['id']}:{token_digest}",
@@ -2641,10 +2644,16 @@ async def require_control_panel(request: Request):
     }
 
 
+@api.get("/organization")
+async def public_organization():
+    """Display-only public values for the two workforce sign-in screens."""
+    return COMPANY
+
+
 @api.get("/control/health")
 async def control_health(_control_actor=Depends(require_control_panel)):
     await db.command("ping")
-    return {"status": "ok"}
+    return {"status": "ok", "organization": COMPANY}
 
 
 @api.get("/control/disposable-check")
@@ -3834,7 +3843,7 @@ async def admin_create_announcement(body: AdminCreateAnnouncementIn, admin=Depen
         cta_link="disptchr://notifications",
     )
     await asyncio.gather(
-        *[queue_email(g["email"], f"[Skyhawk] {body.title}", ann_html, body.body,
+        *[queue_email(g["email"], f"[{COMPANY['display']}] {body.title}", ann_html, body.body,
             f"announcement:{ann['id']}:email:{g['id']}") for g in guards if g.get("email")],
         notif.save_inapp(db, guard_ids, body.title, body.body[:300], category="announcement"),
         return_exceptions=True,
@@ -4032,7 +4041,7 @@ def _parse_timesheet_xlsx(data: bytes, from_date=None, to_date=None):
         if not name_raw:
             continue
         name_str = str(name_raw).strip()
-        if name_str.lower().startswith("skyhawk"):
+        if not lic_raw and not date_val and not hours:
             continue
 
         # Parse shift date
@@ -4982,9 +4991,9 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
         req_user = await db.users.find_one({"id": swap["requester_id"]},  {"phone": 1, "_id": 0})
         vol_user = await db.users.find_one({"id": swap["volunteer_id"]},  {"phone": 1, "_id": 0})
         await asyncio.gather(
-            queue_sms(req_user["phone"], f"Skyhawk: Your swap request for {swap['start'][:10]} was APPROVED. You're now off this shift.",
+            queue_sms(req_user["phone"], f"{COMPANY['display']}: Your swap request for {swap['start'][:10]} was APPROVED. You're now off this shift.",
                 f"swap:{swap_id}:approved:sms:{swap['requester_id']}") if req_user and req_user.get("phone") else asyncio.sleep(0),
-            queue_sms(vol_user["phone"], f"Skyhawk: Shift swap APPROVED — you're now working {swap['start'][:10]}.",
+            queue_sms(vol_user["phone"], f"{COMPANY['display']}: Shift swap APPROVED — you're now working {swap['start'][:10]}.",
                 f"swap:{swap_id}:approved:sms:{swap['volunteer_id']}") if vol_user and vol_user.get("phone") else asyncio.sleep(0),
             notif.save_inapp(db, both_ids, "Shift Swap Approved ✓", f"The {swap['start'][:10]} shift has been transferred to {swap['volunteer_name']}.", category="swap"),
             return_exceptions=True,
@@ -5019,8 +5028,9 @@ async def _generate_pay_stub_pdf(record: dict) -> str:
     width, height = letter
     y = height - 72
 
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(72, y, "Skyhawk Security Operations")
+    company_size = min(16, 16 * (width - 144) / c.stringWidth(COMPANY["name"], "Helvetica-Bold", 16))
+    c.setFont("Helvetica-Bold", company_size)
+    c.drawString(72, y, COMPANY["name"])
     y -= 18
     c.setFont("Helvetica", 10)
     c.drawString(72, y, "Pay Stub")
@@ -5028,7 +5038,7 @@ async def _generate_pay_stub_pdf(record: dict) -> str:
 
     c.setFont("Helvetica-Bold", 11)
     c.drawString(72, y, record["user_name"])
-    c.drawString(320, y, f"Employee #: {record.get('employee_number', '-')}")
+    c.drawString(320, y, f"Employee #: {record.get('employee_number') or '-'}")
     y -= 16
     c.setFont("Helvetica", 10)
     c.drawString(72, y, f"Pay period: {record['period_start'][:10]} - {record['period_end'][:10]}")

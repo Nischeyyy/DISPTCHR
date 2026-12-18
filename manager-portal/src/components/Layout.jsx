@@ -95,7 +95,7 @@ function NavItem({ item, sosCount, onClick }) {
   );
 }
 
-export default function Layout({ initialUser }) {
+export default function Layout({ initialUser, company }) {
   const navigate = useNavigate();
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -202,8 +202,8 @@ export default function Layout({ initialUser }) {
         <div className="w-8 h-8 bg-gray-900 rounded-lg flex items-center justify-center">
           <Bird size={18} className="text-white" />
         </div>
-        <div className="flex-1">
-          <p className="font-bold text-gray-900 text-sm leading-tight">Skyhawk</p>
+        <div className="flex-1 min-w-0">
+          <p className="font-bold text-gray-900 text-sm leading-tight break-words">{company}</p>
           <p className="text-xs text-gray-400">Manager Portal</p>
         </div>
         <ChevronDown size={14} className="text-gray-300" />
@@ -317,7 +317,7 @@ export default function Layout({ initialUser }) {
               <div className="w-6 h-6 bg-gray-900 rounded flex items-center justify-center">
                 <Bird size={14} className="text-white" />
               </div>
-              <span className="font-semibold text-gray-900 text-sm">Skyhawk</span>
+              <span className="font-semibold text-gray-900 text-sm">{company}</span>
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -339,7 +339,7 @@ export default function Layout({ initialUser }) {
         {/* Desktop top bar — breadcrumb only */}
         <header className="hidden lg:flex items-center justify-between px-8 py-3 bg-white border-b border-gray-100 flex-shrink-0">
           <div className="flex items-center gap-2 text-sm">
-            <span className="text-gray-400">Skyhawk</span>
+            <span className="text-gray-400">{company}</span>
             <span className="text-gray-200">/</span>
             <span className="font-semibold text-gray-800">{currentPageTitle}</span>
           </div>

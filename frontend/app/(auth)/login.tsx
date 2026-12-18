@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   View,
   Text,
@@ -32,6 +32,17 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
+
+  const [company, setCompany] = useState("");
+  useEffect(() => {
+    let active = true;
+    api<{ display: string }>("/organization", { auth: false, timeoutMs: 8000 })
+      .then(data => {
+        if (active && typeof data?.display === "string") setCompany(data.display);
+      })
+      .catch(() => { /* Network errors must not block the sign-in form. */ });
+    return () => { active = false; };
+  }, []);
 
   const requestPasswordReset = async () => {
     setError(null);
@@ -81,7 +92,7 @@ export default function Login() {
               style={styles.logo}
               resizeMode="contain"
             />
-            <Text style={styles.wordmark}>disptchr</Text>
+            <Text style={styles.wordmark}>{company || "disptchr"}</Text>
           </View>
 
           {/* ── Context ── */}
@@ -154,7 +165,7 @@ export default function Login() {
           {/* Accounts are provisioned by an authorized manager. */}
           <View style={styles.footer}>
             <View style={styles.divider} />
-            <Text style={styles.footerLabel}>Need an account? Contact your Skyhawk manager.</Text>
+            <Text style={styles.footerLabel}>Need an account? Contact your manager.</Text>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -170,6 +181,7 @@ const styles = StyleSheet.create({
   brandWrap: { alignItems: "center", marginBottom: 18 },
   logo: { width: 120, height: 120 },
   wordmark: {
+    textAlign: "center",
     color: W.text,
     fontSize: 32,
     fontWeight: "700",

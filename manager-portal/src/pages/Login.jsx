@@ -4,7 +4,7 @@ import { api } from '../api/client.js';
 import { firstAllowedManagerPath } from '../auth/permissions.js';
 import { Bird, Lock, Mail, AlertCircle, ShieldCheck } from 'lucide-react';
 
-export default function Login() {
+export default function Login({ company }) {
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -39,7 +39,7 @@ export default function Login() {
           <div className="inline-flex items-center justify-center w-16 h-16 bg-gray-900 rounded-2xl mb-4 shadow-sm">
             <Bird size={32} className="text-white" />
           </div>
-          <h1 className="text-2xl font-bold text-gray-900">Skyhawk</h1>
+          <h1 className="text-2xl font-bold text-gray-900">{company}</h1>
           <p className="text-gray-500 text-sm mt-1">Manager Portal</p>
         </div>
 

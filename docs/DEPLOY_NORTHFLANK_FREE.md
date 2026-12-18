@@ -7,6 +7,16 @@ This is the constrained two-service layout for the current free Northflank proje
 
 The Manager Portal remains a separately built application and the worker remains a separate process. They share a container only to fit the free service limit. A larger production plan should split the API, manager site, and worker into separately scalable services using the existing Dockerfiles and `docker-compose.yml`.
 
+## Company identity
+
+Each client needs a separate deployment with its own databases, private storage and keys. Set the same three public values on the workforce service, Ds Panel and director provisioning job. Leave all three unset for the original Skyhawk installation.
+
+- `DISPTCHR_COMPANY_NAME` is the full employer name on PDFs and correspondence (1–64 characters).
+- `DISPTCHR_DISPLAY_NAME` is the short name for sign-in, navigation and authenticator enrolment (1–24 characters).
+- `DISPTCHR_MONOGRAM` is the text inside the panel logo (1–3 uppercase letters or digits).
+
+The guard app and Manager Portal obtain the public identity from `/api/organization`. The signed control health response must agree with Ds Panel for readiness. Verify the company name before creating documents. Existing PDFs, enrolled authenticators, app identifiers and app icons are unchanged.
+
 ## Workforce service
 
 Use a managed MongoDB replica set or sharded cluster with transactions. The production API refuses to start against standalone MongoDB. Verify the scheduling tests and run the staging workflow before directing managers to this deployment.

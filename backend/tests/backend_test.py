@@ -350,7 +350,11 @@ def test_root(session):
 def test_signed_control_request_rejects_replay(session):
     path = "/api/control/health"
     headers = signed_control_headers("GET", path)
-    expect(session.get(f"{BASE_URL}{path}", headers=headers), 200)
+    health = expect(session.get(f"{BASE_URL}{path}", headers=headers), 200)
+    company = session.get(f"{BASE_URL}/api/organization")
+    assert "no-store" in company.headers["cache-control"]
+    assert expect(company, 200) == health["organization"]
+    assert set(health["organization"]) == {"name", "display", "monogram"}
     expect(session.get(f"{BASE_URL}{path}", headers=headers), 401)
 
 

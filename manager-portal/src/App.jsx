@@ -20,7 +20,7 @@ const Compliance = lazy(() => import('./pages/Compliance.jsx'));
 const LiveLocations = lazy(() => import('./pages/LiveLocations.jsx'));
 
 // Pathless layout wrapper — only protects its children, doesn't compete with "/"
-function ProtectedLayout() {
+function ProtectedLayout({ company }) {
   const [user, setUser] = useState(undefined);
   useEffect(() => {
     let active = true;
@@ -35,19 +35,33 @@ function ProtectedLayout() {
   }, []);
   if (user === undefined) return <div className="min-h-screen grid place-items-center text-sm text-gray-500">Verifying your session…</div>;
   if (!user) return <Navigate to="/" replace />;
-  return <Layout initialUser={user} />;
+  return <Layout initialUser={user} company={company} />;
 }
 
 export default function App() {
+  const [company, setCompany] = useState('Disptchr');
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/organization', { credentials: 'omit', cache: 'no-store', signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(data => {
+        if (!controller.signal.aborted && typeof data?.display === 'string' && data.display.trim()) {
+          setCompany(data.display);
+          document.title = data.display + ' — Manager Portal';
+        }
+      })
+      .catch(() => { /* Keep the product name when offline. */ });
+    return () => controller.abort();
+  }, []);
   return (
     <BrowserRouter basename="/manager">
       <Suspense fallback={<div className="min-h-screen grid place-items-center text-sm text-gray-500">Loading Manager Portal…</div>}>
       <Routes>
         {/* Public */}
-        <Route path="/" element={<Login />} />
+        <Route path="/" element={<Login company={company} />} />
 
         {/* Protected — pathless layout route, children define their own paths */}
-        <Route element={<ProtectedLayout />}>
+        <Route element={<ProtectedLayout company={company} />}>
           <Route path="dashboard" element={<Dashboard />} />
           <Route path="guards" element={<Guards />} />
           <Route path="badge-verify" element={<BadgeVerify />} />

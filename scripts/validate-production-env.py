@@ -40,6 +40,12 @@ def main() -> int:
         load_env_file(args.env_file)
 
     errors: list[str] = []
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+    from company_identity import company_identity
+    try:
+        company_identity(os.environ)
+    except ValueError as exc:
+        errors.append(str(exc))
 
     def require(name: str, message: str | None = None) -> str:
         configured = value(name)
