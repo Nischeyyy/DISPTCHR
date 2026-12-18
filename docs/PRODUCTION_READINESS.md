@@ -1,6 +1,6 @@
 # Production readiness report
 
-**Assessment date** 2026-12-17
+**Assessment date** 2026-12-18
 **Scope:** `Nischeyyy/DISPTCHR` workforce API, Manager Portal, guard application, and the integrated `Nischeyyy/disptchr-panel` directors' website.
 
 ## Release decision
@@ -17,7 +17,7 @@ No fake business records, demo accounts, default passwords, or development authe
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
 | Backend automated tests | Green | The [workforce workflow](https://github.com/Nischeyyy/DISPTCHR/actions/workflows/ci.yml) runs the core, integration, notification and API suites separately. Verify the exact pair before promotion. |
 | Packaged workforce services | Green | Encrypted private file upload and download, scanner rejection, rate limits, protected metrics and readiness recovery after independent Redis, scanner and object store outages passed in isolation. |
-| Manager Portal | Green | 33 tests and production build passed, including payroll amounts, guard identity, shift times, assignment controls and location display |
+| Manager Portal | Green | 34 tests and production build passed, including payroll imports, amounts, guard identity, shift times, assignment controls and location display |
 | Ds Panel database | Green | Schema 26 repairs double-encoded JSON fields. Five business workflows passed on PostgreSQL 17. Production verifies the database certificate and hostname. |
 | Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50044612994) include PostgreSQL 17 backup and restore, migration of 19 synthetic documents to encrypted storage, repeat migration, scanner rejection, private file access, TypeScript, production build, container build and liveness. |
 | Cross-application access | Green | The [paired API job](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50045132276) runs the panel client against a pinned workforce backend. It verifies manager and guard creation, assigned sites, scheduling, shift retrieval and immediate access revocation. |
@@ -28,6 +28,12 @@ No fake business records, demo accounts, default passwords, or development authe
 ## Completed full-stack capabilities
 
 ### Scheduling release checks
+
+Manager payroll imports accept .xlsx and .xls files up to 10 MB. Select a single worksheet or use Main Sheet (preferred) or Sheet1. Use the master column order with a heading row, dates in Excel format or YYYY-MM-DD, and positive hours in H with up to two decimal places. Save calculated formula values before export. Each preview accepts up to 50,000 rows and 5,000 guards. Save up to 500 guards per request.
+
+The API scans the file and stores the normalized preview for the initiating manager. It expires after 30 minutes and MongoDB removes expired previews asynchronously. The original workbook is not retained. Review each excluded row, unmatched licence, pay rate and pay period before submitting. Drafts start as regular hours with zero withholding. Review overtime and withholding before approval. A licence must match exactly one employee at approval and release.
+
+New imports record their source file hash and worksheet rows. Duplicate detection compares licence, date, project, position and shift times (or hours if both times are absent). Compare older imports manually because prior entries lack these shift identifiers. Cancelling a draft frees its identifiers for a corrected import. Deploy the manager build and API together because the save operation now requires a server preview.
 
 New assigned and open shifts require an explicit hourly rate. Payroll imports require the manager to supply a rate before review. These changes leave existing rates untouched. Site and project forms must use the same 25–2,000 metre radius limits as clock-in. Review older records above 2,000 metres with dispatch before launch.
 

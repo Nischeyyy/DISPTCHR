@@ -391,3 +391,64 @@ def test_closed_locations_and_expired_shifts_cannot_be_claimed_or_promoted(repli
             await server.claim_shift(source["id"], {"id": "c"})
         assert expired.value.status_code == 409
     exercise(replica, monkeypatch, scenario)
+
+
+def test_import_payroll_review_and_race(replica, monkeypatch):
+    import io
+    import openpyxl
+
+    async def scenario(db):
+        await db.users.update_one({"id": "a"}, {"$set": {"licence_number": "00123456"}})
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.append(["Name", "Licence", "Date", "Project", "Position", "Start", "End", "Hours"])
+        sheet.append(["A", "00123456", "2030-01-02", "Site", "Desk", "", "", 8.25])
+        sheet.append(["A", "00123456", None, "Site", "Desk", "", "", 5])
+        sheet.append(["Other", "00000001", "2030-01-03", "Other", "Gate", "", "", 1])
+        data = io.BytesIO()
+        workbook.save(data)
+
+        async def preview(admin=ADMIN, first=None):
+            upload = server.UploadFile(io.BytesIO(data.getvalue()), filename="timesheet.xlsx")
+            result = await server.parse_timesheet_upload(upload, first, None, admin)
+            assert len(result["issues"]) == 1 and result["total_hours"] == 9.25
+            return server.PayrollImportIn(preview_id=result["preview_id"], entries=[
+                {"lic_number": row["lic_number"], "pay_rate": 24.13} for row in result["guards"]
+            ])
+
+        body = await preview()
+        with pytest.raises(HTTPException) as error:
+            await server.bulk_create_payroll(body, ADMIN)
+        assert error.value.status_code == 422
+        body.acknowledge_exclusions = True
+        other = {"id": "another-manager"}
+        with pytest.raises(HTTPException) as error:
+            await server.bulk_create_payroll(body, other)
+        assert error.value.status_code == 409
+        await db.users.update_one({"id": "b"}, {"$set": {"licence_number": "00123456"}})
+        with pytest.raises(HTTPException) as error:
+            await server.bulk_create_payroll(body, ADMIN)
+        assert error.value.status_code == 409
+        assert await db.payroll.count_documents({}) == 0
+        await db.users.update_one({"id": "b"}, {"$unset": {"licence_number": ""}})
+        competing = await preview(other)
+        competing.acknowledge_exclusions = True
+        results = await asyncio.gather(server.bulk_create_payroll(body, ADMIN),
+                                       server.bulk_create_payroll(competing, other), return_exceptions=True)
+        assert {"created": 2} in results
+        assert sum(isinstance(r, HTTPException) and r.status_code == 409 for r in results) == 1
+        record = await db.payroll.find_one({"user_id": "a"})
+        assert record["source_rows"] == [2] and record["gross"] == 199.07
+        assert record["status"] == "submitted" and len(record["import_sha256"]) == 64
+        assert await db.payroll.find_one({"user_id": "ext:00000001"})
+        overlap = await preview(first=datetime(2030, 1, 1).date())
+        overlap.acknowledge_exclusions = True
+        with pytest.raises(HTTPException) as error:
+            await server.bulk_create_payroll(overlap, ADMIN)
+        assert error.value.status_code == 409
+        assert await db.payroll.count_documents({}) == 2
+        await db.payroll_previews.update_one({"_id": body.preview_id}, {"$set": {"expires_at": datetime(2000, 1, 1)}})
+        with pytest.raises(HTTPException) as error:
+            await server.bulk_create_payroll(body, ADMIN)
+        assert "expired" in error.value.detail
+    exercise(replica, monkeypatch, scenario)

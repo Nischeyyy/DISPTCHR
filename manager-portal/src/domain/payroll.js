@@ -13,6 +13,25 @@ export const locked = entry => entry && !['submitted', 'under_review'].includes(
 
 export const totalHours = entry => (entry.hours_regular ?? entry.hours_worked ?? 0) + (entry.hours_overtime ?? 0);
 
+export function importGrossCents(row) {
+  const rate = Number(row.pay_rate);
+  if (!/^\d+(?:\.\d{1,2})?$/.test(String(row.pay_rate)) || rate <= 0 || rate > 1000) return null;
+  return Math.round(Math.round(row.total_hours * 100) * Math.round(rate * 100) / 100);
+}
+
+export function importSelection(preview, rows, accepted) {
+  const selected = rows.filter(row => row.included);
+  if (selected.length < 1 || selected.length > 500) throw new Error('Select between 1 and 500 guards.');
+  if (preview.issues.length && !accepted) throw new Error('Review the excluded rows before saving.');
+  if (selected.some(row => importGrossCents(row) == null)) {
+    throw new Error('Each selected rate must be $0.01–$1,000 with at most two decimals.');
+  }
+  return {
+    preview_id: preview.preview_id, acknowledge_exclusions: accepted,
+    entries: selected.map(row => ({ lic_number: row.lic_number, pay_rate: Number(row.pay_rate) })),
+  };
+}
+
 export function summarizePayroll(records, guards) {
   const totals = new Map();
   let gross = 0, net = 0, hours = 0;

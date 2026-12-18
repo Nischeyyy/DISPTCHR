@@ -1,4 +1,18 @@
 import { expect, it } from 'vitest';
+import { importGrossCents, importSelection } from './payroll.js';
+
+it('requires a review for skipped rows and sends only licence selections and rates', () => {
+  const row = { included: true, lic_number: '01234567', pay_rate: '23.50', total_hours: 8.25, user_id: 'a' };
+  const preview = { preview_id: 'preview', issues: [{ row: 3 }] };
+  expect(importGrossCents(row)).toBe(19388);
+  expect(() => importSelection(preview, [row], false)).toThrow(/excluded/);
+  expect(importSelection(preview, [row, { ...row, included: false }], true)).toEqual({
+    preview_id: 'preview', acknowledge_exclusions: true, entries: [{lic_number: '01234567', pay_rate: 23.5}],
+  });
+  for (const pay_rate of ['0', '', '-1', '10.005', '1000.01']) {
+    expect(() => importSelection(preview, [{ ...row, pay_rate }], true)).toThrow(/rate/);
+  }
+});
 import { calculationBody, canChange, payrollBody, preview, statusOptions, summarizePayroll } from './payroll.js';
 
 it('groups by guard identity, includes overtime and excludes cancelled records', () => {

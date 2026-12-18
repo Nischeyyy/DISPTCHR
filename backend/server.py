@@ -30,7 +30,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import DocumentTooLarge
 from scheduling import ScheduleStore, parse_datetime_utc, validate_shift_interval
+from timesheet_import import parse_workbook
 from payroll_records import (
     FINAL, GUARD_FIELDS, check_transition, guard_period, pay_amounts, payroll_window, revision_filter,
 )
@@ -38,7 +40,7 @@ from guard_schedule import add_guard_locations, announcement_audience, available
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError, PyMongoError, ServerSelectionTimeoutError  # noqa: F401
+from pymongo.errors import BulkWriteError, DuplicateKeyError, PyMongoError, ServerSelectionTimeoutError  # noqa: F401
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -1088,6 +1090,8 @@ async def ensure_indexes():
     )
     await db.payroll.create_index("id", unique=True)
     await db.payroll.create_index("period_key", unique=True, sparse=True)
+    await db.payroll.create_index("import_shift_keys", unique=True, sparse=True)
+    await db.payroll_previews.create_index("expires_at", expireAfterSeconds=0)
     # Legacy push_tokens have no session binding and must never be used for delivery.
     await db.push_devices.create_index([("user_id", 1), ("family_id", 1)])
     await db.push_devices.create_index("expires_at", expireAfterSeconds=0)
@@ -3951,7 +3955,7 @@ async def admin_list_payroll(
     q: dict = {}
     if user_id: q["user_id"] = user_id
     if payroll_status: q["status"] = payroll_status
-    periods = await db.payroll.find(q, {"_id": 0}).sort("period_end", -1).to_list(None)
+    periods = await db.payroll.find(q, {"_id": 0, "import_shift_keys": 0}).sort("period_end", -1).to_list(None)
     if periods:
         uids = list({p["user_id"] for p in periods})
         fields = {"_id": 0, "id": 1, "full_name": 1, "employee_number": 1, "licence_number": 1}
@@ -4020,218 +4024,148 @@ async def admin_create_payroll(body: AdminCreatePayrollIn, admin=Depends(require
 
 # ── Timesheet Import ────────────────────────────────────────────────────────
 
-def _parse_timesheet_xlsx(data: bytes, from_date=None, to_date=None):
-    """Parse a client timesheet xlsx and return per-guard shift summaries."""
-    try:
-        import openpyxl
-    except ImportError:
-        raise HTTPException(500, "openpyxl not available on server. Contact admin.")
+async def payroll_matches(licences, session=None):
+    matches = {}
+    async for user in db.users.find(
+        {"licence_number": {"$in": list(licences)}, "role": "employee"},
+        {"_id": 0, "id": 1, "full_name": 1, "licence_number": 1}, session=session,
+    ):
+        key = user["licence_number"]
+        # An ambiguous licence must never select an arbitrary employee.
+        matches[key] = None if key in matches else user
+    return matches
 
-    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
-    ws = wb["Sheet1"] if "Sheet1" in wb.sheetnames else wb.active
 
-    guards: dict = {}
-    for r in range(2, ws.max_row + 1):
-        row = [ws.cell(r, c).value for c in range(1, 10)]
-        if not any(row):
-            continue
-        name_raw, lic_raw, date_val, project = row[0], row[1], row[2], row[3]
-        hours = float(row[7]) if row[7] is not None else 0.0
-
-        if not name_raw:
-            continue
-        name_str = str(name_raw).strip()
-        if not lic_raw and not date_val and not hours:
-            continue
-
-        # Parse shift date
-        shift_date = None
-        if isinstance(date_val, datetime):
-            shift_date = date_val.date()
-        elif isinstance(date_val, date):
-            shift_date = date_val
-
-        # Optional date-range filter
-        if shift_date and from_date and shift_date < from_date:
-            continue
-        if shift_date and to_date and shift_date > to_date:
-            continue
-
-        # Parse licence number (stored as float in some cells)
-        if lic_raw is not None:
-            try:
-                lic_str = str(int(float(lic_raw)))
-            except Exception:
-                lic_str = str(lic_raw).strip()
-        else:
-            m = re.search(r"(\d{7,10})$", name_str)
-            lic_str = m.group(1) if m else None
-        if not lic_str:
-            continue
-
-        # Clean name – strip {N} repeat-markers and embedded lic number at tail
-        clean = re.sub(r"\s*\{[^}]*\}", "", name_str).strip()
-        clean = re.sub(r"\s+\d{6,10}$", "", clean).strip()
-
-        if lic_str not in guards:
-            guards[lic_str] = {
-                "lic_number": lic_str, "guard_name": clean,
-                "total_hours": 0.0, "shift_count": 0,
-                "dates": [], "projects": [],
-            }
-        g = guards[lic_str]
-        g["total_hours"] += hours
-        g["shift_count"] += 1
-        if shift_date:
-            g["dates"].append(shift_date.isoformat())
-        proj = str(project).strip() if project else None
-        if proj and proj not in g["projects"]:
-            g["projects"].append(proj)
-
-    result = []
-    for g in guards.values():
-        ds = sorted(g["dates"])
-        result.append({
-            "lic_number":   g["lic_number"],
-            "guard_name":   g["guard_name"],
-            "total_hours":  round(g["total_hours"], 2),
-            "shift_count":  g["shift_count"],
-            "shift_dates":  ds,
-            "period_start": ds[0]  if ds else None,
-            "period_end":   ds[-1] if ds else None,
-            "projects":     g["projects"][:5],
-        })
-    result.sort(key=lambda x: x["guard_name"].upper())
-    return result
+_import_slots = asyncio.Semaphore(2)
 
 
 @api.post("/admin/payroll/parse-timesheet")
 async def parse_timesheet_upload(
     file: UploadFile = File(...),
-    from_date: Optional[str] = Query(None),
-    to_date: Optional[str] = Query(None),
+    from_date: Optional[date] = Query(None),
+    to_date: Optional[date] = Query(None),
     admin=Depends(require_admin),
 ):
-    data = await file.read()
-    if not data:
-        raise HTTPException(400, "The timesheet is empty")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "The timesheet must be 10 MB or smaller")
-    await scan_upload_or_reject(Path(file.filename or "timesheet.xlsx").name, data)
-    from_d = date.fromisoformat(from_date) if from_date else None
-    to_d   = date.fromisoformat(to_date)   if to_date   else None
-    try:
-        guards = _parse_timesheet_xlsx(data, from_d, to_d)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, f"Could not parse file: {exc}")
+    if from_date and to_date and from_date > to_date:
+        raise HTTPException(422, "Choose an end date on or after the start date.")
+    name = Path(file.filename or "").name
+    async with _import_slots:
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
+        if not data:
+            raise HTTPException(400, "The timesheet is empty")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "The timesheet must be 10 MB or smaller")
+        await scan_upload_or_reject(name, data)
+        preview = await asyncio.to_thread(parse_workbook, data, Path(name).suffix.lower(), from_date, to_date)
+    parsed = preview.pop("guards")
+    if len(parsed) > 5000:
+        raise HTTPException(413, "Split the workbook into batches of up to 5,000 guards.")
+    matches = await payroll_matches(g["lic_number"] for g in parsed)
+    guards = []
+    for group in parsed:
+        lic = group["lic_number"]
+        user = matches.get(lic)
+        if lic in matches and not user:
+            preview["issues"].extend({"row": row, "reason": "Multiple employee accounts have this licence."}
+                                     for row in group["source_rows"])
+            continue
+        group.update(user_id=user["id"] if user else None, matched_name=user["full_name"] if user else None,
+                     matched=bool(user))
+        guards.append(group)
 
-    if not guards:
-        raise HTTPException(400, "No valid shift rows found. Check the date range or file format.")
-
-    # Match guards in DB by licence_number field
-    lic_numbers = [g["lic_number"] for g in guards]
-    db_users = await db.users.find(
-        {"licence_number": {"$in": lic_numbers}},
-        {"_id": 0, "id": 1, "full_name": 1, "licence_number": 1},
-    ).to_list(5000)
-    lic_to_user = {u["licence_number"]: u for u in db_users}
-
-    matched = 0
-    for g in guards:
-        u = lic_to_user.get(g["lic_number"])
-        g["user_id"]      = u["id"]        if u else None
-        g["matched_name"] = u["full_name"] if u else None
-        g["matched"]      = bool(u)
-        if u:
-            matched += 1
-
+    preview["issues"].sort(key=lambda issue: issue["row"])
+    if not guards and not preview["issues"]:
+        raise HTTPException(422, "No shifts in this date range. Check the dates and worksheet.")
+    preview_id = str(uuid.uuid4())
+    if guards:
+        # Keep the authoritative figures server-side. No uploaded workbook is persisted.
+        try:
+            await db.payroll_previews.insert_one({
+                "_id": preview_id, "actor": admin["id"], "expires_at": now_utc() + timedelta(minutes=30),
+                "sha256": hashlib.sha256(data).hexdigest(), "exclusions": len(preview["issues"]), "guards": guards,
+            })
+        except DocumentTooLarge as exc:
+            raise HTTPException(413, "Preview too large. Choose a shorter pay period.") from exc
     return {
-        "guards":         guards,
-        "total_guards":   len(guards),
-        "total_shifts":   sum(g["shift_count"] for g in guards),
-        "total_hours":    round(sum(g["total_hours"] for g in guards), 2),
-        "matched_guards": matched,
+        **preview, "preview_id": preview_id,
+        "guards": [{k: v for k, v in row.items() if k not in ("shift_keys", "shift_dates")} for row in guards],
+        "total_guards": len(guards), "total_shifts": sum(g["shift_count"] for g in guards),
+        "total_hours": round(sum(g["total_hours"] for g in guards), 2),
+        "matched_guards": sum(g["matched"] for g in guards),
     }
 
 
-class BulkPayrollEntryIn(BaseModel):
-    lic_number: str = Field(min_length=1, max_length=100)
-    guard_name: str = Field(min_length=1, max_length=200)
-    user_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
-    period_start: str = Field(min_length=10, max_length=50)
-    period_end: str = Field(min_length=10, max_length=50)
-    pay_date: Optional[str] = Field(default=None, min_length=10, max_length=50)
-    hours_regular: float = Field(ge=0, le=1000)
+class ImportRate(BaseModel):
+    model_config = {"extra": "forbid"}
+    lic_number: str = Field(min_length=1, max_length=80)
     pay_rate: float = Field(gt=0, le=1000, multiple_of=0.01)
-    notes: Optional[str] = Field(default="", max_length=5000)
-    shift_count: Optional[int] = Field(default=None, ge=0, le=10_000)
-    shift_dates: Optional[List[str]] = Field(default=None, max_length=1000)
+
+
+class PayrollImportIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    preview_id: str = Field(min_length=36, max_length=36)
+    entries: List[ImportRate] = Field(min_length=1, max_length=500)
+    acknowledge_exclusions: bool = False
 
 
 @api.post("/admin/payroll/bulk-create", status_code=201)
-async def bulk_create_payroll(entries: List[BulkPayrollEntryIn], admin=Depends(require_admin)):
-    if not entries:
-        raise HTTPException(422, "At least one payroll entry is required")
-    if len(entries) > 500:
-        raise HTTPException(413, "A maximum of 500 payroll entries can be imported at once")
-    linked_ids = {entry.user_id for entry in entries if entry.user_id}
-    if linked_ids:
-        valid_ids = set(await db.users.distinct("id", {"id": {"$in": list(linked_ids)}, "role": "employee"}))
-        missing_ids = linked_ids - valid_ids
-        if missing_ids:
-            raise HTTPException(404, "One or more linked guards no longer exist")
+async def bulk_create_payroll(body: PayrollImportIn, admin=Depends(require_admin)):
+    rates = {item.lic_number: item.pay_rate for item in body.entries}
+    if len(rates) != len(body.entries):
+        raise HTTPException(422, "Select each guard once.")
     records = []
-    batch_keys: set[str] = set()
-    legacy_queries = []
-    for e in entries:
-        validate_payroll_period(e.period_start, e.period_end, e.pay_date)
-        payroll_user_id = e.user_id or f"ext:{e.lic_number}"
-        period_key = payroll_period_key(payroll_user_id, e.period_start, e.period_end)
-        if period_key in batch_keys:
-            raise HTTPException(409, "The import contains duplicate guard payroll periods")
-        batch_keys.add(period_key)
-        legacy_queries.append({
-            "status": {"$ne": "cancelled"},
-            "user_id": payroll_user_id,
-            "period_start": {"$regex": f"^{re.escape(e.period_start[:10])}"},
-            "period_end": {"$regex": f"^{re.escape(e.period_end[:10])}"},
-        })
-        amounts = pay_amounts(e.hours_regular, 0, e.pay_rate, 1.5, 0, [])
-        records.append({
-            "id":               str(uuid.uuid4()),
-            "user_id":          payroll_user_id,
-            "period_key":       period_key,
-            "lic_number":       e.lic_number,
-            "guard_name_import": e.guard_name,
-            "period_start":     e.period_start,
-            "period_end":       e.period_end,
-            "pay_date":         e.pay_date or e.period_end,
-            "hours_regular":    e.hours_regular,
-            "hours_overtime":   0.0,
-            **amounts,
-            "revision":         0,
-            "deductions":       [],
-            "status":           "submitted",
-            "notes":            e.notes or "",
-            "paid_via":         None,
-            "pay_stub_url":     None,
-            "imported":         True,
-            "shift_count":      e.shift_count,
-            "shift_dates":      e.shift_dates or [],
-            "created_by":       admin["id"],
-            "created_at":       iso(now_utc()),
-        })
-    if await db.payroll.find_one({"$or": legacy_queries}, {"_id": 1}):
-        raise HTTPException(409, "A payroll record already exists for one or more imported periods")
+    conflict = "A selected shift or pay period was already imported. No new drafts were saved."
+
+    async def commit(session):
+        records.clear()
+        preview = await db.payroll_previews.find_one({
+            "_id": body.preview_id, "actor": admin["id"], "expires_at": {"$gt": now_utc()},
+        }, session=session)
+        if not preview:
+            raise HTTPException(409, "Preview expired or unavailable. Preview the file again.")
+        if preview["exclusions"] and not body.acknowledge_exclusions:
+            raise HTTPException(422, "Review and acknowledge the excluded rows first.")
+        selected = [g for g in preview["guards"] if g["lic_number"] in rates]
+        if len(selected) != len(rates):
+            raise HTTPException(409, "The selection differs from the preview. Preview the file again.")
+        matches = await payroll_matches(rates, session)
+        legacy = []
+        for g in selected:
+            lic = g["lic_number"]
+            match = matches.get(lic)
+            if (lic in matches and not match) or (match and match["id"]) != g["user_id"]:
+                raise HTTPException(409, "An employee licence changed. Preview the file again.")
+            uid = g["user_id"] or f"ext:{lic}"
+            start, end = g["period_start"], g["period_end"]
+            legacy.append({"user_id": uid, "period_start": {"$regex": f"^{start}"},
+                           "period_end": {"$regex": f"^{end}"}})
+            records.append({
+                "id": str(uuid.uuid4()), "user_id": uid, "period_key": payroll_period_key(uid, start, end),
+                "lic_number": lic, "guard_name_import": g["guard_name"],
+                "period_start": start, "period_end": end, "pay_date": end,
+                "hours_regular": g["total_hours"], "hours_overtime": 0.0,
+                **pay_amounts(g["total_hours"], 0, rates[lic], 1.5, 0, []),
+                "revision": 0, "deductions": [], "status": "submitted", "paid_via": None,
+                "notes": f"Imported from timesheet · {g['shift_count']} shifts · " + ", ".join(g["projects"]),
+                "pay_stub_url": None, "imported": True, "shift_count": g["shift_count"],
+                "shift_dates": g["shift_dates"], "source_rows": g["source_rows"],
+                "import_sha256": preview["sha256"], "import_shift_keys": g["shift_keys"],
+                "created_by": admin["id"], "created_at": iso(now_utc()),
+            })
+        if await db.payroll.find_one({"status": {"$ne": "cancelled"}, "$or": legacy}, {"_id": 1}, session=session):
+            raise HTTPException(409, conflict)
+        await db.payroll.insert_many([dict(row) for row in records], session=session)
+
     try:
-        await schedules.run(lambda session: db.payroll.insert_many([dict(row) for row in records], session=session))
-    except DuplicateKeyError:
-        await db.payroll.delete_many({"id": {"$in": [record["id"] for record in records]}})
-        raise HTTPException(409, "A payroll record already exists for one or more imported periods")
-    for record in records:
-        record.pop("_id", None)
+        await schedules.run(commit)
+    except (DuplicateKeyError, BulkWriteError) as exc:
+        # Standalone development MongoDB cannot roll back an ordered partial insert.
+        if isinstance(exc, BulkWriteError):
+            errors = exc.details.get("writeErrors", [])
+            if not errors or any(item["code"] != 11000 for item in errors):
+                raise
+        await db.payroll.delete_many({"id": {"$in": [row["id"] for row in records]}})
+        raise HTTPException(409, conflict) from exc
     return {"created": len(records)}
 
 
@@ -4273,6 +4207,14 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
         raise HTTPException(400, "No fields to update")
     check_transition(current, update)
     merged = {**current, **update}
+    if current.get("imported") and (
+        merged["user_id"] != current["user_id"] or
+        (merged["status"] != current["status"] and merged["status"] in {"approved", "released"})
+    ):
+        licence = current.get("lic_number")
+        match = (await payroll_matches([licence])).get(licence)
+        if not match or match["id"] != merged["user_id"]:
+            raise HTTPException(409, "Link this import to one employee with the same licence before approval.")
     validate_payroll_period(merged["period_start"], merged["period_end"], merged.get("pay_date"))
     if not str(merged["user_id"]).startswith("ext:") and not await db.users.find_one(
         {"id": merged["user_id"], "role": "employee"}, {"_id": 1}
@@ -4334,8 +4276,11 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
             update["pay_stub_url"] = generated
 
     async def commit(session):
+        mutation = {"$set": update}
+        if target == "cancelled":
+            mutation["$unset"] = {"import_shift_keys": ""}
         updated = await db.payroll.find_one_and_update(
-            revision_filter(current), {"$set": update}, projection={"_id": 0},
+            revision_filter(current), mutation, projection={"_id": 0, "import_shift_keys": 0},
             return_document=ReturnDocument.AFTER, session=session,
         )
         if not updated:

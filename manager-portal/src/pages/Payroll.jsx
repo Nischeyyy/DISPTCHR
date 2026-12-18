@@ -1,5 +1,6 @@
 import { useEffect, useState, useMemo } from 'react';
 import { api } from '../api/client.js';
+import { importGrossCents, importSelection } from '../domain/payroll.js';
 import { calculationBody, canChange, locked, payrollBody, preview, statusOptions, totalHours, summarizePayroll } from '../domain/payroll.js';
 import PageHeader from '../components/PageHeader.jsx';
 import Badge from '../components/Badge.jsx';
@@ -191,6 +192,7 @@ export default function Payroll() {
   const [importResult, setImportResult] = useState(null);
   const [importError, setImportError] = useState('');
   const [importGlobalRate, setImportGlobalRate] = useState('');
+  const [acceptExclusions, setAcceptExclusions] = useState(false);
 
   // ── Timesheet column settings ──
   const TS_COLS = [
@@ -287,7 +289,7 @@ export default function Payroll() {
     setImportToDate(''); setImportDefaultRate(''); setImportError('');
     setImportPreview(null); setImportRows([]); setImportSearch(''); setImportResult(null);
   }
-  function closeImport() { setImportStage(null); }
+  function closeImport() { if (!importParsing && !importCreating) setImportStage(null); }
 
   async function handleParseTimesheet(e) {
     e.preventDefault();
@@ -300,7 +302,7 @@ export default function Payroll() {
       if (importFromDate) params.set('from_date', importFromDate);
       if (importToDate)   params.set('to_date', importToDate);
       const data = await api.parseTimesheet(fd, params.toString());
-      setImportPreview(data);
+      setImportPreview(data); setAcceptExclusions(false); setImportGlobalRate(''); setImportSearch('');
       setImportRows(data.guards.map(g => ({ ...g, pay_rate: importDefaultRate, included: true })));
       setImportStage('preview');
     } catch (err) { setImportError(err.message); } finally { setImportParsing(false); }
@@ -314,21 +316,11 @@ export default function Payroll() {
   }
 
   async function handleBulkCreate() {
-    const selected = importRows.filter(r => r.included && r.period_start && r.period_end);
-    if (!selected.length) return;
+    if (importCreating) return;
     setImportCreating(true); setImportError('');
     try {
-      const entries = selected.map(r => ({
-        lic_number: r.lic_number, guard_name: r.guard_name,
-        user_id: r.user_id || null,
-        period_start: r.period_start, period_end: r.period_end,
-        hours_regular: r.total_hours,
-        pay_rate: Number(r.pay_rate) || 0,
-        shift_count: r.shift_count || 0,
-        shift_dates: r.shift_dates || [],
-        notes: `Imported from timesheet · ${r.shift_count} shift${r.shift_count !== 1 ? 's' : ''} · ${r.projects?.slice(0,3).join(', ') || ''}`.trim().replace(/·\s*$/, ''),
-      }));
-      const res = await api.bulkCreatePayroll(entries);
+      const payload = importSelection(importPreview, importRows, acceptExclusions);
+      const res = await api.bulkCreatePayroll(payload);
       setImportResult(res); setImportStage('done'); await load();
     } catch (err) { setImportError(err.message); } finally { setImportCreating(false); }
   }
@@ -935,6 +927,7 @@ export default function Payroll() {
               </div>
               <div className="border border-gray-200 rounded-xl overflow-hidden max-h-56 overflow-y-auto">
                 {guards
+                  .filter(g => g.licence_number === linkEntry.lic_number)
                   .filter(g => !linkSearch || g.full_name?.toLowerCase().includes(linkSearch.toLowerCase()) || g.licence_number?.includes(linkSearch))
                   .map(g => (
                     <label key={g.id}
@@ -947,8 +940,8 @@ export default function Payroll() {
                       </div>
                     </label>
                   ))}
-                {guards.filter(g => !linkSearch || g.full_name?.toLowerCase().includes(linkSearch.toLowerCase()) || g.licence_number?.includes(linkSearch)).length === 0 && (
-                  <p className="text-center py-6 text-sm text-gray-400">No guards match — check the Guards directory.</p>
+                {!guards.some(g => g.licence_number === linkEntry.lic_number && (!linkSearch || g.full_name?.toLowerCase().includes(linkSearch.toLowerCase()) || g.licence_number?.includes(linkSearch))) && (
+                  <p className="text-center py-6 text-sm text-gray-600">No match. Verify this licence in the Guards directory and refresh payroll.</p>
                 )}
               </div>
             </div>
@@ -1142,9 +1135,10 @@ export default function Payroll() {
 
             {/* File drop zone */}
             <div>
-              <label className="label">Timesheet File (.xlsx)</label>
+              <label className="label">Timesheet file (.xlsx or .xls)</label>
+              <p className="text-xs text-gray-600 mb-2">Use Main Sheet, Sheet1 or a single tab. Put Name, Licence, Date and Project in A–D, shift hours in H. Use Excel dates or YYYY-MM-DD. Maximum 10 MB.</p>
               <label className={`flex flex-col items-center justify-center gap-3 border-2 border-dashed rounded-xl p-8 cursor-pointer transition-colors ${importFile ? 'border-green-400 bg-green-50' : 'border-gray-200 hover:border-gray-400 bg-gray-50'}`}>
-                <input type="file" accept=".xlsx,.xls" className="hidden" required
+                <input type="file" accept=".xlsx,.xls" className="hidden" required={!importFile} aria-label="Timesheet file"
                   onChange={e => setImportFile(e.target.files[0] || null)} />
                 {importFile ? (
                   <>
@@ -1186,7 +1180,7 @@ export default function Payroll() {
               <label className="label">Default Pay Rate ($ / hr)</label>
               <div className="relative w-48">
                 <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">$</span>
-                <input type="number" step="0.01" min="0.01" max="1000" className="input pl-6" value={importDefaultRate}
+                <input type="number" step="0.01" min="0.01" max="1000" className="input pl-6" aria-label="Default pay rate" value={importDefaultRate}
                   onChange={e => setImportDefaultRate(e.target.value)} required />
               </div>
               <p className="text-xs text-gray-400 mt-1">You can override per-guard in the next step.</p>
@@ -1230,17 +1224,28 @@ export default function Payroll() {
         );
         const selectedCount = importRows.filter(r => r.included).length;
         const selectedHours = importRows.filter(r => r.included).reduce((s, r) => s + r.total_hours, 0);
-        const selectedGross = importRows.filter(r => r.included).reduce((s, r) => s + (r.total_hours * (Number(r.pay_rate) || 0)), 0);
+        const selected = importRows.filter(r => r.included);
+        const invalidRate = selected.some(row => importGrossCents(row) == null);
+        const selectedGross = selected.reduce((s, row) => s + (importGrossCents(row) ?? 0), 0) / 100;
         return (
           <Modal title="Import Preview" onClose={closeImport} size="xl">
             {importError && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2 mb-4">{importError}</p>}
+            <p className="text-sm mb-3">Preview expires in 30 minutes. {importPreview.outside_period} rows outside the date range. Drafts start with regular hours only. Review overtime and withholding before approval.</p>
+            {importPreview.issues.length > 0 && <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm">
+              <strong>{importPreview.issues.length} excluded rows</strong>
+              <ul className="max-h-36 overflow-auto my-2">
+                {importPreview.issues.map(issue => <li key={issue.row}>Row {issue.row} — {issue.reason}</li>)}
+              </ul>
+              {importRows.length ? <label><input type="checkbox" checked={acceptExclusions} onChange={e => setAcceptExclusions(e.target.checked)} /> I reviewed the exclusions and want to import only the remaining shifts.</label>
+                : <p>No valid shifts. Correct the workbook and upload it again.</p>}
+            </div>}
 
             {/* Summary bar */}
             <div className="grid grid-cols-4 gap-3 mb-4">
               {[
                 { label: 'Guards found',    value: importPreview.total_guards },
                 { label: 'Total shifts',    value: importPreview.total_shifts },
-                { label: 'Total hours',     value: `${importPreview.total_hours.toFixed(1)}h` },
+                { label: 'Total hours',     value: `${importPreview.total_hours.toFixed(2)}h` },
                 { label: 'Matched to DB',   value: `${importPreview.matched_guards} / ${importPreview.total_guards}` },
               ].map(s => (
                 <div key={s.label} className="bg-gray-50 border border-gray-100 rounded-xl px-4 py-3 text-center">
@@ -1265,9 +1270,9 @@ export default function Payroll() {
                 <div className="relative w-28">
                   <span className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 text-xs">$</span>
                   <input type="number" step="0.01" min="0" placeholder="rate" className="input pl-5 py-1.5 text-sm w-full"
-                    value={importGlobalRate} onChange={e => setImportGlobalRate(e.target.value)}
-                    onBlur={() => { if (importGlobalRate) applyGlobalRate(importGlobalRate); }} />
+                    value={importGlobalRate} onChange={e => setImportGlobalRate(e.target.value)} />
                 </div>
+                <button type="button" className="btn-secondary" disabled={!importGlobalRate} onClick={() => applyGlobalRate(importGlobalRate)}>Apply to all</button>
               </div>
             </div>
 
@@ -1290,10 +1295,9 @@ export default function Payroll() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {filtered.map((row, fi) => {
+                    {filtered.map(row => {
                       const realIdx = importRows.findIndex(r => r.lic_number === row.lic_number);
-                      const gross = row.total_hours * (Number(row.pay_rate) || 0);
-                      const visibleCols = 1 + Object.values(tsSettings).filter(Boolean).length;
+                      const gross = importGrossCents(row);
                       return (
                         <tr key={row.lic_number} className={`transition-colors ${row.included ? 'hover:bg-gray-50' : 'opacity-40 bg-gray-50'}`}>
                           <td className="table-cell text-center">
@@ -1306,20 +1310,20 @@ export default function Payroll() {
                             <td className="table-cell text-center">
                               {row.matched ? (
                                 <span className="inline-flex items-center gap-1 text-xs text-green-700 bg-green-50 border border-green-200 rounded-full px-2 py-0.5">
-                                  <CheckCircle2 size={11} /> Matched
+                                  <CheckCircle2 size={11} /> {row.matched_name}
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5">
-                                  <Users size={11} /> New
+                                  <Users size={11} /> Unlinked
                                 </span>
                               )}
                             </td>
                           )}
                           {tsSettings.shifts   && <td className="table-cell text-right text-gray-600">{row.shift_count}</td>}
-                          {tsSettings.hours    && <td className="table-cell text-right font-mono">{row.total_hours.toFixed(1)}h</td>}
+                          {tsSettings.hours    && <td className="table-cell text-right font-mono">{row.total_hours.toFixed(2)}h</td>}
                           {tsSettings.period   && (
                             <td className="table-cell text-xs text-gray-500">
-                              {row.period_start ? row.period_start.slice(5) : '—'} → {row.period_end ? row.period_end.slice(5) : '—'}
+                              {row.period_start} → {row.period_end}
                             </td>
                           )}
                           {tsSettings.projects && (
@@ -1329,14 +1333,14 @@ export default function Payroll() {
                             <td className="table-cell text-right">
                               <div className="relative w-24 ml-auto">
                                 <span className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 text-xs">$</span>
-                                <input type="number" step="0.01" min="0"
+                                <input type="number" step="0.01" min="0.01" max="1000" aria-label={`Rate for ${row.guard_name}`}
                                   className="input pl-4 py-1 text-xs text-right w-full font-mono"
                                   value={row.pay_rate}
                                   onChange={e => updateImportRow(realIdx, 'pay_rate', e.target.value)} />
                               </div>
                             </td>
                           )}
-                          {tsSettings.gross && <td className="table-cell text-right font-semibold text-gray-900">${gross.toFixed(2)}</td>}
+                          {tsSettings.gross && <td className="table-cell text-right font-semibold text-gray-900">{gross == null ? 'Check rate' : '$' + (gross / 100).toFixed(2)}</td>}
                         </tr>
                       );
                     })}
@@ -1349,6 +1353,8 @@ export default function Payroll() {
             </div>
 
             {/* Footer summary + action */}
+            {invalidRate && <p role="alert">Check selected rates. Use $0.01–$1,000 with at most two decimals.</p>}
+            {selectedCount > 500 && <p role="alert">Select at most 500 guards per batch.</p>}
             <div className="bg-gray-900 rounded-xl px-5 py-4 flex items-center justify-between gap-4">
               <div className="flex gap-6">
                 <div>
@@ -1357,19 +1363,19 @@ export default function Payroll() {
                 </div>
                 <div>
                   <p className="text-gray-400 text-xs uppercase tracking-wider">Total Hours</p>
-                  <p className="text-white font-bold">{selectedHours.toFixed(1)}h</p>
+                  <p className="text-white font-bold">{selectedHours.toFixed(2)}h</p>
                 </div>
                 <div>
                   <p className="text-gray-400 text-xs uppercase tracking-wider">Total Gross</p>
-                  <p className="text-white font-bold">${selectedGross.toFixed(2)}</p>
+                  <p className="text-white font-bold">{invalidRate ? '—' : '$' + selectedGross.toFixed(2)}</p>
                 </div>
               </div>
               <div className="flex gap-3">
                 <button className="px-4 py-2 rounded-lg border border-gray-600 text-gray-300 hover:text-white text-sm font-medium transition-colors"
-                  onClick={() => setImportStage('upload')}>← Back</button>
+                  disabled={importCreating} onClick={() => setImportStage('upload')}>← Back</button>
                 <button
                   onClick={handleBulkCreate}
-                  disabled={importCreating || selectedCount === 0}
+                  disabled={importCreating || selectedCount === 0 || selectedCount > 500 || invalidRate || (importPreview.issues.length > 0 && !acceptExclusions)}
                   className="px-5 py-2 rounded-lg bg-white text-gray-900 text-sm font-bold hover:bg-gray-100 transition-colors disabled:opacity-50">
                   {importCreating ? 'Creating…' : `Create ${selectedCount} Payroll Record${selectedCount !== 1 ? 's' : ''}`}
                 </button>
@@ -1386,7 +1392,7 @@ export default function Payroll() {
               <CheckCircle2 size={36} className="text-green-600" />
             </div>
             <div>
-              <p className="text-gray-900 font-bold text-xl">{importResult?.created ?? 0} payroll records created</p>
+              <p className="text-gray-900 font-bold text-xl">{importResult?.created ?? 0} payroll {importResult?.created === 1 ? 'record' : 'records'} created</p>
               <p className="text-gray-500 text-sm mt-1">All entries are in <strong>Submitted</strong> status — review and approve as needed.</p>
             </div>
             <button className="btn-primary mt-4" onClick={closeImport}>Done</button>
