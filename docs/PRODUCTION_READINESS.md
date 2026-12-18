@@ -17,7 +17,7 @@ No fake business records, demo accounts, default passwords, or development authe
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
 | Backend automated tests | Green | [Workforce checks](https://github.com/Nischeyyy/DISPTCHR/actions/runs/50044612590) cover 84 core and security tests, 28 API workflows and 6 worker and monitoring tests against disposable MongoDB |
 | Packaged workforce services | Green | Encrypted private file upload and download, scanner rejection, rate limits, protected metrics and readiness recovery after independent Redis, scanner and object store outages passed in isolation. |
-| Manager Portal | Green | 20 tests and production build passed, including local shift times and daylight saving time validation |
+| Manager Portal | Green | 24 tests and production build passed, including expired sessions, failed sign-out, local shift times and daylight saving time validation |
 | Ds Panel database | Green | Schema 26 repairs double-encoded JSON fields. Five business workflows passed on PostgreSQL 17. Production verifies the database certificate and hostname. |
 | Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50044612994) include PostgreSQL 17 backup and restore, migration of 19 synthetic documents to encrypted storage, repeat migration, scanner rejection, private file access, TypeScript, production build, container build and liveness. |
 | Cross-application access | Green | The [paired API job](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50045132276) runs the panel client against a pinned workforce backend. It verifies manager and guard creation, assigned sites, scheduling, shift retrieval and immediate access revocation. |
@@ -26,6 +26,14 @@ No fake business records, demo accounts, default passwords, or development authe
 | Integrated local runtime | Green | API, gateway, Manager Portal, Disptchr Panel, control connection, MongoDB, and notification worker health verified |
 
 ## Completed full-stack capabilities
+
+### Director and manager sign-in
+
+The [packaged browser exercise](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50200111555) passed on an isolated HTTPS network. It checks the director login, rejection of a reused recovery code, creation of a manager through Access & Roles, Manager Portal login, and backend denial of a disabled manager's previously authenticated session. The release check must pass again on the exact pair being promoted.
+
+The portal now keeps the signed-in profile in memory and removes profiles saved by older versions. It rechecks permissions on focus and every 15 seconds. A rejected session returns the browser to sign-in. A failed sign-out displays a retry option because the browser may still hold a valid session.
+
+For production Ds Panel, use a separate migration job with `DATABASE_DIRECT_URL`. Run schema migration and apply the restricted runtime role before starting the web service. Only the restricted database URL belongs on the web service. The panel README describes the release checks and recurring file cleanup jobs.
 
 ### Scheduling consistency
 

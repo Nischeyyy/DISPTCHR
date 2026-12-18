@@ -21,23 +21,21 @@ const LiveLocations = lazy(() => import('./pages/LiveLocations.jsx'));
 
 // Pathless layout wrapper — only protects its children, doesn't compete with "/"
 function ProtectedLayout() {
-  const [state, setState] = useState('checking');
+  const [user, setUser] = useState(undefined);
   useEffect(() => {
     let active = true;
     api.me().then((user) => {
       if (!active) return;
-      localStorage.setItem('mgr_user', JSON.stringify(user));
-      setState('authorized');
+      setUser(user);
     }).catch(() => {
       if (!active) return;
-      localStorage.removeItem('mgr_user');
-      setState('denied');
+      setUser(null);
     });
     return () => { active = false; };
   }, []);
-  if (state === 'checking') return <div className="min-h-screen grid place-items-center text-sm text-gray-500">Verifying your session…</div>;
-  if (state === 'denied') return <Navigate to="/" replace />;
-  return <Layout />;
+  if (user === undefined) return <div className="min-h-screen grid place-items-center text-sm text-gray-500">Verifying your session…</div>;
+  if (!user) return <Navigate to="/" replace />;
+  return <Layout initialUser={user} />;
 }
 
 export default function App() {

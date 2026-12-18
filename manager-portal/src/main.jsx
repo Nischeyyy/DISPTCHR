@@ -4,6 +4,8 @@ import App from './App.jsx'
 import './index.css'
 
 const root = document.getElementById('root')
+// Remove the profile stored by earlier portal versions, including on shared devices.
+try { localStorage.removeItem('mgr_user') } catch { /* Browser storage may be disabled. */ }
 
 if (!root) {
   console.error('[Manager] #root element not found!')

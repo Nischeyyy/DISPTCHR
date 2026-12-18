@@ -23,7 +23,6 @@ export default function Login() {
         setLoading(false);
         return;
       }
-      localStorage.setItem('mgr_user', JSON.stringify(data.user));
       navigate(firstAllowedManagerPath(data.user), { replace: true });
     } catch (err) {
       setError(err.message || 'Invalid credentials');

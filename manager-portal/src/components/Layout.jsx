@@ -95,13 +95,14 @@ function NavItem({ item, sosCount, onClick }) {
   );
 }
 
-export default function Layout() {
+export default function Layout({ initialUser }) {
   const navigate = useNavigate();
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sosAlerts, setSosAlerts] = useState([]);
   const [sosBannerDismissed, setSosBannerDismissed] = useState(false);
-  const [user, setUser] = useState(() => JSON.parse(localStorage.getItem('mgr_user') || '{}'));
+  const [user, setUser] = useState(initialUser);
+  const [logoutFailed, setLogoutFailed] = useState(false);
   const previousSos = useRef(new Set());
   const [sosUnavailable, setSosUnavailable] = useState(false);
   const canUseSos = hasManagerPermission(user, MANAGER_PERMISSIONS.sos);
@@ -146,26 +147,43 @@ export default function Layout() {
 
   useEffect(() => {
     let active = true;
+    let checking = false;
     async function syncAccess() {
+      if (checking) return;
+      checking = true;
       try {
         const currentUser = await api.me();
-        if (!active || !currentUser) return;
-        localStorage.setItem('mgr_user', JSON.stringify(currentUser));
+        if (!active) return;
+        if (currentUser.id !== initialUser.id) {
+          // A different manager signed in from another tab. Discard the old page.
+          window.location.replace('/manager/');
+          return;
+        }
         setUser(currentUser);
-      } catch (_) {}
+      } catch {
+        // A 401 redirects in the API client. Retry transient network failures.
+      } finally {
+        checking = false;
+      }
     }
-    syncAccess();
+    window.addEventListener('focus', syncAccess);
+    window.addEventListener('pageshow', syncAccess);
     const timer = setInterval(syncAccess, 15000);
     return () => {
       active = false;
+      window.removeEventListener('focus', syncAccess);
+      window.removeEventListener('pageshow', syncAccess);
       clearInterval(timer);
     };
-  }, []);
+  }, [initialUser.id]);
 
   async function logout() {
-    try { await api.logout(); } catch { /* local sign-out still completes */ }
-    localStorage.removeItem('mgr_user');
-    navigate('/');
+    try {
+      await api.logout();
+      navigate('/', { replace: true });
+    } catch {
+      setLogoutFailed(true);
+    }
   }
 
   let currentPageTitle = 'Dashboard';
@@ -252,6 +270,9 @@ export default function Layout() {
 
       {/* Main */}
       <div className="flex-1 flex flex-col overflow-hidden bg-white">
+        {logoutFailed && <div role="alert" className="bg-red-50 p-3 text-sm text-red-900">
+          Sign-out could not be confirmed. Check your connection and <button className="underline" onClick={logout}>try again</button>.
+        </div>}
 
         {/* === GLOBAL SOS EMERGENCY BANNER === */}
         {canUseSos && sosUnavailable && (

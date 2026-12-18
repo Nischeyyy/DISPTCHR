@@ -13,9 +13,8 @@ async function request(method, path, body, formData) {
   });
 
   if (res.status === 401 && path !== '/auth/login' && path !== '/auth/manager-login') {
-    localStorage.removeItem('mgr_user');
-    window.location.href = '/manager';
-    return;
+    window.location.replace('/manager/');
+    throw new Error('Your session has expired. Sign in again.');
   }
 
   if (res.status === 204) return null;
@@ -35,7 +34,11 @@ export const api = {
   // Auth
   login: (email, password, mfaCode) => request('POST', '/auth/manager-login', { email, password, mfa_code: mfaCode }),
   logout: () => request('POST', '/auth/logout'),
-  me: () => request('GET', '/auth/me'),
+  me: async () => {
+    const user = await request('GET', '/auth/me');
+    if (!user?.id || user.role !== 'admin') throw new Error('Manager account required.');
+    return user;
+  },
 
   // Dashboard
   dashboard: () => request('GET', '/admin/dashboard'),
