@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import AssignmentFields from '../components/AssignmentFields.jsx';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
 import Modal from '../components/Modal.jsx';
@@ -111,26 +112,12 @@ export default function OpenShifts() {
           <form onSubmit={handleSave} className="space-y-4">
             {error && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
             <div className="grid grid-cols-2 gap-4">
-              <div className="col-span-2">
-                <label className="label">Permanent Site <span className="font-normal text-gray-400">(optional)</span></label>
-                <select className="input" value={form.site_id} onChange={f('site_id')}>
-                  <option value="">— No permanent site —</option>
-                  {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                </select>
-              </div>
-              <div className="col-span-2">
-                <label className="label">Temporary Assignment <span className="font-normal text-gray-400">(optional)</span></label>
-                <select className="input" value={form.project_id} onChange={e => { const project = projects.find(p => p.id === e.target.value); setForm(p => ({ ...p, project_id: e.target.value, site_id: project?.site_id || p.site_id })); }}>
-                  <option value="">— No temporary assignment —</option>
-                  {projects.map(p => <option key={p.id} value={p.id}>{p.name}{p.code ? ` · ${p.code}` : ''} · {p.start_date || 'date pending'}</option>)}
-                </select>
-                <p className="mt-1 text-xs text-gray-400">Choose at least one work location.</p>
-              </div>
+              <AssignmentFields form={form} setForm={setForm} sites={sites} projects={projects} />
               <p className="col-span-2 text-xs text-gray-500">Times shown in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
               <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>
               <div><label className="label">End</label><input type="datetime-local" className="input" value={form.end} onChange={f('end')} required /></div>
               <div><label className="label">Role</label><input className="input" value={form.role} onChange={f('role')} /></div>
-              <div><label className="label">Pay Rate ($/hr)</label><input type="number" step="0.01" className="input" value={form.pay_rate} onChange={f('pay_rate')} /></div>
+              <label><span className="label">Pay Rate ($/hr)</span><input type="number" min="0" max="1000" step="0.01" className="input" value={form.pay_rate} onChange={f('pay_rate')} required /></label>
               <div><label className="label">Available Spots</label><input type="number" min={1} className="input" value={form.spots_available} onChange={f('spots_available')} /></div>
               <label className="col-span-2 flex items-center gap-2 text-sm font-medium text-gray-700">
                 <input type="checkbox" checked={form.urgent} onChange={e => setForm(p => ({ ...p, urgent: e.target.checked }))} /> Mark as urgent

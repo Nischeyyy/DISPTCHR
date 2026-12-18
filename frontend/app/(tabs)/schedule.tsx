@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl, Animated } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { light } from "@/src/theme/light";
 import { api } from "@/src/api/client";
+import { assignmentDetails, deviceTimeZone } from "@/src/utils/assignment";
 import { tap } from "@/src/utils/haptics";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
@@ -68,41 +69,45 @@ export default function Schedule() {
     return weeks;
   }, [monthCursor]);
 
+  const version = useRef(0);
   const load = useCallback(async () => {
+    const request = ++version.current;
     setFetching(true);
     setLoadError("");
+    const [start, end, update] = view === "week"
+      ? [weekAnchor, weekEnd, setWeekShifts] as const
+      : view === "month"
+        ? [monthCursor, new Date(monthCursor.getFullYear(), monthCursor.getMonth() + 1, 1), setMonthShifts] as const
+        : [calGrid[0][0].date, addDays(calGrid[calGrid.length - 1][6].date, 1), setCalShifts] as const;
     try {
-      const [statsData] = await Promise.all([api("/schedule/stats")]);
+      const [statsData, data] = await Promise.all([
+        api(`/schedule/stats?time_zone=${deviceTimeZone()}&sunday=true`),
+        api(`/schedule?start=${start.toISOString()}&end=${end.toISOString()}`),
+      ]);
+      if (version.current !== request) return;
       setStats(statsData);
-      if (view === "week") {
-        const d = await api(`/schedule?start=${weekAnchor.toISOString()}&end=${weekEnd.toISOString()}`);
-        setWeekShifts(d.shifts || []);
-      } else if (view === "month") {
-        const d = await api(`/schedule?range=month`);
-        setMonthShifts(d.shifts || []);
-      } else {
-        const gridStart = calGrid[0][0].date;
-        const gridEnd = addDays(calGrid[calGrid.length - 1][6].date, 1);
-        const d = await api(`/schedule?start=${gridStart.toISOString()}&end=${gridEnd.toISOString()}`);
-        setCalShifts(d.shifts || []);
-      }
+      update(data.shifts || []);
     } catch (error) {
-      setLoadError(errorMessage(error, "Unable to load your schedule."));
+      if (version.current === request) setLoadError(errorMessage(error, "Unable to load your schedule."));
     } finally {
-      setFetching(false);
-      setInitialLoading(false);
+      if (version.current === request) {
+        setFetching(false);
+        setInitialLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [view, weekAnchor, weekEnd, calGrid]);
+  }, [view, weekAnchor, weekEnd, calGrid, monthCursor]);
 
-  useFocusEffect(useCallback(() => { load(); }, [load]));
+  useFocusEffect(useCallback(() => {
+    void load();
+    const timer = setInterval(() => { void load(); }, 30_000);
+    return () => {
+      version.current++;
+      clearInterval(timer);
+    };
+  }, [load]));
 
-  // Background refresh every 30 s — manager shift changes appear automatically.
-  useEffect(() => {
-    const t = setInterval(() => { load(); }, 30_000);
-    return () => clearInterval(t);
-  }, [load]);
-
-  const onRefresh = async () => { setRefreshing(true); await load(); setRefreshing(false); };
+  const onRefresh = () => { setRefreshing(true); void load(); };
 
   const jumpToToday = () => {
     tap();
@@ -130,7 +135,7 @@ export default function Schedule() {
     return calShifts.filter((s) => isSameDay(new Date(s.start), selectedDay)).sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
   }, [calShifts, selectedDay]);
 
-  if (!initialLoading && loadError && !stats) {
+  if (!initialLoading && loadError) {
     return <SafeAreaView style={styles.safe}><LoadError message={loadError} onRetry={load} /></SafeAreaView>;
   }
 
@@ -235,6 +240,16 @@ export default function Schedule() {
 
           {view === "month" && (
             <>
+              <View style={styles.rangeRow}>
+                <Text style={styles.rangeText}>{fmtMonthYear(monthCursor)}</Text>
+                <View style={styles.navBtns}>
+                  {[-1, 1].map(delta => <Pressable key={delta} style={styles.navBtn}
+                    accessibilityLabel={delta < 0 ? "Previous month" : "Next month"}
+                    onPress={() => setMonthCursor(new Date(monthCursor.getFullYear(), monthCursor.getMonth() + delta, 1))}>
+                    <Ionicons name={delta < 0 ? "chevron-back" : "chevron-forward"} size={18} color={light.text} />
+                  </Pressable>)}
+                </View>
+              </View>
               {monthShifts.length === 0 ? (
                 <Text style={styles.empty}>No shifts in this range</Text>
               ) : (
@@ -312,8 +327,9 @@ function DayGroup({ label, shifts, router }: { label: string; shifts: any[]; rou
 
 function ShiftRow({ shift, bordered, onPress, dark }: { shift: any; bordered: boolean; onPress: () => void; dark?: boolean }) {
   const isCompleted = shift.status === "completed";
+  const cancelled = shift.status === "cancelled";
   const needsAck = !shift.instructions_acknowledged && shift.status === "scheduled";
-  const accentColor = isCompleted ? "#22C55E" : needsAck ? "#F59E0B" : "#3B82F6";
+  const accentColor = cancelled ? "#DC2626" : isCompleted ? "#22C55E" : needsAck ? "#F59E0B" : "#3B82F6";
 
   return (
     <Pressable testID={`shift-item-${shift.id}`} onPress={onPress} style={[styles.shiftRow, bordered && (dark ? styles.rowDividerDark : styles.rowDivider)]}>
@@ -331,10 +347,10 @@ function ShiftRow({ shift, bordered, onPress, dark }: { shift: any; bordered: bo
             </Text>
           </View>
         </View>
-        <Text style={[styles.shiftSite, dark && styles.shiftSiteDark]}>{shift.project?.name || shift.site?.name}</Text>
+        <Text style={[styles.shiftSite, dark && styles.shiftSiteDark]}>{assignmentDetails(shift).name}</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2 }}>
           <Text style={[styles.shiftRole, dark && styles.shiftRoleDark]}>{shift.role}</Text>
-          {shift.pay_rate && (
+          {cancelled ? <Text style={{ color: accentColor }}>Cancelled</Text> : shift.pay_rate != null && (
             <Text style={[styles.shiftPay, dark && { color: "rgba(255,255,255,0.4)" }]}>
               · {estEarnings(shift.start, shift.end, shift.pay_rate)} est.
             </Text>
@@ -343,7 +359,7 @@ function ShiftRow({ shift, bordered, onPress, dark }: { shift: any; bordered: bo
       </View>
       <View style={[styles.statusDot, { backgroundColor: accentColor + "28" }]}>
         <Ionicons
-          name={isCompleted ? "checkmark" : needsAck ? "alert" : "checkmark"}
+          name={cancelled ? "close" : needsAck ? "alert" : "checkmark"}
           size={14}
           color={accentColor}
         />

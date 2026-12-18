@@ -41,7 +41,7 @@ export const api = {
   },
 
   // Dashboard
-  dashboard: () => request('GET', '/admin/dashboard'),
+  dashboard: () => request('GET', '/admin/dashboard?time_zone=' + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')),
 
   // Guards
   guards: () => request('GET', '/admin/guards'),

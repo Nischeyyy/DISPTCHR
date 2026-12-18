@@ -9,7 +9,7 @@ WORKDIR /app
 
 # curl is used by the container healthcheck; build tools cover any wheel that must compile.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl build-essential \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl build-essential tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

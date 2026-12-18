@@ -31,6 +31,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from scheduling import ScheduleStore, parse_datetime_utc, validate_shift_interval
+from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
@@ -520,11 +521,18 @@ async def add_assignment_attachments(records: list[dict], owner_type: Literal["s
         record["attachments"] = by_owner.get(record["id"], [])
 
 
-async def require_manager_assignment_access(manager: dict, site_id: Optional[str], project_id: Optional[str]) -> tuple[Optional[dict], Optional[dict]]:
+async def require_manager_assignment_access(
+    manager: dict, site_id: Optional[str], project_id: Optional[str], *, existing: bool = False,
+) -> tuple[Optional[dict], Optional[dict]]:
     if not site_id and not project_id:
         raise HTTPException(422, "Select a site or an assignment")
     site = await require_assigned_site(manager, site_id) if site_id else None
-    project = await require_assigned_project(manager, project_id, site_id) if project_id else None
+    project = await require_assigned_project(manager, project_id, include_inactive=existing) if project_id else None
+    if not existing:
+        if site and site.get("active") is False:
+            raise HTTPException(422, "Select an active site")
+        if project and site_id and project.get("site_id") != site_id:
+            raise HTTPException(422, "The selected site does not match the project")
     return site, project
 
 
@@ -1055,6 +1063,7 @@ async def ensure_indexes():
         partialFilterExpression={"claimed_from_open": {"$type": "string"}},
     )
     await db.open_shifts.create_index("id", unique=True)
+    await db.open_shifts.create_index([("end", 1), ("start", 1)])
     await db.sites.create_index("id", unique=True)
     await db.projects.create_index("id", unique=True)
     await db.projects.create_index([("site_id", 1), ("active", 1), ("name", 1)])
@@ -1727,39 +1736,33 @@ async def download_file(
 # ============================================================
 @api.get("/dashboard")
 @limiter.limit("60/minute")
-async def dashboard(request: Request, user=Depends(get_current_user)):
+async def dashboard(request: Request, user=Depends(get_current_user), time_zone: str = "UTC"):
     now = now_utc()
     uid = user["id"]
-
-    # Today's shift
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_end = today_start + timedelta(days=1)
-    today_shift = await db.shifts.find_one(
-        {"user_id": uid, "start": {"$gte": iso(today_start), "$lt": iso(today_end)}},
-        {"_id": 0},
-    )
-    if today_shift:
-        today_shift["site"] = await db.sites.find_one({"id": today_shift.get("site_id")}, {"_id": 0}) if today_shift.get("site_id") else None
-        today_shift["project"] = await db.projects.find_one({"id": today_shift.get("project_id")}, {"_id": 0}) if today_shift.get("project_id") else None
-
-    # Next shift
-    next_shift = await db.shifts.find_one(
-        {"user_id": uid, "start": {"$gte": iso(now)}, "status": "scheduled"},
-        {"_id": 0},
-        sort=[("start", 1)],
-    )
-    if next_shift:
-        next_shift["site"] = await db.sites.find_one({"id": next_shift.get("site_id")}, {"_id": 0}) if next_shift.get("site_id") else None
-        next_shift["project"] = await db.projects.find_one({"id": next_shift.get("project_id")}, {"_id": 0}) if next_shift.get("project_id") else None
-
-    # Active clock-in
+    _, today_end = local_period(now, time_zone)
     active_clock = await db.timeclock.find_one(
         {"user_id": uid, "clock_out": None},
         {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     )
-
-    # Announcements (unread)
-    unread_ann = await db.announcements.count_documents({"read_by": {"$ne": uid}})
+    # A clocked-in overnight assignment takes precedence over today's next start.
+    today_shift = None
+    if active_clock and active_clock.get("shift_id"):
+        today_shift = await db.shifts.find_one(
+            {"id": active_clock["shift_id"], "user_id": uid}, {"_id": 0})
+    if not today_shift:
+        today_shift = await db.shifts.find_one(
+            {"user_id": uid, "status": {"$in": ["scheduled", "active"]},
+             "start": {"$lt": iso(today_end)}, "end": {"$gt": iso(now)}},
+            {"_id": 0}, sort=[("start", 1)],
+        )
+    next_shift = await db.shifts.find_one(
+        {"user_id": uid, "start": {"$gte": iso(now)}, "status": "scheduled"},
+        {"_id": 0}, sort=[("start", 1)],
+    )
+    await add_guard_locations(db, [item for item in (today_shift, next_shift) if item])
+    unread_ann = await db.announcements.count_documents({
+        **await announcement_audience(db, uid), "read_by": {"$ne": uid},
+    })
 
     # Latest payroll status
     latest_payroll = await db.payroll.find_one(
@@ -1776,9 +1779,13 @@ async def dashboard(request: Request, user=Depends(get_current_user)):
     if DISPATCH_PHONE:
         emergency_contacts.append({"name": "HQ Dispatch", "phone": DISPATCH_PHONE})
     emergency_contacts.append({"name": "911 Emergency", "phone": "911"})
-    supervisor_phone = (today_shift or {}).get("site", {}).get("supervisor_phone")
-    if supervisor_phone:
-        emergency_contacts.append({"name": "Site Supervisor", "phone": supervisor_phone})
+    project = (today_shift or {}).get("project") or {}
+    site = (today_shift or {}).get("site") or {}
+    if project.get("contact_phone"):
+        emergency_contacts.append({"name": project.get("contact_name") or "Project contact",
+                                   "phone": project["contact_phone"]})
+    if site.get("supervisor_phone") and site["supervisor_phone"] != project.get("contact_phone"):
+        emergency_contacts.append({"name": "Site Supervisor", "phone": site["supervisor_phone"]})
 
     return {
         "today_shift": today_shift,
@@ -1800,47 +1807,35 @@ async def schedule(
     range: str = Query("week"),  # week|month
     start: Optional[str] = None,
     end: Optional[str] = None,
+    time_zone: str = "UTC",
 ):
     now = now_utc()
-    if start and end:
-        start = datetime.fromisoformat(start)
-        end = datetime.fromisoformat(end)
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        if end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
+    if start is not None or end is not None:
+        if not start or not end:
+            raise HTTPException(422, "Specify both schedule boundaries")
+        start, end = validate_shift_interval(start, end)
+        start, end = parse_datetime_utc(start), parse_datetime_utc(end)
     elif range == "month":
         start = now - timedelta(days=15)
         end = now + timedelta(days=30)
     else:
-        weekday = now.weekday()
-        start = (now - timedelta(days=weekday)).replace(hour=0, minute=0, second=0, microsecond=0)
-        end = start + timedelta(days=7)
+        start, end = local_period(now, time_zone, week=True)
     shifts = await db.shifts.find(
         {"user_id": user["id"], "start": {"$gte": iso(start), "$lt": iso(end)}},
         {"_id": 0},
     ).sort("start", 1).to_list(200)
-    site_ids = list({s.get("site_id") for s in shifts if s.get("site_id")})
-    sites = {s["id"]: s for s in await db.sites.find({"id": {"$in": site_ids}}, {"_id": 0}).to_list(50)}
-    project_ids = list({s.get("project_id") for s in shifts if s.get("project_id")})
-    projects = {p["id"]: p for p in await db.projects.find({"id": {"$in": project_ids}}, {"_id": 0}).to_list(100)}
-    for s in shifts:
-        s["site"] = sites.get(s.get("site_id"))
-        s["project"] = projects.get(s.get("project_id"))
+    await add_guard_locations(db, shifts)
     return {"shifts": shifts, "range_start": iso(start), "range_end": iso(end)}
 
 
 @api.get("/schedule/stats")
-async def schedule_stats(user=Depends(get_current_user)):
-    """Quick summary card: week hours, week earnings, upcoming count, pending acks, active clock."""
+async def schedule_stats(user=Depends(get_current_user), time_zone: str = "UTC", sunday: bool = False):
+    """Match the guard's local week including daylight saving boundaries."""
     now = now_utc()
-    # Week boundaries (Monday start)
-    weekday = now.weekday()
-    week_start = (now - timedelta(days=weekday)).replace(hour=0, minute=0, second=0, microsecond=0)
-    week_end = week_start + timedelta(days=7)
-
+    week_start, week_end = local_period(now, time_zone, week=True, sunday=sunday)
     week_shifts = await db.shifts.find(
-        {"user_id": user["id"], "start": {"$gte": iso(week_start), "$lt": iso(week_end)}},
+        {"user_id": user["id"], "status": {"$ne": "cancelled"},
+         "start": {"$gte": iso(week_start), "$lt": iso(week_end)}},
         {"_id": 0, "start": 1, "end": 1, "pay_rate": 1, "status": 1, "hours_worked": 1},
     ).to_list(100)
 
@@ -1887,9 +1882,7 @@ async def get_shift(shift_id: str, user=Depends(get_current_user)):
     s = await db.shifts.find_one({"id": shift_id, "user_id": user["id"]}, {"_id": 0})
     if not s:
         raise HTTPException(404, "Shift not found")
-    s["site"] = await db.sites.find_one({"id": s.get("site_id")}, {"_id": 0}) if s.get("site_id") else None
-    if s.get("project_id"):
-        s["project"] = await db.projects.find_one({"id": s["project_id"]}, {"_id": 0})
+    await add_guard_locations(db, [s])
     return s
 
 
@@ -1913,21 +1906,34 @@ async def list_open_shifts(
     site_id: Optional[str] = None,
     from_date: Optional[str] = None,
 ):
-    q = {}
+    q = {"end": {"$gt": iso(now_utc())}}
     if site_id:
         q["site_id"] = site_id
     if from_date:
-        q["start"] = {"$gte": from_date}
-    shifts = await db.open_shifts.find(q, {"_id": 0}).sort("start", 1).to_list(100)
-    site_ids = list({s.get("site_id") for s in shifts if s.get("site_id")})
-    sites = {s["id"]: s for s in await db.sites.find({"id": {"$in": site_ids}}, {"_id": 0}).to_list(50)}
-    project_ids = list({s.get("project_id") for s in shifts if s.get("project_id")})
-    projects = {p["id"]: p for p in await db.projects.find({"id": {"$in": project_ids}}, {"_id": 0}).to_list(100)}
+        try:
+            q["start"] = {"$gte": iso(parse_datetime_utc(from_date))}
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(422, "Invalid start date") from exc
+    shifts = []
+    cursor = db.open_shifts.find(q, {"_id": 0}).sort("start", 1)
+    while len(shifts) < 100 and (batch := await cursor.to_list(100)):
+        await add_guard_locations(db, batch, marketplace=True)
+        shifts.extend(item for item in batch if available_listing(item))
+    await cursor.close()
+    shifts = shifts[:100]
+    assignments = {row["claimed_from_open"]: row async for row in db.shifts.find(
+        {"user_id": user["id"], "claimed_from_open": {"$in": [s["id"] for s in shifts]},
+         "status": {"$ne": "cancelled"}},
+        {"_id": 0, "id": 1, "status": 1, "claimed_from_open": 1},
+    )}
     for s in shifts:
-        s["site"] = sites.get(s.get("site_id"))
-        s["project"] = projects.get(s.get("project_id"))
-        s["already_claimed"] = user["id"] in (s.get("claimed_by") or [])
-        s["on_waitlist"] = user["id"] in (s.get("waitlist") or [])
+        claimed = s.pop("claimed_by", None) or []
+        s["already_claimed"] = user["id"] in claimed
+        own = assignments.get(s["id"]) or {}
+        s["assigned_shift_id"] = own.get("id")
+        s["can_cancel"] = own.get("status") == "scheduled"
+        s["claimed_count"] = len(claimed)
+        s["on_waitlist"] = user["id"] in (s.pop("waitlist", None) or [])
     return {"shifts": shifts}
 
 
@@ -2092,7 +2098,7 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
         raise HTTPException(404, "Assigned scheduled shift not found")
     site = await db.sites.find_one({"id": sh.get("site_id")}, {"_id": 0}) if sh.get("site_id") else None
     project = await db.projects.find_one({"id": sh.get("project_id")}, {"_id": 0}) if sh.get("project_id") else None
-    work_location = project if project and isinstance(project.get("latitude"), (int, float)) and isinstance(project.get("longitude"), (int, float)) else site
+    work_location = project if sh.get("project_id") else site
     if not work_location or not isinstance(work_location.get("latitude"), (int, float)) or not isinstance(work_location.get("longitude"), (int, float)):
         raise HTTPException(409, "The assigned work location has no verified geofence")
     try:
@@ -2260,33 +2266,20 @@ async def wallet(user=Depends(get_current_user)):
 # ============================================================
 @api.get("/announcements")
 async def announcements(user=Depends(get_current_user)):
-    site_ids = await db.shifts.distinct("site_id", {"user_id": user["id"]})
-    audience = [
-        {"recipient_ids": user["id"]},
-        {"recipient_ids": {"$exists": False}, "site_id": None},
-        {"recipient_ids": {"$exists": False}, "site_id": {"$exists": False}},
-    ]
-    if site_ids:
-        audience.append({"recipient_ids": {"$exists": False}, "site_id": {"$in": site_ids}})
-    items = await db.announcements.find({"$or": audience}, {"_id": 0}).sort("posted_at", -1).to_list(50)
+    audience = await announcement_audience(db, user["id"])
+    items = await db.announcements.find(audience, {"_id": 0, "recipient_ids": 0}).sort("posted_at", -1).to_list(50)
     for a in items:
-        a["read"] = user["id"] in (a.get("read_by") or [])
-        a["read_count"] = len(a.get("read_by") or [])
+        readers = a.pop("read_by", None) or []
+        a["read"] = user["id"] in readers
+        a["read_count"] = len(readers)
     return {"announcements": items}
 
 
 @api.post("/announcements/{ann_id}/acknowledge")
 async def ack_announcement(ann_id: str, user=Depends(get_current_user)):
-    site_ids = await db.shifts.distinct("site_id", {"user_id": user["id"]})
-    audience = [
-        {"recipient_ids": user["id"]},
-        {"recipient_ids": {"$exists": False}, "site_id": None},
-        {"recipient_ids": {"$exists": False}, "site_id": {"$exists": False}},
-    ]
-    if site_ids:
-        audience.append({"recipient_ids": {"$exists": False}, "site_id": {"$in": site_ids}})
+    audience = await announcement_audience(db, user["id"])
     r = await db.announcements.update_one(
-        {"id": ann_id, "$or": audience}, {"$addToSet": {"read_by": user["id"]}}
+        {"id": ann_id, **audience}, {"$addToSet": {"read_by": user["id"]}}
     )
     if r.matched_count == 0:
         raise HTTPException(404, "Announcement not found")
@@ -2748,7 +2741,7 @@ class ControlSiteCreateIn(BaseModel):
     supervisor: str = Field(min_length=1, max_length=200)
     supervisor_phone: str = Field(min_length=3, max_length=50)
     instructions: str = Field(default="", max_length=5000)
-    geofence_radius_m: int = Field(default=150, ge=25, le=10_000)
+    geofence_radius_m: int = Field(default=150, ge=25, le=2_000)
     assignment_scope: Literal["all", "selected"] = "all"
     manager_ids: List[str] = Field(default_factory=list, max_length=500)
     active: bool = True
@@ -2779,7 +2772,7 @@ class ControlProjectCreateIn(BaseModel):
     place_id: str = Field(min_length=3, max_length=500)
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
-    geofence_radius_m: int = Field(default=150, ge=25, le=10_000)
+    geofence_radius_m: int = Field(default=150, ge=25, le=2_000)
     contact_name: Optional[str] = Field(default=None, max_length=200)
     contact_phone: Optional[str] = Field(default=None, max_length=50)
     instructions: str = Field(default="", max_length=5000)
@@ -3266,7 +3259,7 @@ class AdminCreateSiteIn(BaseModel):
     supervisor: str = Field(min_length=1, max_length=200)
     supervisor_phone: str = Field(min_length=3, max_length=50)
     instructions: str = Field(default="", max_length=5000)
-    geofence_radius_m: int = Field(default=150, ge=25, le=10_000)
+    geofence_radius_m: int = Field(default=150, ge=25, le=2_000)
 
 
 class AdminUpdateSiteIn(BaseModel):
@@ -3283,7 +3276,7 @@ class AdminUpdateSiteIn(BaseModel):
     supervisor: Optional[str] = Field(default=None, min_length=1, max_length=200)
     supervisor_phone: Optional[str] = Field(default=None, min_length=3, max_length=50)
     instructions: Optional[str] = Field(default=None, max_length=5000)
-    geofence_radius_m: Optional[int] = Field(default=None, ge=25, le=10_000)
+    geofence_radius_m: Optional[int] = Field(default=None, ge=25, le=2_000)
 
 
 class AdminCreateShiftIn(BaseModel):
@@ -3293,7 +3286,7 @@ class AdminCreateShiftIn(BaseModel):
     start: str = Field(min_length=10, max_length=50)
     end: str = Field(min_length=10, max_length=50)
     role: str = Field(default="Patrol", min_length=1, max_length=100)
-    pay_rate: float = Field(default=24.50, ge=0, le=1000)
+    pay_rate: float = Field(ge=0, le=1000, multiple_of=0.01)
     notes: Optional[str] = Field(default=None, max_length=2000)
 
 
@@ -3304,7 +3297,7 @@ class AdminUpdateShiftIn(BaseModel):
     start: Optional[str] = Field(default=None, min_length=10, max_length=50)
     end: Optional[str] = Field(default=None, min_length=10, max_length=50)
     role: Optional[str] = Field(default=None, min_length=1, max_length=100)
-    pay_rate: Optional[float] = Field(default=None, ge=0, le=1000)
+    pay_rate: Optional[float] = Field(default=None, ge=0, le=1000, multiple_of=0.01)
     status: Optional[Literal["scheduled", "active", "completed", "cancelled"]] = None
     hours_worked: Optional[float] = Field(default=None, ge=0, le=24)
     notes: Optional[str] = Field(default=None, max_length=2000)
@@ -3316,7 +3309,7 @@ class AdminCreateOpenShiftIn(BaseModel):
     start: str = Field(min_length=10, max_length=50)
     end: str = Field(min_length=10, max_length=50)
     role: str = Field(default="Patrol", min_length=1, max_length=100)
-    pay_rate: float = Field(default=24.50, ge=0, le=1000)
+    pay_rate: float = Field(ge=0, le=1000, multiple_of=0.01)
     spots_available: int = Field(default=1, ge=1, le=500)
     urgent: bool = False
 
@@ -3392,10 +3385,8 @@ class AdminUpdateTimeclockIn(BaseModel):
 # ============================================================
 
 @api.get("/admin/dashboard")
-async def admin_dashboard(admin=Depends(require_admin)):
-    now = now_utc()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_end = today_start + timedelta(days=1)
+async def admin_dashboard(admin=Depends(require_admin), time_zone: str = "UTC"):
+    today_start, today_end = local_period(now_utc(), time_zone)
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
     assignment_filter = {"$or": [
@@ -3410,7 +3401,8 @@ async def admin_dashboard(admin=Depends(require_admin)):
     assigned_guard_ids = await db.shifts.distinct("user_id", assignment_filter)
     total_guards = await db.users.count_documents({"role": "employee", "id": {"$in": assigned_guard_ids}})
     shifts_today = await db.shifts.count_documents({
-        "$and": [assignment_filter, {"start": {"$gte": iso(today_start), "$lt": iso(today_end)}}],
+        "$and": [assignment_filter, {"start": {"$gte": iso(today_start), "$lt": iso(today_end)},
+                                     "status": {"$ne": "cancelled"}}],
     })
     active_clocked = await db.timeclock.count_documents({"$and": [assignment_filter, {"clock_out": None}]})
     open_incidents = await db.incidents.count_documents({
@@ -3660,12 +3652,15 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
         current = await db.shifts.find_one({"id": shift_id}, {"_id": 0}, session=session)
         if not current:
             raise HTTPException(404, "Shift not found")
-        await require_manager_assignment_access(admin, current.get("site_id"), current.get("project_id"))
+        await require_manager_assignment_access(admin, current.get("site_id"), current.get("project_id"), existing=True)
         await schedules.check_clock(shift_id, session)
         merged = {**current, **update}
         if current.get("status") == "cancelled" and merged.get("status") != "cancelled":
             raise HTTPException(409, "A cancelled shift cannot be reactivated. Create a new shift.")
-        await require_manager_assignment_access(admin, merged.get("site_id"), merged.get("project_id"))
+        if merged.get("status") != "cancelled" or any(
+            current.get(k) != merged.get(k) for k in ("user_id", "site_id", "project_id")
+        ):
+            await require_manager_assignment_access(admin, merged.get("site_id"), merged.get("project_id"))
         start, end = validate_shift_interval(merged["start"], merged["end"])
         changes = {**update, "start": start, "end": end}
         cancelled = merged.get("status") == "cancelled"
@@ -3712,7 +3707,7 @@ async def admin_delete_shift(shift_id: str, admin=Depends(require_admin)):
         shift = await db.shifts.find_one({"id": shift_id}, session=session)
         if not shift:
             raise HTTPException(404, "Shift not found")
-        await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"))
+        await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"), existing=True)
         await schedules.check_clock(shift_id, session)
         await db.shifts.delete_one({"id": shift_id}, session=session)
         await schedules.cancel_swaps(shift_id, session)
@@ -3763,7 +3758,7 @@ async def admin_delete_open_shift(shift_id: str, admin=Depends(require_admin)):
     shift = await db.open_shifts.find_one({"id": shift_id})
     if not shift:
         raise HTTPException(404, "Open shift not found")
-    await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"))
+    await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"), existing=True)
     r = await db.open_shifts.delete_one({"id": shift_id, "claimed_by.0": {"$exists": False},
                                          "waitlist.0": {"$exists": False}})
     if r.deleted_count == 0:

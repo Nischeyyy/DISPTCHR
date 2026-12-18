@@ -17,15 +17,21 @@ No fake business records, demo accounts, default passwords, or development authe
 | Backend security scan | Green | Bandit reports no findings; the production Python dependency audit reports 0 known vulnerabilities |
 | Backend automated tests | Green | [Workforce checks](https://github.com/Nischeyyy/DISPTCHR/actions/runs/50044612590) cover 84 core and security tests, 28 API workflows and 6 worker and monitoring tests against disposable MongoDB |
 | Packaged workforce services | Green | Encrypted private file upload and download, scanner rejection, rate limits, protected metrics and readiness recovery after independent Redis, scanner and object store outages passed in isolation. |
-| Manager Portal | Green | 24 tests and production build passed, including expired sessions, failed sign-out, local shift times and daylight saving time validation |
+| Manager Portal | Green | 27 tests and production build passed, including expired sessions, failed sign-out, local shift times, explicit hourly rates and project selection |
 | Ds Panel database | Green | Schema 26 repairs double-encoded JSON fields. Five business workflows passed on PostgreSQL 17. Production verifies the database certificate and hostname. |
 | Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50044612994) include PostgreSQL 17 backup and restore, migration of 19 synthetic documents to encrypted storage, repeat migration, scanner rejection, private file access, TypeScript, production build, container build and liveness. |
 | Cross-application access | Green | The [paired API job](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50045132276) runs the panel client against a pinned workforce backend. It verifies manager and guard creation, assigned sites, scheduling, shift retrieval and immediate access revocation. |
-| Guard application | Green | Five session and retry tests, lint, TypeScript and production configuration checks passed |
+| Guard application | Green | Eight assignment, session and retry tests, lint and TypeScript passed. Device verification remains open. |
 | Native bundles | Green | production-style Expo exports completed for iOS and Android |
 | Integrated local runtime | Green | API, gateway, Manager Portal, Disptchr Panel, control connection, MongoDB, and notification worker health verified |
 
 ## Completed full-stack capabilities
+
+### Scheduling release checks
+
+New assigned and open shifts require an explicit hourly rate. Payroll imports require the manager to supply a rate before review. These changes leave existing rates untouched. Site and project forms must use the same 25–2,000 metre radius limits as clock-in. Review older records above 2,000 metres with dispatch before launch.
+
+The nine isolated scheduling database tests cover concurrent writes, waitlists, overnight projects, cancellations, inactive sites and other assignment checks. On physical devices, verify the project location, contact, directions, clock-in boundary and local day across midnight. Confirm an existing claim opens its assigned shift and only a confirmed cancellation releases it.
 
 ### Director and manager sign-in
 

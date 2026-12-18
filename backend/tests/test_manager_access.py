@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 
@@ -6,7 +7,10 @@ from fastapi import HTTPException
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from guard_schedule import local_period
 from server import (
+    AdminCreateOpenShiftIn,
+    AdminCreateShiftIn,
     MANAGER_PERMISSION_KEYS,
     ControlProjectCreateIn,
     ControlSiteCreateIn,
@@ -41,6 +45,30 @@ from server import (
 )
 def test_manager_route_permission_map(path, permission):
     assert required_manager_permission(path) == permission
+
+
+def test_shift_rates_must_be_explicit():
+    fields = dict(site_id="site", start="2030-05-02T12:00Z", end="2030-05-02T18:00Z")
+    for model, kwargs in ((AdminCreateShiftIn, {"user_id": "guard"}), (AdminCreateOpenShiftIn, {})):
+        with pytest.raises(ValueError, match="pay_rate"):
+            model(**fields, **kwargs)
+        with pytest.raises(ValueError, match="pay_rate"):
+            model(**fields, **kwargs, pay_rate=25.555)
+        assert model(**fields, **kwargs, pay_rate=25.55).pay_rate == 25.55
+
+
+@pytest.mark.parametrize("day,hours", [("2026-03-08", 23), ("2026-11-01", 25)])
+def test_local_schedule_accounts_for_dst(day, hours):
+    now = datetime.fromisoformat(day + "T12:00:00+00:00")
+    start, end = local_period(now, "America/Toronto")
+    assert end - start == timedelta(hours=hours)
+    assert start.tzinfo == timezone.utc
+    first, last = local_period(now, "America/Toronto", week=True, sunday=True)
+    assert first == start
+    assert last - first == timedelta(days=6, hours=hours)
+    with pytest.raises(HTTPException) as error:
+        local_period(now, "Unknown/Zone")
+    assert error.value.status_code == 422
 
 
 def test_missing_permissions_fail_closed():

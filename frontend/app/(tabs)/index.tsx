@@ -8,6 +8,7 @@ import { api } from "@/src/api/client";
 import { useAuth } from "@/src/auth/AuthContext";
 import { tap } from "@/src/utils/haptics";
 import { startsIn } from "@/src/utils/format";
+import { deviceTimeZone, assignmentDetails } from "@/src/utils/assignment";
 import { light } from "@/src/theme/light";
 
 function greetingLabel() {
@@ -45,14 +46,14 @@ export default function Dashboard() {
     try {
       setLoadError(null);
       const [dash, schedule, wallet] = await Promise.all([
-        api("/dashboard"),
+        api(`/dashboard?time_zone=${deviceTimeZone()}`),
         api("/schedule?range=month"),
         api("/wallet"),
       ]);
       setData(dash);
       const now = Date.now();
       const upcoming = (schedule.shifts || [])
-        .filter((s: any) => new Date(s.start).getTime() > now && s.id !== dash?.today_shift?.id)
+        .filter((s: any) => s.status === "scheduled" && new Date(s.start).getTime() > now && s.id !== dash?.today_shift?.id)
         .sort((a: any, b: any) => new Date(a.start).getTime() - new Date(b.start).getTime())
         .slice(0, 3);
       setUpcomingShifts(upcoming);
@@ -158,7 +159,7 @@ export default function Dashboard() {
                   <Ionicons name="business-outline" size={22} color={light.text} />
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.assignSite}>{today.project?.name || today.site?.name}</Text>
+                  <Text style={styles.assignSite}>{assignmentDetails(today).name}</Text>
                   <Text style={styles.assignRole}>{today.role}</Text>
                   <View style={styles.assignTimeRow}>
                     <Ionicons name="time-outline" size={13} color={light.textSecondary} />
@@ -168,7 +169,7 @@ export default function Dashboard() {
                 <View style={styles.assignRightCol}>
                   <View style={styles.upcomingPill}>
                     <View style={styles.upcomingDot} />
-                    <Text style={styles.upcomingPillText}>{startsIn(today.start)}</Text>
+                    <Text style={styles.upcomingPillText}>{activeClock ? "On duty" : startsIn(today.start)}</Text>
                   </View>
                   <Ionicons name="chevron-forward" size={18} color={light.textTertiary} style={{ marginTop: 14 }} />
                 </View>

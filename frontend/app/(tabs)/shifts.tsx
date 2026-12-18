@@ -1,9 +1,11 @@
 import React, { useCallback, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl } from "react-native";
+import { Alert, View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { api } from "@/src/api/client";
+import { assignmentDetails } from "@/src/utils/assignment";
+import { errorMessage, LoadError } from "@/src/components/LoadError";
 import { formatShiftTime, formatDate, hoursBetween, formatCurrency } from "@/src/utils/format";
 import { success as hapticSuccess, impact as hapticImpact } from "@/src/utils/haptics";
 
@@ -27,16 +29,11 @@ const C = {
   greenSoft: "#EAF6EE",
 };
 
-function Badge({ label, tone }: { label: string; tone: "accent" | "warning" }) {
-  const isAccent = tone === "accent";
+function UrgentBadge() {
   return (
-    <View style={[styles.badge, { backgroundColor: isAccent ? C.accentSoft : C.warningSoft }]}>
-      {isAccent ? (
-        <Ionicons name="star" size={11} color={C.accent} />
-      ) : (
-        <Ionicons name="flash" size={11} color={C.warning} />
-      )}
-      <Text style={[styles.badgeText, { color: isAccent ? C.accent : C.warning }]}>{label}</Text>
+    <View style={[styles.badge, { backgroundColor: C.warningSoft }]}>
+      <Ionicons name="flash" size={11} color={C.warning} />
+      <Text style={[styles.badgeText, { color: C.warning }]}>Urgent</Text>
     </View>
   );
 }
@@ -50,7 +47,8 @@ export default function OpenShifts() {
   const [toast, setToast] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [nextSevenDaysOnly, setNextSevenDaysOnly] = useState(false);
-  const [sevenDayCutoff] = useState(() => Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const [loadError, setLoadError] = useState("");
+  const sevenDayCutoff = Date.now() + 7 * 24 * 60 * 60 * 1000;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -61,11 +59,12 @@ export default function OpenShifts() {
     try {
       const d = await api("/open-shifts");
       setData(d);
-    } catch (e: any) {
-      if (e.message !== 'SESSION_EXPIRED') showToast(e.message || 'Failed to load shifts');
+      setLoadError("");
+    } catch (error) {
+      setLoadError(errorMessage(error, "Unable to load open shifts."));
     }
     setLoading(false);
-  }, [showToast]);
+  }, []);
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
   const claim = async (id: string) => {
@@ -83,13 +82,13 @@ export default function OpenShifts() {
     }
   };
 
-  const cancel = async (id: string) => {
+  const cancel = async (id: string, waitlist = false) => {
     hapticImpact();
     setClaiming(id);
     try {
       await api(`/open-shifts/${id}/cancel-claim`, { method: "POST" });
       hapticSuccess();
-      showToast("Claim cancelled");
+      showToast(waitlist ? "Left waitlist" : "Claim cancelled");
       await load();
     } catch (e: any) {
       showToast(e.message);
@@ -114,6 +113,8 @@ export default function OpenShifts() {
       </View>
       {loading ? (
         <ActivityIndicator color={C.textSecondary} style={{ marginTop: 40 }} />
+      ) : loadError ? (
+        <LoadError message={loadError} onRetry={load} />
       ) : (
         <ScrollView
           contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 120 }}
@@ -121,12 +122,12 @@ export default function OpenShifts() {
           showsVerticalScrollIndicator={false}
         >
           {shifts.length === 0 && <Text style={styles.empty}>No open shifts</Text>}
-          {shifts.map((s, idx) => {
+          {shifts.map((s) => {
             const hrs = hoursBetween(s.start, s.end);
-            const spotsLeft = s.spots_available - (s.claimed_by?.length || 0);
+            const location = assignmentDetails(s);
+            const spotsLeft = Math.max(0, s.spots_available - (s.claimed_count ?? s.claimed_by?.length ?? 0));
             const claimed = s.already_claimed;
             const waitlisted = s.on_waitlist;
-            const isTopPick = idx === 0 && !claimed && !waitlisted; // Filled button only for #1
             const expanded = expandedId === s.id;
             return (
               <Pressable
@@ -138,15 +139,14 @@ export default function OpenShifts() {
                 <View style={styles.itemHeader}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, flexWrap: "wrap" }}>
                     <Text style={styles.itemDate}>{formatDate(s.start)}</Text>
-                    {isTopPick && <Badge label="Top Pick" tone="accent" />}
-                    {s.urgent && <Badge label="Urgent" tone="warning" />}
+                    {s.urgent && <UrgentBadge />}
                   </View>
                   <Ionicons name={expanded ? "chevron-up" : "chevron-down"} size={18} color={C.textTertiary} />
                 </View>
                 <Text style={styles.itemTime}>{formatShiftTime(s.start)} – {formatShiftTime(s.end)}</Text>
                 <View style={styles.metaRow}>
                   <Ionicons name="business-outline" size={14} color={C.textSecondary} />
-                  <Text style={styles.itemSite}>{s.project?.name || s.site?.name}</Text>
+                  <Text style={styles.itemSite}>{location.name}</Text>
                 </View>
                 <View style={styles.metaRow}>
                   <Ionicons name="shield-outline" size={14} color={C.textSecondary} />
@@ -158,29 +158,19 @@ export default function OpenShifts() {
                     <View style={styles.divider} />
                     <View style={styles.detailRow}>
                       <Ionicons name="location-outline" size={14} color={C.textSecondary} />
-                      <Text style={styles.detailText}>{s.site?.address || "No address provided"}</Text>
-                    </View>
-                    <View style={styles.detailRow}>
-                      <Ionicons name="person-outline" size={14} color={C.textSecondary} />
-                      <Text style={styles.detailText}>Supervisor: {s.site?.supervisor || "—"}</Text>
+                      <Text style={styles.detailText}>{[location.venue, location.address].filter(Boolean).join(" · ") || "Address unavailable"}</Text>
                     </View>
                     <View style={styles.detailRow}>
                       <Ionicons name="cash-outline" size={14} color={C.textSecondary} />
                       <Text style={styles.detailText}>{formatCurrency(s.pay_rate)}/hr · Est. {formatCurrency(hrs * s.pay_rate)}</Text>
                     </View>
-                    {s.site?.instructions ? (
-                      <View style={styles.detailRow}>
-                        <Ionicons name="information-circle-outline" size={14} color={C.textSecondary} />
-                        <Text style={styles.detailText}>{s.site.instructions}</Text>
-                      </View>
-                    ) : null}
                   </View>
                 )}
 
                 <View style={styles.claimWrap}>
                   {waitlisted ? (
                     <View>
-                      <Pressable testID={`leave-waitlist-${s.id}`} onPress={() => cancel(s.id)} disabled={claiming === s.id} style={styles.primaryBtn}>
+                      <Pressable testID={`leave-waitlist-${s.id}`} onPress={() => cancel(s.id, true)} disabled={claiming === s.id} style={styles.primaryBtn}>
                         {claiming === s.id ? (
                           <ActivityIndicator color="#fff" size="small" />
                         ) : (
@@ -190,39 +180,21 @@ export default function OpenShifts() {
                     </View>
                   ) : claimed ? (
                     <View>
-                      <Pressable testID={`cancel-claim-${s.id}`} onPress={() => cancel(s.id)} disabled={claiming === s.id} style={[styles.primaryBtn, styles.successBtn]}>
-                        {claiming === s.id ? (
-                          <ActivityIndicator color="#fff" size="small" />
-                        ) : (
-                          <>
-                            <Ionicons name="checkmark" size={18} color="#fff" />
-                            <Text style={styles.primaryText}>Claimed</Text>
-                          </>
-                        )}
+                      <Pressable testID={`view-claim-${s.id}`} style={[styles.primaryBtn, styles.successBtn]}
+                        onPress={() => s.assigned_shift_id
+                          ? router.push({ pathname: "/shift/[id]", params: { id: s.assigned_shift_id } })
+                          : router.push("/(tabs)/schedule")}>
+                        <Ionicons name="checkmark" size={18} color="#fff" />
+                        <Text style={styles.primaryText}>View claimed shift</Text>
                       </Pressable>
-                      <Pressable onPress={() => cancel(s.id)} disabled={claiming === s.id} style={styles.cancelLink}>
+                      {s.can_cancel !== false && <Pressable testID={`cancel-claim-${s.id}`} disabled={claiming === s.id}
+                        onPress={() => Alert.alert("Cancel this claim?", location.name + " · " + formatDate(s.start), [
+                          { text: "Keep shift", style: "cancel" },
+                          { text: "Cancel claim", style: "destructive", onPress: () => cancel(s.id) },
+                        ])} style={styles.cancelLink}>
                         <Text style={styles.cancelLinkText}>Cancel claim</Text>
-                      </Pressable>
+                      </Pressable>}
                     </View>
-                  ) : isTopPick ? (
-                    <Pressable
-                      testID={`claim-${s.id}`}
-                      onPress={() => claim(s.id)}
-                      disabled={claiming === s.id}
-                    >
-                      {({ pressed }) => (
-                        <View style={[styles.primaryBtn, pressed && !claiming && styles.primaryBtnPressed]}>
-                          {claiming === s.id ? (
-                            <ActivityIndicator color="#fff" size="small" />
-                          ) : (
-                            <>
-                              <Text style={styles.primaryText}>{spotsLeft > 0 ? "Claim Shift" : "Join Waitlist"}</Text>
-                              <Ionicons name="arrow-forward" size={16} color="#fff" />
-                            </>
-                          )}
-                        </View>
-                      )}
-                    </Pressable>
                   ) : (
                     <View>
                       <Pressable testID={`claim-${s.id}`} onPress={() => claim(s.id)} disabled={claiming === s.id} style={styles.primaryBtn}>

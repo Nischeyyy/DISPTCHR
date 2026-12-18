@@ -5,6 +5,7 @@ import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { Button } from "@/src/ui";
 import { api } from "@/src/api/client";
+import { assignmentDetails } from "@/src/utils/assignment";
 import { formatShiftTime, formatDate, hoursBetween, formatCurrency } from "@/src/utils/format";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
@@ -89,6 +90,14 @@ export default function ShiftDetail() {
   const actualHrs = s.hours_worked ?? null;
   const statusCfg = STATUS_CONFIG[s.status] ?? STATUS_CONFIG.scheduled;
   const isCompleted = s.status === "completed";
+  const location = assignmentDetails(s);
+  const openLink = async (url: string) => {
+    try {
+      await Linking.openURL(url);
+    } catch {
+      Alert.alert("Unable to open link", "Use the contact or address shown on this shift.");
+    }
+  };
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
@@ -107,40 +116,44 @@ export default function ShiftDetail() {
         <View style={styles.hero}>
           <Text style={styles.date}>{formatDate(s.start)}</Text>
           <Text style={styles.time}>{formatShiftTime(s.start)} – {formatShiftTime(s.end)}</Text>
-          <Text style={styles.site}>{s.project?.name || s.site?.name}</Text>
+          <Text style={styles.site}>{location.name}</Text>
           <Text style={styles.role}>{s.role}</Text>
         </View>
 
-        <Text style={styles.groupLabel}>Pay Details</Text>
-        <View style={styles.group}>
-          <Row label="Scheduled Hours" value={`${scheduledHrs}h`} />
-          <Row label="Rate" value={`${formatCurrency(s.pay_rate)}/hr`} />
-          {isCompleted && actualHrs !== null ? (
-            <>
-              <Row label="Actual Hours" value={`${actualHrs}h`} highlight />
-              <Row label="Actual Earnings" value={formatCurrency(actualHrs * s.pay_rate)} highlight last />
-            </>
-          ) : (
-            <Row label="Est. Earnings" value={formatCurrency(scheduledHrs * s.pay_rate)} last />
-          )}
-        </View>
+        {s.status !== "cancelled" && <>
+          <Text style={styles.groupLabel}>Pay Details</Text>
+          <View style={styles.group}>
+            <Row label="Scheduled Hours" value={`${scheduledHrs}h`} />
+            <Row label="Rate" value={`${formatCurrency(s.pay_rate)}/hr`} />
+            {isCompleted && actualHrs !== null ? (
+              <>
+                <Row label="Actual Hours" value={`${actualHrs}h`} highlight />
+                <Row label="Actual Earnings" value={formatCurrency(actualHrs * s.pay_rate)} highlight last />
+              </>
+            ) : (
+              <Row label="Est. Earnings" value={formatCurrency(scheduledHrs * s.pay_rate)} last />
+            )}
+          </View>
+        </>}
 
-        <Text style={styles.groupLabel}>Site</Text>
+        <Text style={styles.groupLabel}>{location.isProject ? "Project location" : "Site"}</Text>
         <View style={styles.group}>
-          <Row label="Address" value={s.site?.address} />
-          <Row label="Supervisor" value={s.site?.supervisor} last />
+          {location.venue && <Row label="Venue" value={location.venue} />}
+          <Row label="Address" value={location.address || "Address unavailable"} />
+          <Row label={location.isProject ? "On-site contact" : "Supervisor"} value={location.contact || "Unlisted"} last={!location.phone} />
+          {location.phone ? <Row label="Phone" value={location.phone} last /> : null}
         </View>
 
         <View style={{ marginTop: 14, gap: 10 }}>
-          <Button testID="navigate-btn" variant="secondary" label="Open in Maps"
-            onPress={() => Linking.openURL(`https://maps.google.com/?q=${encodeURIComponent(s.site?.address || "")}`)} />
-          <Button testID="call-supervisor" variant="secondary" label={`Call ${s.site?.supervisor}`}
-            onPress={() => Linking.openURL(`tel:${s.site?.supervisor_phone}`)} />
+          {location.mapUrl && <Button testID="navigate-btn" variant="secondary" label="Open in Maps"
+            onPress={() => openLink(location.mapUrl!)} />}
+          {location.phoneUrl && <Button testID="call-supervisor" variant="secondary" label={`Call ${location.contact || location.phone}`}
+            onPress={() => openLink(location.phoneUrl!)} />}
         </View>
 
-        <Text style={styles.groupLabel}>Site Instructions</Text>
+        <Text style={styles.groupLabel}>{location.isProject ? "Project instructions" : "Site instructions"}</Text>
         <View style={styles.instructionsCard}>
-          <Text style={styles.instructions}>{s.site?.instructions || "No special instructions."}</Text>
+          <Text style={styles.instructions}>{location.instructions || "No special instructions."}</Text>
         </View>
 
         {s.notes ? (

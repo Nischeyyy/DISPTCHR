@@ -21,7 +21,7 @@ WORKDIR /app
 # services remain separate components in the repository and can be split again
 # without code changes when the deployment has more capacity.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl nginx supervisor \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl nginx supervisor tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements.txt ./requirements.txt

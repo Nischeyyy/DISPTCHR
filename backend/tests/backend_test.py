@@ -495,7 +495,7 @@ class TestOpenShifts:
         assert "site" in shifts[0]
 
         # find unclaimed
-        target = next((s for s in shifts if not s["already_claimed"] and s["spots_available"] > len(s.get("claimed_by") or [])), None)
+        target = next((s for s in shifts if not s["already_claimed"] and s["spots_available"] > s["claimed_count"]), None)
         assert target, "no available open shift"
         sid = target["id"]
         r2 = session.post(f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=guard_headers)
@@ -515,6 +515,16 @@ class TestOpenShifts:
             f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=covering_headers,
         ), 200)
         assert waitlisted["status"] == "waitlisted"
+        for headers, is_owner in [(guard_headers, True), (covering_headers, False)]:
+            listings = expect(session.get(f"{BASE_URL}/api/open-shifts", headers=headers), 200)
+            listing = next(item for item in listings["shifts"] if item["id"] == sid)
+            assert listing["claimed_count"] == 1
+            assert "claimed_by" not in listing and "waitlist" not in listing
+            assert listing["assigned_shift_id"] == (body["shift_id"] if is_owner else None)
+            assert listing["can_cancel"] is is_owner
+            assert listing["on_waitlist"] is not is_owner
+            for record in [listing["site"], listing["project"]]:
+                assert not {"instructions", "manager_ids", "supervisor_phone", "contact_phone"} & record.keys()
         # duplicate claim should fail
         r4 = session.post(f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=guard_headers)
         assert r4.status_code == 400 or r4.json().get("status") == "waitlisted"

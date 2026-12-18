@@ -171,7 +171,7 @@ export default function Payroll() {
   const [importFile, setImportFile] = useState(null);
   const [importFromDate, setImportFromDate] = useState('');
   const [importToDate, setImportToDate] = useState('');
-  const [importDefaultRate, setImportDefaultRate] = useState('24.50');
+  const [importDefaultRate, setImportDefaultRate] = useState('');
   const [importParsing, setImportParsing] = useState(false);
   const [importPreview, setImportPreview] = useState(null);
   const [importRows, setImportRows] = useState([]);
@@ -276,7 +276,7 @@ export default function Payroll() {
   // ── Import handlers ──
   function openImport() {
     setImportStage('upload'); setImportFile(null); setImportFromDate('');
-    setImportToDate(''); setImportDefaultRate('24.50'); setImportError('');
+    setImportToDate(''); setImportDefaultRate(''); setImportError('');
     setImportPreview(null); setImportRows([]); setImportSearch(''); setImportResult(null);
   }
   function closeImport() { setImportStage(null); }
@@ -1172,7 +1172,7 @@ export default function Payroll() {
               <label className="label">Default Pay Rate ($ / hr)</label>
               <div className="relative w-48">
                 <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">$</span>
-                <input type="number" step="0.01" min="0" className="input pl-6" value={importDefaultRate}
+                <input type="number" step="0.01" min="0.01" max="1000" className="input pl-6" value={importDefaultRate}
                   onChange={e => setImportDefaultRate(e.target.value)} required />
               </div>
               <p className="text-xs text-gray-400 mt-1">You can override per-guard in the next step.</p>

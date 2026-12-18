@@ -1,4 +1,5 @@
 import { useEffect, useState, useCallback } from 'react';
+import AssignmentFields from '../components/AssignmentFields.jsx';
 import { api } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import PageHeader from '../components/PageHeader.jsx';
@@ -10,7 +11,7 @@ import { Calendar, Plus, Trash2, Edit2, Search } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { shiftInputTime, shiftPayload } from '../domain/adminForms.js';
 
-const EMPTY = { user_id: '', site_id: '', project_id: '', start: '', end: '', role: 'Security Guard', status: 'scheduled', notes: '' };
+const EMPTY = { user_id: '', site_id: '', project_id: '', start: '', end: '', pay_rate: '', role: 'Security Guard', status: 'scheduled', notes: '' };
 
 export default function Shifts() {
   const [shifts, setShifts] = useState([]);
@@ -43,7 +44,7 @@ export default function Shifts() {
 
   function openCreate() { setForm(EMPTY); setEditing(null); setError(''); setModal(true); }
   function openEdit(s) {
-    setForm({ user_id: s.user_id || '', site_id: s.site_id || '', project_id: s.project_id || '', start: shiftInputTime(s.start), end: shiftInputTime(s.end), role: s.role || 'Security Guard', status: s.status || 'scheduled', notes: s.notes || '' });
+    setForm({ user_id: s.user_id || '', site_id: s.site_id || '', project_id: s.project_id || '', start: shiftInputTime(s.start), end: shiftInputTime(s.end), pay_rate: s.pay_rate ?? '', role: s.role || 'Security Guard', status: s.status || 'scheduled', notes: s.notes || '' });
     setEditing(s); setError(''); setModal(true);
   }
 
@@ -142,21 +143,7 @@ export default function Shifts() {
                   {guards.map(g => <option key={g.id} value={g.id}>{g.full_name}</option>)}
                 </select>
               </div>
-              <div className="col-span-2">
-                <label className="label">Permanent Site <span className="font-normal text-gray-400">(optional)</span></label>
-                <select className="input" value={form.site_id} onChange={f('site_id')}>
-                  <option value="">— No permanent site —</option>
-                  {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                </select>
-              </div>
-              <div className="col-span-2">
-                <label className="label">Temporary Assignment <span className="font-normal text-gray-400">(optional)</span></label>
-                <select className="input" value={form.project_id} onChange={e => { const project = projects.find(p => p.id === e.target.value); setForm(p => ({ ...p, project_id: e.target.value, site_id: project?.site_id || p.site_id })); }}>
-                  <option value="">— No temporary assignment —</option>
-                  {projects.map(p => <option key={p.id} value={p.id}>{p.name}{p.code ? ` · ${p.code}` : ''} · {p.start_date || 'date pending'}</option>)}
-                </select>
-                <p className="mt-1 text-xs text-gray-400">Choose at least one work location.</p>
-              </div>
+              <AssignmentFields form={form} setForm={setForm} sites={sites} projects={projects} />
               <p className="col-span-2 text-xs text-gray-500">Times shown in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
               <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>
               <div><label className="label">End</label><input type="datetime-local" className="input" value={form.end} onChange={f('end')} required /></div>
@@ -167,6 +154,7 @@ export default function Shifts() {
                   {['scheduled','active','completed','cancelled'].map(s => <option key={s}>{s}</option>)}
                 </select>
               </div>
+              <label><span className="label">Pay Rate ($/hr)</span><input type="number" min="0" max="1000" step="0.01" className="input" value={form.pay_rate} onChange={f('pay_rate')} required /></label>
               <div className="col-span-2"><label className="label">Notes</label><textarea className="input resize-none" rows={2} value={form.notes} onChange={f('notes')} /></div>
             </div>
             <div className="flex justify-end gap-3 pt-2">

@@ -5,6 +5,7 @@ import shutil
 import socket
 import subprocess
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -14,6 +15,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import MongoClient
 
 import server
+import scheduling
 from scheduling import ScheduleStore
 
 pytestmark = pytest.mark.skipif(os.getenv("DISPTCHR_SCHEDULE_TESTS") != "1",
@@ -51,6 +53,8 @@ def replica(tmp_path_factory):
 
 
 def exercise(replica, monkeypatch, scenario):
+    # These fixed December fixtures must exercise the claim path before the shift ends.
+    monkeypatch.setattr(scheduling, "claim_time", lambda: datetime(2026, 12, 10, 12, tzinfo=timezone.utc))
     async def run():
         client = AsyncIOMotorClient(replica, replicaSet="schedule")
         db = client["disptchr_schedule_" + uuid.uuid4().hex]
@@ -75,12 +79,31 @@ def exercise(replica, monkeypatch, scenario):
 
 async def assign(uid, start=START, end=END, manager=ADMIN):
     return await server.admin_create_shift(
-        server.AdminCreateShiftIn(user_id=uid, start=start, end=end, site_id="site"), manager)
+        server.AdminCreateShiftIn(user_id=uid, start=start, end=end, site_id="site", pay_rate=25), manager)
 
 
 async def open_shift():
     return await server.admin_create_open_shift(
-        server.AdminCreateOpenShiftIn(start=START, end=END, site_id="site"), ADMIN)
+        server.AdminCreateOpenShiftIn(start=START, end=END, site_id="site", pay_rate=25), ADMIN)
+
+
+def test_reject_inactive_or_unrelated_site_but_allow_cleanup(replica, monkeypatch):
+    async def scenario(db):
+        await db.projects.insert_one({"id": "event", "assignment_scope": "all", "active": True})
+        with pytest.raises(HTTPException) as error:
+            await server.admin_create_shift(server.AdminCreateShiftIn(
+                user_id="a", start=START, end=END, site_id="site", project_id="event", pay_rate=25,
+            ), ADMIN)
+        assert error.value.status_code == 422
+        shift = await assign("a")
+        await db.sites.update_one({"id": "site"}, {"$set": {"active": False}})
+        with pytest.raises(HTTPException) as error:
+            await open_shift()
+        assert error.value.status_code == 422
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(status="cancelled"), ADMIN)
+        assert await db.shifts.count_documents({"status": "cancelled"}) == 1
+
+    exercise(replica, monkeypatch, scenario)
 
 
 def test_concurrent_managers_and_guard_claim(replica, monkeypatch):
@@ -201,4 +224,73 @@ def test_reassignment_and_failed_commit_do_not_leave_partial_state(replica, monk
             await server.schedules.run(abort)
         assert await db.shifts.count_documents({"user_id": "c"}) == 0
         assert await db.open_shifts.find_one({"id": source["id"], "claimed_by": []})
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_project_only_overnight_dashboard_and_announcement_scope(replica, monkeypatch):
+    async def scenario(db):
+        now = datetime(2026, 12, 11, 4, 30, tzinfo=timezone.utc)
+        monkeypatch.setattr(server, "now_utc", lambda: now)
+        await db.projects.insert_one({
+            "id": "event", "name": "Evening event", "contact_name": "Supervisor",
+            "address": "Project gate", "contact_phone": "+14165550100", "instructions": "Gate 3",
+            "active": True, "status": "active", "assignment_scope": "selected", "manager_ids": ["manager"],
+        })
+        shift = await server.admin_create_shift(server.AdminCreateShiftIn(
+            user_id="a", project_id="event", start="2026-12-11T04:00Z", end="2026-12-11T09:00Z", pay_rate=20,
+        ), ADMIN)
+        await db.shifts.insert_one({
+            "id": "cancelled", "user_id": "a", "site_id": "site", "status": "cancelled",
+            "start": "2026-12-10T14:00:00+00:00", "end": "2026-12-10T19:00:00+00:00", "pay_rate": 500,
+        })
+        await db.announcements.insert_many([
+            {"id": "personal", "recipient_ids": ["a", "c"], "read_by": ["c"]},
+            {"id": "private", "recipient_ids": ["b"]},
+            {"id": "site", "site_id": "site"},
+            {"id": "legacy", "read_by": ["a"]},
+        ])
+        guard = {"id": "a"}
+        dashboard = await server.dashboard.__wrapped__(request=None, user=guard, time_zone="America/Toronto")
+        assert dashboard["today_shift"]["id"] == shift["id"]
+        assert dashboard["today_shift"]["site"] is None
+        assert dashboard["emergency_contacts"][-1]["phone"] == "+14165550100"
+        assert dashboard["unread_announcements"] == 1
+        notices = (await server.announcements(guard))["announcements"]
+        assert {notice["id"] for notice in notices} == {"personal", "legacy"}
+        assert all("recipient_ids" not in notice and "read_by" not in notice for notice in notices)
+        with pytest.raises(HTTPException) as error:
+            await server.ack_announcement("private", guard)
+        assert error.value.status_code == 404
+        await server.ack_announcement("personal", guard)
+        detail = await server.get_shift(shift["id"], guard)
+        assert detail["project"]["instructions"] == "Gate 3"
+        assert "manager_ids" not in detail["project"]
+        stats = await server.schedule_stats(guard, "America/Toronto", True)
+        assert stats["week_hours"] == 5 and stats["week_earnings"] == 100
+        await db.timeclock.insert_one({"id": "night", "shift_id": shift["id"], "user_id": "a", "clock_out": None})
+        monkeypatch.setattr(server, "now_utc", lambda: now.replace(hour=10))
+        after_midnight = await server.dashboard.__wrapped__(request=None, user=guard, time_zone="America/Toronto")
+        assert after_midnight["today_shift"]["id"] == shift["id"]
+        assert after_midnight["unread_announcements"] == 0
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_closed_locations_and_expired_shifts_cannot_be_claimed_or_promoted(replica, monkeypatch):
+    async def scenario(db):
+        monkeypatch.setattr(server, "now_utc", scheduling.claim_time)
+        source = await open_shift()
+        await server.claim_shift(source["id"], {"id": "a"})
+        await server.claim_shift(source["id"], {"id": "b"})
+        await db.sites.update_one({"id": "site"}, {"$set": {"active": False}})
+        assert (await server.list_open_shifts({"id": "c"}))["shifts"] == []
+        with pytest.raises(HTTPException) as rejected:
+            await server.claim_shift(source["id"], {"id": "c"})
+        assert rejected.value.status_code == 409
+        await server.cancel_claim(source["id"], {"id": "a"})
+        assert not await db.shifts.find_one({"user_id": "b"})
+        await db.sites.update_one({"id": "site"}, {"$set": {"active": True}})
+        monkeypatch.setattr(scheduling, "claim_time", lambda: datetime(2026, 12, 11, tzinfo=timezone.utc))
+        with pytest.raises(HTTPException) as expired:
+            await server.claim_shift(source["id"], {"id": "c"})
+        assert expired.value.status_code == 409
     exercise(replica, monkeypatch, scenario)

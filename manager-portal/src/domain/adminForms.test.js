@@ -1,23 +1,23 @@
 import { describe, expect, it } from 'vitest';
-import { announcementPayload, openShiftPayload, shiftInputTime, shiftPayload, sitePayload } from './adminForms.js';
+import { announcementPayload, openShiftPayload, selectAssignment, shiftInputTime, shiftPayload, sitePayload } from './adminForms.js';
 
 describe('manager form API contracts', () => {
   it('sends local wall time as UTC for posted and assigned shifts', () => {
     for (const start of ['2026-12-31T23:15', '2026-07-01T08:30']) {
       const expected = new Date(start).toISOString();
-      expect(shiftPayload({ start }).start).toBe(expected);
-      expect(openShiftPayload({ start }).start).toBe(expected);
+      expect(shiftPayload({ pay_rate: 25, start }).start).toBe(expected);
+      expect(openShiftPayload({ pay_rate: 25, start }).start).toBe(expected);
       expect(shiftInputTime(expected)).toBe(start);
     }
   });
 
   it('preserves the exact instant on edits and rejects invalid times', () => {
     const start = '2026-11-01T06:30:20.123456+00:00';
-    expect(shiftPayload({ start: shiftInputTime(start) }, { start }).start).toBe(start);
-    expect(() => shiftPayload({ start: '2026-02-31T10:00' })).toThrow('valid local time');
+    expect(shiftPayload({ pay_rate: 25, start: shiftInputTime(start) }, { start }).start).toBe(start);
+    expect(() => shiftPayload({ pay_rate: 25, start: '2026-02-31T10:00' })).toThrow('valid local time');
     if (Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/Toronto') {
-      expect(() => openShiftPayload({ start: '2026-03-08T02:30' })).toThrow('daylight saving');
-      expect(shiftPayload({ start: '2026-07-01T08:30' }).start).toBe('2026-07-01T12:30:00.000Z');
+      expect(() => openShiftPayload({ pay_rate: 25, start: '2026-03-08T02:30' })).toThrow('daylight saving');
+      expect(shiftPayload({ pay_rate: 25, start: '2026-07-01T08:30' }).start).toBe('2026-07-01T12:30:00.000Z');
     }
   });
   it('maps site geofence fields to the backend contract', () => {
@@ -25,6 +25,16 @@ describe('manager form API contracts', () => {
       name: 'HQ', address: '1 Main St', latitude: '43.1', longitude: '-79.2',
       geofence_radius_m: '250', client_name: '', city: '',
     })).toMatchObject({ latitude: 43.1, longitude: -79.2, geofence_radius_m: 250 });
+  });
+
+  it('requires an explicit hourly rate and preserves zero and cents', () => {
+    for (const payload of [shiftPayload, openShiftPayload]) {
+      for (const pay_rate of [undefined, '', ' ', -1, '2.345', '1001']) {
+        expect(() => payload({ pay_rate })).toThrow('hourly rate');
+      }
+      expect(payload({ pay_rate: 0 }).pay_rate).toBe(0);
+      expect(payload({ pay_rate: '27.55' }).pay_rate).toBe(27.55);
+    }
   });
 
   it('preserves the backend open-shift capacity field', () => {
@@ -35,8 +45,8 @@ describe('manager form API contracts', () => {
   });
 
   it('clears a scheduled project and omits an empty open-shift project', () => {
-    expect(shiftPayload({ site_id: '', project_id: '' })).toMatchObject({ site_id: null, project_id: null });
-    expect(openShiftPayload({ site_id: '', project_id: '', spots_available: 1 })).toMatchObject({ site_id: undefined, project_id: undefined });
+    expect(shiftPayload({ pay_rate: 25, site_id: '', project_id: '' })).toMatchObject({ site_id: null, project_id: null });
+    expect(openShiftPayload({ pay_rate: 25, site_id: '', project_id: '', spots_available: 1 })).toMatchObject({ site_id: undefined, project_id: undefined });
   });
 
   it('uses severity and omits an empty announcement target', () => {
@@ -44,5 +54,17 @@ describe('manager form API contracts', () => {
     expect(payload.severity).toBe('critical');
     expect(payload.site_id).toBeUndefined();
     expect(payload).not.toHaveProperty('priority');
+  });
+});
+
+describe('temporary assignments', () => {
+  const projects = [{ id: 'event' }, { id: 'linked', site_id: 'parent' }];
+  const sites = [{ id: 'parent' }];
+  it('clears the previous site for a standalone assignment', () => {
+    expect(selectAssignment('event', projects, sites)).toEqual({ project_id: 'event', site_id: '' });
+  });
+  it('uses the parent site only when it is in the scheduling directory', () => {
+    expect(selectAssignment('linked', projects, sites)).toEqual({ project_id: 'linked', site_id: 'parent' });
+    expect(selectAssignment('linked', projects, [])).toEqual({ project_id: 'linked', site_id: '' });
   });
 });

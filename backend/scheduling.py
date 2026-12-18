@@ -23,6 +23,10 @@ def validate_shift_interval(start: str, end: str) -> tuple[str, str]:
     return start_at.isoformat(), end_at.isoformat()
 
 
+def claim_time():
+    return datetime.now(timezone.utc)
+
+
 class ScheduleStore:
     def __init__(self, db):
         self.db = db
@@ -146,6 +150,22 @@ class ScheduleStore:
         )
         return shift["id"]
 
+    async def claimable(self, source, session):
+        if parse_datetime_utc(source["end"]) <= claim_time():
+            return False
+        if source.get("project_id"):
+            if not await self.db.projects.find_one({
+                "id": source["project_id"], "active": {"$ne": False},
+                "status": {"$nin": ["completed", "cancelled"]},
+            }, {"_id": 1}, session=session):
+                return False
+        if source.get("site_id"):
+            if not await self.db.sites.find_one({
+                "id": source["site_id"], "active": {"$ne": False},
+            }, {"_id": 1}, session=session):
+                return False
+        return bool(source.get("site_id") or source.get("project_id"))
+
     async def claim(self, source_id, guard, session):
         source = await self.db.open_shifts.find_one({"id": source_id}, session=session)
         if not source:
@@ -153,6 +173,8 @@ class ScheduleStore:
         claimed = source.get("claimed_by") or []
         if guard in claimed:
             raise HTTPException(400, "Already claimed")
+        if not await self.claimable(source, session):
+            raise HTTPException(409, "This assignment is no longer available")
         if not await self.available(guard, source["start"], source["end"], session):
             raise HTTPException(409, "This shift overlaps an existing assignment or the account is disabled")
         if len(claimed) >= source["spots_available"]:
@@ -171,6 +193,8 @@ class ScheduleStore:
             {"id": source_id}, {"$pull": {"claimed_by": guard, "waitlist": guard}}, session=session)
         claimed = source.get("claimed_by") or []
         if guard not in claimed or len(claimed) - 1 >= source["spots_available"]:
+            return None
+        if not await self.claimable(source, session):
             return None
         for candidate in source.get("waitlist") or []:
             if candidate not in claimed and await self.available(candidate, source["start"], source["end"], session):

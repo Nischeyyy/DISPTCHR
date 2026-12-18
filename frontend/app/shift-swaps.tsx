@@ -143,7 +143,7 @@ export default function ShiftSwaps() {
                   <Text style={styles.cardTime}>
                     {formatShiftTime(s.start)} – {formatShiftTime(s.end)}
                   </Text>
-                  <Text style={styles.cardSite}>{s.site_name ?? "Unknown site"} · {s.role}</Text>
+                  <Text style={styles.cardSite}>{s.project_name || s.site_name || "Work location unavailable"} · {s.role}</Text>
                   {s.reason ? (
                     <Text style={styles.cardReason}>Reason: “{s.reason}”</Text>
                   ) : null}
@@ -210,7 +210,7 @@ export default function ShiftSwaps() {
                       {formatShiftTime(s.start)} – {formatShiftTime(s.end)}
                     </Text>
                     <Text style={styles.cardSite}>
-                      {s.site_name ?? "Unknown site"} · {s.role} · {hrs}h
+                      {s.project_name || s.site_name || "Work location unavailable"} · {s.role} · {hrs}h
                     </Text>
                     <Text style={styles.postedBy}>Posted by {s.requester_name}</Text>
                     {s.reason ? (

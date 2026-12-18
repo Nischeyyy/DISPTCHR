@@ -9,6 +9,7 @@ import { theme } from "@/src/theme";
 import { Button } from "@/src/ui";
 import { api } from "@/src/api/client";
 import { formatShiftTime } from "@/src/utils/format";
+import { assignmentDetails, clockShift } from "@/src/utils/assignment";
 import { success as hapticSuccess, impact as hapticImpact } from "@/src/utils/haptics";
 import { startDutyLocationTracking, stopDutyLocationTracking } from "@/src/background/locationTracking";
 
@@ -53,7 +54,7 @@ export default function TimeClock() {
 
         if (shift_id) {
           const shift: AssignedShift = await api(`/shifts/${encodeURIComponent(shift_id)}`);
-          if (!cancelled) setAssignedShift(shift);
+          if (!cancelled) setAssignedShift(clockShift([shift], Date.now()));
           return;
         }
 
@@ -61,14 +62,7 @@ export default function TimeClock() {
         const from = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
         const to = new Date(nowMs + 8 * 24 * 60 * 60 * 1000).toISOString();
         const schedule: any = await api(`/schedule?start=${encodeURIComponent(from)}&end=${encodeURIComponent(to)}`);
-        const eligible = (schedule.shifts || []).find((shift: AssignedShift) => {
-          if (shift.status !== "scheduled") return false;
-          const startMs = new Date(shift.start).getTime();
-          const endMs = new Date(shift.end).getTime();
-          return Number.isFinite(startMs) && Number.isFinite(endMs)
-            && nowMs >= startMs - 2 * 60 * 60 * 1000
-            && nowMs <= endMs + 4 * 60 * 60 * 1000;
-        });
+        const eligible = clockShift<AssignedShift>(schedule.shifts || [], nowMs);
         if (!cancelled) setAssignedShift(eligible || null);
       } catch (e: any) {
         if (!cancelled) setError(e.message || "Your assigned shift could not be loaded.");
@@ -278,7 +272,7 @@ export default function TimeClock() {
             <View style={styles.shiftCard}>
               <Ionicons name="business-outline" size={20} color={theme.colors.text} />
               <View style={{ flex: 1 }}>
-                <Text style={styles.shiftSite}>{assignedShift.project?.name || assignedShift.site?.name || "Assigned work location"}</Text>
+                <Text style={styles.shiftSite}>{assignmentDetails(assignedShift).name}</Text>
                 <Text style={styles.shiftMeta}>
                   {assignedShift.role ? `${assignedShift.role} · ` : ""}{formatShiftTime(assignedShift.start)} – {formatShiftTime(assignedShift.end)}
                 </Text>

@@ -1,3 +1,10 @@
+// A project can stand alone or be assigned without access to its parent site.
+export function selectAssignment(projectId, projects, sites) {
+  const project = projects.find(item => item.id === projectId);
+  const site = sites.find(item => item.id === project?.site_id);
+  return { project_id: project?.id || '', site_id: site?.id || '' };
+}
+
 export function sitePayload(form) {
   return {
     ...form,
@@ -35,19 +42,30 @@ function shiftTimes(form, original) {
   return times;
 }
 
+function hourlyRate(value) {
+  const rate = Number(value);
+  if (!/^\d+(?:\.\d{1,2})?$/.test(String(value)) || rate > 1000) {
+    throw new Error('Enter an hourly rate from $0 to $1,000 with up to two decimal places.');
+  }
+  return rate;
+}
+
 export function openShiftPayload(form) {
   return {
     ...form,
     ...shiftTimes(form),
     site_id: form.site_id || undefined,
     project_id: form.project_id || undefined,
-    pay_rate: form.pay_rate ? Number(form.pay_rate) : undefined,
+    pay_rate: hourlyRate(form.pay_rate),
     spots_available: Number(form.spots_available),
   };
 }
 
 export function shiftPayload(form, original) {
-  return { ...form, ...shiftTimes(form, original), site_id: form.site_id || null, project_id: form.project_id || null };
+  return {
+    ...form, ...shiftTimes(form, original), pay_rate: hourlyRate(form.pay_rate),
+    site_id: form.site_id || null, project_id: form.project_id || null,
+  };
 }
 
 export function announcementPayload(form) {
