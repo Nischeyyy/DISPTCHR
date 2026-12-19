@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
-import { api, setSession, getToken, revokeSession, setUnauthorizedHandler } from '../api/client';
+import { AppState } from 'react-native';
+import { api, setSession, getToken, revokeSession, retryPendingLogouts, setUnauthorizedHandler } from '../api/client';
 import { stopDutyLocationTracking } from '../background/locationTracking';
 
 type User = {
@@ -37,6 +38,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [sessionExpired, setSessionExpired] = useState(false);
   // Only show "session expired" if the user was confirmed authenticated this session
   const wasAuthenticated = useRef(false);
+
+  // Retry even while signed out. An offline guard may stay on the sign-in
+  // screen after service returns, or hand the phone straight to a colleague.
+  useEffect(() => {
+    const retry = () => { void retryPendingLogouts(); };
+    retry();
+    const foreground = AppState.addEventListener('change', state => {
+      if (state === 'active') retry();
+    });
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') retry();
+    }, 60_000);
+    return () => { foreground.remove(); clearInterval(timer); };
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -81,12 +96,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refresh]);
 
   const login = async (email: string, password: string) => {
-    const r = await api<{ access_token: string; refresh_token?: string; user: User }>('/auth/login', {
+    const r = await api<{ access_token: string; refresh_token?: string; logout_ticket?: string; user: User }>('/auth/login', {
       method: 'POST',
       body: { email, password },
       auth: false,
     });
-    await setSession(r.access_token, r.refresh_token || null);
+    void retryPendingLogouts();
+    await setSession(r.access_token, r.refresh_token || null, r.logout_ticket);
     if (r.user.role === 'admin') {
       await setSession(null, null);
       throw new Error('Manager accounts sign in through the Manager Portal.');

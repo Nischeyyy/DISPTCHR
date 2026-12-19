@@ -10,8 +10,7 @@ const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 });
 
-async function setup(fetch, platform = "ios") {
-  const store = new Map();
+async function setup(fetch, platform = "ios", store = new Map(), initialize = true) {
   const client = {};
   vm.runInNewContext(outputText, {
     exports: client, fetch, process: { env: {} }, AbortController, setTimeout, clearTimeout, FormData,
@@ -30,7 +29,7 @@ async function setup(fetch, platform = "ios") {
       };
     },
   });
-  await client.setSession("first", "refresh");
+  if (initialize) await client.setSession("first", "refresh");
   return client;
 }
 
@@ -125,4 +124,72 @@ test("sign-out clears credentials before remote revocation finishes", async () =
   reply.resolve(new Response(null, { status: 204 }));
   await pending;
   assert.equal(await client.getToken(), "another");
+});
+
+for (const platform of ["ios", "android", "web"]) {
+  test(platform + " retries only the logout ticket after an offline restart", async () => {
+    const store = new Map();
+    const ticket = "t".repeat(43);
+    const observed = [];
+    const offline = await setup(async (url, init) => {
+      observed.push([url, init.body]);
+      throw new Error("offline");
+    }, platform, store);
+    await offline.setSession("private-access", "private-refresh", ticket);
+    await offline.revokeSession();
+    await offline.retryPendingLogouts();
+    assert.equal(await offline.getToken(), null);
+    assert.deepEqual([...store.values()], [JSON.stringify([ticket])]);
+    assert.ok(observed.length > 0);
+    for (const [path, body] of observed) {
+      assert.equal(path, "/api/auth/logout-native");
+      assert.deepEqual(JSON.parse(body), { logout_ticket: ticket });
+    }
+    const seen = [];
+    const online = await setup(async (url, init) => {
+      seen.push({ url, init });
+      return new Response(null, { status: seen.length === 1 ? 503 : 204 });
+    }, platform, store, false);
+    await online.setSession("next-user", "new-refresh", "n".repeat(43));
+    await online.retryPendingLogouts();
+    assert.ok(store.has("disptchr.pendingLogout"));
+    await Promise.all([online.retryPendingLogouts(), online.retryPendingLogouts()]);
+    await online.retryPendingLogouts();
+    assert.equal(seen.length, 2);
+    for (const {url, init} of seen) {
+      assert.equal(url, "/api/auth/logout-native");
+      assert.equal(init.credentials, "omit");
+      assert.equal(init.headers.Authorization, undefined);
+      assert.deepEqual(JSON.parse(init.body), { logout_ticket: ticket });
+    }
+    assert.equal(await online.getToken(), "next-user");
+    assert.equal(store.has("disptchr.pendingLogout"), false);
+  });
+}
+
+test("a rotated ticket and another guard's offline logout survive an in-flight retry", async () => {
+  const first = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const store = new Map();
+  const seen = [];
+  const client = await setup(async (url, init) => {
+    if (url.endsWith("/refresh")) return Response.json({
+      access_token: "new", refresh_token: "new-refresh", logout_ticket: "a".repeat(43),
+    });
+    if (url.endsWith("/me")) return init.headers.Authorization === "Bearer new"
+      ? Response.json({}) : new Response(null, { status: 401 });
+    seen.push(JSON.parse(init.body).logout_ticket);
+    if (seen.length === 1) { first.resolve(); return reply.promise; }
+    return new Response(null, { status: 204 });
+  }, "ios", store);
+  await client.api("/auth/me");
+  await client.revokeSession();
+  await first.promise;
+  await client.setSession("other", "other-refresh", "b".repeat(43));
+  await client.revokeSession();
+  reply.resolve(new Response(null, { status: 204 }));
+  await client.retryPendingLogouts();
+  await client.retryPendingLogouts();
+  assert.deepEqual(seen, ["a".repeat(43), "b".repeat(43)]);
+  assert.equal(store.size, 0);
 });

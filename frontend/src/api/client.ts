@@ -4,6 +4,7 @@ import { Platform } from 'react-native';
 const BASE = process.env.EXPO_PUBLIC_BACKEND_URL || '';
 const TOKEN_KEY = 'skyhawk_auth_token';
 const REFRESH_TOKEN_KEY = 'skyhawk_refresh_token';
+const PENDING_LOGOUT_KEY = 'disptchr.pendingLogout';
 
 /**
  * Module-level callback fired when any authenticated request receives a 401.
@@ -25,46 +26,42 @@ async function getStoredToken(): Promise<string | null> {
   return await SecureStore.getItemAsync(TOKEN_KEY);
 }
 
-async function getStoredRefreshToken(): Promise<string | null> {
-  if (Platform.OS === 'web') {
-    try { return localStorage.getItem(REFRESH_TOKEN_KEY); } catch { return null; }
-  }
-  return await SecureStore.getItemAsync(REFRESH_TOKEN_KEY);
+async function readValue(key: string) {
+  return Platform.OS === 'web' ? localStorage.getItem(key) : SecureStore.getItemAsync(key);
 }
 
-export async function setToken(token: string | null) {
+async function writeValue(key: string, value: string | null) {
   if (Platform.OS === 'web') {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-    return;
-  }
-  if (token) await SecureStore.setItemAsync(TOKEN_KEY, token);
-  else await SecureStore.deleteItemAsync(TOKEN_KEY);
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } else if (value) await SecureStore.setItemAsync(key, value);
+  else await SecureStore.deleteItemAsync(key);
+}
+
+type SessionSecrets = { refreshToken: string | null; logoutTicket?: string };
+async function sessionSecrets(): Promise<SessionSecrets> {
+  const stored = await readValue(REFRESH_TOKEN_KEY);
+  // A pre-upgrade session has only a raw refresh token.
+  return stored?.startsWith('{') ? JSON.parse(stored) : { refreshToken: stored };
 }
 
 let generation = 0;
 let sessionWrite = Promise.resolve();
 
-function persistSession(accessToken: string | null, refreshToken: string | null) {
+function persistSession(accessToken: string | null, refreshToken: string | null, logoutTicket?: string) {
   const write = sessionWrite.then(async () => {
-    await setToken(accessToken);
-    if (Platform.OS === 'web') {
-      if (refreshToken) localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-      else localStorage.removeItem(REFRESH_TOKEN_KEY);
-    } else if (refreshToken) {
-      await SecureStore.setItemAsync(REFRESH_TOKEN_KEY, refreshToken);
-    } else {
-      await SecureStore.deleteItemAsync(REFRESH_TOKEN_KEY);
-    }
+    const stored = refreshToken && logoutTicket ? JSON.stringify({ refreshToken, logoutTicket }) : refreshToken;
+    await writeValue(REFRESH_TOKEN_KEY, stored);
+    await writeValue(TOKEN_KEY, accessToken);
   });
   sessionWrite = write.catch(() => undefined);
   return write;
 }
 
-export function setSession(accessToken: string | null, refreshToken: string | null) {
+export function setSession(accessToken: string | null, refreshToken: string | null, logoutTicket?: string) {
   generation++;
   refreshPromise = null;
-  return persistSession(accessToken, refreshToken);
+  return persistSession(accessToken, refreshToken, logoutTicket);
 }
 
 function requireCurrent(expected: number) {
@@ -88,7 +85,7 @@ async function refreshAccessToken(expected: number, rejected: string | null): Pr
   const pending = (async () => {
     await sessionWrite;
     const current = await getStoredToken();
-    const refreshToken = await getStoredRefreshToken();
+    const { refreshToken } = await sessionSecrets();
     requireCurrent(expected);
     if (current && current !== rejected) return true;
     if (!refreshToken) return false;
@@ -103,7 +100,7 @@ async function refreshAccessToken(expected: number, rejected: string | null): Pr
     const data = await response.json();
     requireCurrent(expected);
     if (!data.access_token || !data.refresh_token) throw new Error('Invalid session response');
-    await persistSession(data.access_token, data.refresh_token);
+    await persistSession(data.access_token, data.refresh_token, data.logout_ticket);
     requireCurrent(expected);
     return true;
   })();
@@ -113,20 +110,60 @@ async function refreshAccessToken(expected: number, rejected: string | null): Pr
   }
 }
 
+// Serialize only local ticket changes. A slow connection must never hold up
+// credential removal, or overwrite a second logout on a shared phone.
+let ticketWrite = Promise.resolve();
+function editTickets(change: (tickets: string[]) => string[]) {
+  const pending = ticketWrite.then(async () => {
+    const stored = await readValue(PENDING_LOGOUT_KEY);
+    const next = change(stored ? JSON.parse(stored) : []);
+    await writeValue(PENDING_LOGOUT_KEY, next.length ? JSON.stringify(next) : null);
+  });
+  ticketWrite = pending.catch(() => undefined);
+  return pending;
+}
+
+async function postLogout(body: { logout_ticket: string } | { refresh_token: string }) {
+  try {
+    const response = await request(`${BASE}/api/auth/logout-native`, {
+      method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }, 5000);
+    return response.status === 204;
+  } catch { return false; }
+}
+
+let draining: Promise<void> | null = null;
+export function retryPendingLogouts() {
+  if (draining) return draining;
+  draining = (async () => {
+    await ticketWrite;
+    const pending: string[] = JSON.parse(await readValue(PENDING_LOGOUT_KEY) ?? '[]');
+    for (const ticket of pending) {
+      if (!await postLogout({ logout_ticket: ticket })) break;
+      await editTickets(tickets => tickets.filter(value => value !== ticket));
+    }
+  })().catch(() => {
+    // Secure storage can be unavailable while locked. Retry when active.
+  }).finally(() => { draining = null; });
+  return draining;
+}
+
 export async function revokeSession() {
   const expected = ++generation;
   refreshPromise = null;
   await sessionWrite;
-  const refreshToken = await getStoredRefreshToken();
+  const { refreshToken, logoutTicket } = await sessionSecrets();
   if (expected !== generation) return;
+  const queued = logoutTicket && editTickets(tickets => [...new Set([...tickets, logoutTicket])])
+    .then(() => true, () => false);
   await persistSession(null, null);
-  if (refreshToken) {
-    try {
-      await request(`${BASE}/api/auth/logout-native`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
-      }, 5000);
-    } catch { /* Local sign-out must still succeed while offline. */ }
+  if (logoutTicket) {
+    if (await queued) void retryPendingLogouts();
+    else void postLogout({ logout_ticket: logoutTicket });
+  } else if (refreshToken) {
+    // Never persist a login credential for offline retries.
+    await postLogout({ refresh_token: refreshToken });
   }
 }
 

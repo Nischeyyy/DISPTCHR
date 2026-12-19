@@ -116,6 +116,29 @@ def test_dispatch_checks_preferences_status_owner_and_session():
     run_disposable(scenario)
 
 
+def test_reassignment_before_dispatch_never_sends_to_previous_guard(monkeypatch):
+    async def scenario(db):
+        await seed(db, 2)
+        original = worker.active_devices
+
+        async def handover(db, recipients):
+            async for page in original(db, recipients):
+                assert len(page) == 2
+                await db.push_devices.update_one({"_id": "device-0"}, {"$set": {
+                    "user_id": "next-guard", "family_id": "new-session", "registration_id": "replacement",
+                }})
+                yield page
+
+        monkeypatch.setattr(worker, "active_devices", handover)
+        provider = Provider([{"status": "ok", "id": "t1"}])
+        await worker.process_job(db, await worker.claim_job(db), provider)
+        assert [m["to"] for m in provider.calls[0][1]] == ["token-1"]
+        job = await db.notification_jobs.find_one({})
+        assert job["tickets"] == [{"device": "device-1", "registration": "reg-1", "ticket": "t1"}]
+
+    run_disposable(scenario)
+
+
 def test_sos_delivery_rechecks_access_and_alert_state(monkeypatch):
     from unittest.mock import AsyncMock
     email = AsyncMock(return_value=True)

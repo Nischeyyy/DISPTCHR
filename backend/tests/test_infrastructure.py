@@ -215,6 +215,7 @@ class PushDatabase:
             tokens = ["ExponentPushToken[active]", "ExponentPushToken[expired]"]
         from unittest.mock import MagicMock
         self.push_devices.find = MagicMock()
+        self.push_devices.distinct.side_effect = lambda key, query: [entry[key] for entry in query["$or"]]
         rows = [{"_id": str(i), "device_token": token, "user_id": "guard-1",
                  "family_id": "family", "registration_id": f"reg-{i}"} for i, token in enumerate(tokens)]
         self.push_devices.find.return_value.sort.return_value.limit.return_value.to_list = AsyncMock(
@@ -252,6 +253,7 @@ def test_worker_sends_expo_push_and_removes_expired_device_token():
     asyncio.run(job_worker.deliver(job, client, database))
     assert client.requests[0][0] == "/--/api/v2/push/send"
     assert client.requests[0][1][0]["to"] == "ExponentPushToken[active]"
+    assert client.requests[0][1][0]["title"] == notifications.COMPANY["display"]
     assert client.requests[0][1][0]["data"] == {"screen": "notifications"}
     assert "Shift changed" not in str(client.requests) and "Your shift moved" not in str(client.requests)
     database.push_devices.delete_one.assert_awaited_once_with({"_id": "1", "registration_id": "reg-1"})

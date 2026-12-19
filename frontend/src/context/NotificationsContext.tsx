@@ -17,14 +17,14 @@ const POLL_INTERVAL_MS = 30_000; // 30 seconds
 
 export function NotificationsProvider({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [unread, setUnread] = useState<{ owner: string; count: number } | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const refresh = useCallback(async () => {
     if (!user) return;
     try {
       const count = await fetchUnreadCount();
-      setUnreadCount(count);
+      setUnread({ owner: user.id, count });
     } catch {
       // Network errors are non-fatal for the badge count
     }
@@ -51,7 +51,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
   }, [user, refresh]);
 
   return (
-    <NotificationsContext.Provider value={{ unreadCount: user ? unreadCount : 0, refresh }}>
+    <NotificationsContext.Provider value={{ unreadCount: unread && unread.owner === user?.id ? unread.count : 0, refresh }}>
       {children}
     </NotificationsContext.Provider>
   );

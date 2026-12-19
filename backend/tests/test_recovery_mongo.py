@@ -162,3 +162,48 @@ def test_reset_during_sign_in_does_not_leave_a_session(replica, monkeypatch):
             assert (await api.post("login", json=credentials)).status_code == 401
             assert await db.refresh_tokens.count_documents({}) == 0
     exercise(replica, monkeypatch, scenario)
+
+
+def test_offline_logout_ticket_revokes_only_its_own_device_session(replica, monkeypatch):
+    async def scenario(db):
+        async with client(6) as api:
+            async def sign_in(uid):
+                password = "disposable-test-password"
+                await db.users.update_one({"id": uid}, {"$set": {"hashed_password": server.hash_password(password)}})
+                response = await api.post("login", json={"email": uid + "@example.com", "password": password})
+                assert response.status_code == 200
+                return response.json()
+
+            def bearer(auth):
+                return {"Authorization": "Bearer " + auth["access_token"]}
+
+            first = await sign_in("a")
+            second = await sign_in("a")
+            ticket = first["logout_ticket"]
+            family = (await db.refresh_tokens.find_one({"logout_digest": server.refresh_token_digest(ticket)}))["family_id"]
+            assert ticket not in str(await db.refresh_tokens.find({}).to_list(10))
+            assert (await api.post("refresh", json={"refresh_token": ticket})).status_code == 401
+            assert (await api.get("me", headers={"Authorization": "Bearer " + ticket})).status_code == 401
+            device = {"device_token": "ExpoPushToken[shared-phone-test]", "platform": "ios"}
+            assert (await api.post("http://test/api/register-push", json=device, headers=bearer(first))).status_code == 201
+            rotated = (await api.post("refresh", json={"refresh_token": first["refresh_token"]})).json()
+            assert rotated["logout_ticket"] != ticket
+            # The next guard signs in before the first guard's queued logout arrives.
+            other = await sign_in("b")
+            assert (await api.post("http://test/api/register-push", json=device, headers=bearer(other))).status_code == 201
+            for _ in range(2):
+                assert (await api.post("logout-native", json={"logout_ticket": ticket})).status_code == 204
+            assert (await api.get("me", headers=bearer(rotated))).status_code == 401
+            assert (await api.post("refresh", json={"refresh_token": rotated["refresh_token"]})).status_code == 401
+            for session in (second, other):
+                assert (await api.get("me", headers=bearer(session))).status_code == 200
+            # A registration can have passed request authentication before the logout committed.
+            from types import SimpleNamespace
+            stale = SimpleNamespace(state=SimpleNamespace(employee_session=family))
+            with pytest.raises(server.HTTPException) as error:
+                await server.register_push(stale, server.RegisterPushIn(**device), {"id": "a"})
+            assert error.value.status_code == 401
+            assert (await db.push_devices.find_one({}))["user_id"] == "b"
+            assert (await api.post("logout-native", json={"logout_ticket": other["logout_ticket"]})).status_code == 204
+            assert await db.push_devices.count_documents({}) == 0
+    exercise(replica, monkeypatch, scenario)

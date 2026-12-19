@@ -360,17 +360,21 @@ def refresh_token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-async def create_refresh_token(user_id: str, family_id: Optional[str] = None) -> str:
+async def create_refresh_token(user_id: str, family_id: Optional[str] = None) -> tuple[str, str]:
     raw = secrets.token_urlsafe(48)
+    # The client can retain this independent, logout-only ticket while offline.
+    # It grants no read or refresh access, even before the session is revoked.
+    logout = secrets.token_urlsafe(32)
     await db.refresh_tokens.insert_one({
         "id": str(uuid.uuid4()),
         "user_id": user_id,
         "family_id": family_id or str(uuid.uuid4()),
         "token_digest": refresh_token_digest(raw),
+        "logout_digest": refresh_token_digest(logout),
         "expires_at": now_utc() + timedelta(days=REFRESH_TOKEN_DAYS),
         "created_at": iso(now_utc()),
     })
-    return raw
+    return raw, logout
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -708,6 +712,7 @@ class LoginIn(BaseModel):
 class AuthOut(BaseModel):
     access_token: str
     refresh_token: Optional[str] = None
+    logout_ticket: str
     token_type: str = "bearer"
     user: dict
 
@@ -718,6 +723,10 @@ class ManagerAuthOut(BaseModel):
 
 class RefreshTokenIn(BaseModel):
     refresh_token: str = Field(min_length=32, max_length=500)
+
+
+class LogoutTicketIn(BaseModel):
+    logout_ticket: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
 
 
 class BadgeVerifyIn(BaseModel):
@@ -1108,6 +1117,7 @@ async def ensure_indexes():
     await db.push_devices.create_index([("user_id", 1), ("family_id", 1)])
     await db.push_devices.create_index("expires_at", expireAfterSeconds=0)
     await db.refresh_tokens.create_index("token_digest", unique=True)
+    await db.refresh_tokens.create_index("logout_digest", sparse=True, unique=True)
     await db.refresh_tokens.create_index("expires_at", expireAfterSeconds=0)
     await db.refresh_tokens.create_index([("user_id", 1), ("family_id", 1)])
     await db.manager_sessions.create_index("id", unique=True)
@@ -1251,8 +1261,9 @@ async def register(request: Request, body: RegisterIn):
     await db.users.insert_one(user)
     family_id = str(uuid.uuid4())
     token = create_access_token(user_id, user["email"], "employee", session_id=family_id)
-    refresh_token = await create_refresh_token(user_id, family_id)
-    result = {"access_token": token, "refresh_token": refresh_token, "user": safe_user_document(user)}
+    refresh_token, logout = await create_refresh_token(user_id, family_id)
+    result = {"access_token": token, "refresh_token": refresh_token, "logout_ticket": logout,
+              "user": safe_user_document(user)}
     result.update(token_type=OAUTH_SCHEME)
     return result
 
@@ -1278,11 +1289,12 @@ async def login(request: Request, response: Response, body: LoginIn):
         raise HTTPException(403, "Manager accounts must sign in through the Manager Portal")
     family_id = str(uuid.uuid4())
     token = create_access_token(user["id"], user["email"], user["role"], session_id=family_id)
-    refresh_token = await create_refresh_token(user["id"], family_id)
+    refresh_token, logout = await create_refresh_token(user["id"], family_id)
     if not await login_still_current(user):
         await db.refresh_tokens.delete_many({"user_id": user["id"], "family_id": family_id})
         raise HTTPException(401, "Account access changed. Sign in again.")
-    result = {"access_token": token, "refresh_token": refresh_token, "user": safe_user_document(user)}
+    result = {"access_token": token, "refresh_token": refresh_token, "logout_ticket": logout,
+              "user": safe_user_document(user)}
     result.update(token_type=OAUTH_SCHEME)
     return result
 
@@ -1345,7 +1357,7 @@ async def refresh_access_token(request: Request, body: RefreshTokenIn):
     if not user or user.get("access_status", "active") != "active" or user.get("role") != "employee":
         await db.refresh_tokens.delete_many({"family_id": current["family_id"]})
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Account access is unavailable")
-    replacement = await create_refresh_token(user["id"], current["family_id"])
+    replacement, logout = await create_refresh_token(user["id"], current["family_id"])
     # A concurrent logout, replay or password reset may have revoked the family
     # between consuming the old refresh token and inserting the replacement.
     if not await db.refresh_tokens.find_one({"token_digest": digest, "revoked_at": None}):
@@ -1359,6 +1371,7 @@ async def refresh_access_token(request: Request, body: RefreshTokenIn):
     result = {
         "access_token": create_access_token(user["id"], user["email"], user["role"], session_id=current["family_id"]),
         "refresh_token": replacement,
+        "logout_ticket": logout,
         "user": user,
     }
     result.update(token_type=OAUTH_SCHEME)
@@ -1366,11 +1379,19 @@ async def refresh_access_token(request: Request, body: RefreshTokenIn):
 
 
 @api.post("/auth/logout-native", status_code=204)
-async def logout_native(body: RefreshTokenIn):
-    current = await db.refresh_tokens.find_one({"token_digest": refresh_token_digest(body.refresh_token)})
-    if current:
-        await db.refresh_tokens.delete_many({"family_id": current["family_id"]})
-        await db.push_devices.delete_many({"user_id": current["user_id"], "family_id": current["family_id"]})
+async def logout_native(body: LogoutTicketIn | RefreshTokenIn):
+    # Keep existing installations working until they refresh or sign in again.
+    query = ({"logout_digest": refresh_token_digest(body.logout_ticket)} if isinstance(body, LogoutTicketIn)
+             else {"token_digest": refresh_token_digest(body.refresh_token)})
+
+    async def revoke(transaction):
+        current = await db.refresh_tokens.find_one(query, {"family_id": 1, "user_id": 1}, session=transaction)
+        if current:
+            scope = {"user_id": current["user_id"], "family_id": current["family_id"]}
+            await db.refresh_tokens.delete_many(scope, session=transaction)
+            await db.push_devices.delete_many(scope, session=transaction)
+
+    await schedules.run(revoke)
 
 
 @api.post("/auth/logout", status_code=204)
@@ -2609,18 +2630,30 @@ async def register_push(request: Request, body: RegisterPushIn, user=Depends(get
     if not re.fullmatch(r"(?:ExponentPushToken|ExpoPushToken)\[[A-Za-z0-9_-]+\]", body.device_token):
         raise HTTPException(400, "Invalid Expo push token")
     device_id = hashlib.sha256(body.device_token.encode()).hexdigest()
-    # One device belongs to exactly one account. The registration ID also
-    # prevents a delayed provider response from removing a newer registration.
-    await db.push_devices.update_one(
-        {"_id": device_id},
-        {"$set": {
-            "user_id": user["id"], "family_id": session, "registration_id": str(uuid.uuid4()),
-            "device_token": body.device_token, "platform": body.platform,
-            "expires_at": now_utc() + timedelta(days=REFRESH_TOKEN_DAYS),
-        }},
-        upsert=True,
-    )
-    await db.push_devices.delete_many({"user_id": user["id"], "family_id": session, "_id": {"$ne": device_id}})
+    scope = {"user_id": user["id"], "family_id": session}
+    registration = str(uuid.uuid4())
+
+    async def register(transaction):
+        # Conflict with a concurrent logout instead of reinstating an old owner
+        # after a shared device was handed to a different guard.
+        active = await db.refresh_tokens.update_one(
+            {**scope, "expires_at": {"$gt": now_utc()}, "revoked_at": None},
+            {"$set": {"push_registration": registration}}, session=transaction,
+        )
+        if not active.matched_count:
+            raise HTTPException(401, "Employee session has expired or was revoked")
+        await db.push_devices.update_one(
+            {"_id": device_id},
+            {"$set": {
+                **scope, "registration_id": registration,
+                "device_token": body.device_token, "platform": body.platform,
+                "expires_at": now_utc() + timedelta(days=REFRESH_TOKEN_DAYS),
+            }},
+            upsert=True, session=transaction,
+        )
+        await db.push_devices.delete_many({**scope, "_id": {"$ne": device_id}}, session=transaction)
+
+    await schedules.run(register)
     return {"status": "registered"}
 
 

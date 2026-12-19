@@ -82,11 +82,14 @@ async def active_devices(db, recipients):
             "role": "employee", "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
             "preferences.push_notifications": {"$ne": False},
         })
+        eligible = [item for item in page if item["user_id"] in allowed]
+        if not eligible:
+            continue
         sessions = await db.refresh_tokens.distinct("family_id", {
-            "user_id": {"$in": allowed}, "family_id": {"$in": [item["family_id"] for item in page]},
+            "$or": [{"user_id": item["user_id"], "family_id": item["family_id"]} for item in eligible],
             "expires_at": {"$gt": datetime.now(timezone.utc)}, "revoked_at": None,
         })
-        yield [item for item in page if item["family_id"] in sessions and item["user_id"] in allowed]
+        yield [item for item in eligible if item["family_id"] in sessions]
 
 
 async def remove_expired_device(db, entry):
@@ -101,9 +104,18 @@ async def send_push_batches(job, client, db):
         devices = [item for item in page if item["_id"] not in sent]
         if not devices:
             continue
+        # The device can change owners during preference and session reads.
+        # Verify the registration immediately before submitting this batch.
+        current = await db.push_devices.distinct("registration_id", {
+            "$or": [{key: item[key] for key in ("_id", "user_id", "family_id", "registration_id")}
+                    for item in devices],
+        })
+        devices = [item for item in devices if item["registration_id"] in current]
+        if not devices:
+            continue
         messages = [{
             "to": item["device_token"], "sound": "default",
-            "title": "Disptchr", "body": "Open the app to view your update.",
+            "title": notif.COMPANY["display"], "body": "Open the app to view your update.",
             "data": {"screen": "notifications"},
         } for item in devices]
         response = await client.post("/--/api/v2/push/send", json=messages)

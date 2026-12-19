@@ -14,4 +14,8 @@ See Expo’s [environment configuration](https://docs.expo.dev/eas/environment-v
 
 ## Physical device checks
 
+Test offline sign-out with two guards sharing a phone. Sign in as the first guard, go offline and sign out. Reopen the app while offline and confirm that the first guard's account stays signed out. Restore network access and sign in as the second guard. Verify that the first session and its push registration are revoked, the second session remains active and the badge count belongs to the second guard.
+
+The API issues a logout-only ticket with each new or refreshed session. After local sign-out, the app can retry with that ticket on startup, on foreground, during login and once a minute while active. The server can still send generic notifications until it receives the logout. A push already accepted by the provider cannot be recalled. Sessions created before this API update need to refresh or sign in again to receive a ticket.
+
 On each platform use a dedicated staging guard and manager. Verify sign-in, recovery, camera and location prompts, an assigned clock-in, background tracking, the location opt-out, clock-out and protected downloads. Confirm notification delivery in the foreground and background. Tap a notification, revoke push access, and verify that sharing the device between two accounts never delivers the previous guard’s notifications. Confirm sign-out invalidates the session. Repeat access checks after manager revocation. Record failures without logging employee records or tokens.
