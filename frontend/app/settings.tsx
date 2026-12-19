@@ -5,6 +5,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, useFocusEffect } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { useAuth } from "@/src/auth/AuthContext";
+import { setLocationSharing, stopDutyLocationTracking } from "@/src/background/locationTracking";
 import { api } from "@/src/api/client";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
@@ -21,12 +22,12 @@ const C = {
   red: "#E13B3B",
 };
 
-function ToggleRow({ icon, label, value, onChange, last }: { icon: any; label: string; value: boolean; onChange: (v: boolean) => void; last?: boolean }) {
+function ToggleRow({ icon, label, value, onChange, disabled, last }: { disabled: boolean; icon: any; label: string; value: boolean; onChange: (v: boolean) => void; last?: boolean }) {
   return (
     <View style={[styles.row, !last && styles.rowBorder]}>
       <Ionicons name={icon} size={19} color={C.text} style={{ marginRight: 14 }} />
       <Text style={styles.rowLabel}>{label}</Text>
-      <GlassSwitch label={label} value={value} onChange={onChange} />
+      <GlassSwitch disabled={disabled} label={label} value={value} onChange={onChange} />
     </View>
   );
 }
@@ -44,6 +45,7 @@ function NavRow({ icon, label, onPress, last, danger, testID }: any) {
 export default function Settings() {
   const router = useRouter();
   const { logout, user } = useAuth();
+  const [saving, setSaving] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [pushEnabled, setPushEnabled] = useState(true);
@@ -56,6 +58,7 @@ export default function Settings() {
       const settings = await api("/settings");
       setPushEnabled(settings.push_notifications);
       setLocationEnabled(settings.location_sharing);
+      if (settings.location_sharing === false) await stopDutyLocationTracking().catch(() => undefined);
     } catch (error) {
       setLoadError(errorMessage(error, "Unable to load settings."));
     } finally {
@@ -64,15 +67,24 @@ export default function Settings() {
   }, []);
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
-  const updateSetting = (key: "push_notifications" | "location_sharing", value: boolean) => {
-    if (key === "push_notifications") setPushEnabled(value);
-    else setLocationEnabled(value);
-    api("/settings", { method: "PUT", body: { [key]: value } }).catch((error) => {
-      // Revert on failure so the UI never claims a preference was saved when it wasn't.
-      if (key === "push_notifications") setPushEnabled(!value);
-      else setLocationEnabled(!value);
+  const updateSetting = async (key: "push_notifications" | "location_sharing", value: boolean) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      if (key === "location_sharing") {
+        const stopped = await setLocationSharing(value);
+        setLocationEnabled(value);
+        if (!stopped) Alert.alert("Sharing is off", "The server stopped accepting updates. Turn off location access in device settings to stop the phone’s GPS task.");
+      } else {
+        const saved = await api("/settings", { method: "PUT", body: { push_notifications: value } });
+        setPushEnabled(saved.push_notifications);
+      }
+    } catch (error) {
       Alert.alert("Setting not saved", errorMessage(error, "Unable to save this setting."));
-    });
+      await load();
+    } finally {
+      setSaving(false);
+    }
   };
 
   if (!loaded) {
@@ -97,11 +109,16 @@ export default function Settings() {
       </View>
 
       <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
-        <Text style={styles.sectionLabel}>Notifications</Text>
+        <Text style={styles.sectionLabel}>Notifications and privacy</Text>
         <View style={styles.card}>
-          <ToggleRow icon="notifications-outline" label="Push Notifications" value={pushEnabled} onChange={(v) => updateSetting("push_notifications", v)} />
-          <ToggleRow icon="location-outline" label="Shift Location Tracking" value={locationEnabled} onChange={(v) => updateSetting("location_sharing", v)} last />
+          <ToggleRow disabled={saving} icon="notifications-outline" label="Push Notifications" value={pushEnabled} onChange={(v) => updateSetting("push_notifications", v)} />
+          <ToggleRow disabled={saving} icon="location-outline" label="Shift Location Tracking" value={locationEnabled} onChange={(v) => updateSetting("location_sharing", v)} last />
         </View>
+
+        <Text style={styles.note}>
+          {locationEnabled ? "While clocked in, you share live updates with authorized managers. Open Time Clock to resume sharing after enabling it." : "Live location sharing is off."}
+          {" "}Clock-in and clock-out still use your location to verify attendance.
+        </Text>
 
         <Text style={styles.sectionLabel}>Account</Text>
         <View style={styles.card}>
@@ -137,6 +154,7 @@ const styles = StyleSheet.create({
   header: { flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingTop: 8, paddingBottom: 12 },
   title: { color: C.text, fontSize: 20, fontWeight: "600" },
 
+  note: { color: C.textSecondary, fontSize: 13, lineHeight: 18, marginHorizontal: 10 },
   sectionLabel: { color: C.textSecondary, fontSize: 13, fontWeight: "500", marginTop: 20, marginBottom: 8 },
 
   card: { backgroundColor: C.card, borderRadius: 14, paddingHorizontal: 16, marginBottom: 8, shadowColor: "#000", shadowOpacity: 0.04, shadowRadius: 4, shadowOffset: { width: 0, height: 1 } },

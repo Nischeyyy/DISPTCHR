@@ -19,6 +19,30 @@ function changeTracking<T>(change: () => Promise<T>) {
   return pending;
 }
 
+// Don't start a new tracker while a Settings change is being persisted.
+let preferenceWrite: Promise<void> | undefined;
+
+export function setLocationSharing(enabled: boolean) {
+  const pending = (async () => {
+    const stop = enabled ? Promise.resolve(true) : stopDutyLocationTracking().then(() => true, () => false);
+    const settings = await api("/settings", { method: "PUT", body: { location_sharing: enabled } });
+    if (settings.location_sharing !== enabled) throw new Error("Location sharing was not updated.");
+    return await stop;
+  })();
+  preferenceWrite = pending.then(() => undefined, () => undefined);
+  return pending;
+}
+
+export async function locationSharingEnabled() {
+  await preferenceWrite;
+  const settings = await api("/settings");
+  return settings.location_sharing === true;
+}
+
+export function trackingDisabled(reason: unknown) {
+  return (reason as { status?: number } | undefined)?.status === 403;
+}
+
 export function trackingEnded(reason: unknown) {
   const error = reason as { status?: number; message?: string } | undefined;
   return error?.status === 409 || error?.message === "SESSION_EXPIRED";
@@ -47,7 +71,7 @@ if (Platform.OS !== "web" && !TaskManager.isTaskDefined(DUTY_LOCATION_TASK)) {
     try {
       await sendDutyLocation(id, location);
     } catch (reason) {
-      if (trackingEnded(reason)) await stopDutyLocationTracking(duty);
+      if (trackingDisabled(reason) || trackingEnded(reason)) await stopDutyLocationTracking(duty);
     }
   });
 }

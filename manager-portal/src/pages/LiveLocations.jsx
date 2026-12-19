@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
 import EmptyState from '../components/EmptyState.jsx';
@@ -14,35 +14,41 @@ export default function LiveLocations() {
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState('');
 
+  const latest = useRef(0);
   async function load() {
+    const request = ++latest.current;
     setRefreshing(true);
     try {
       const d = await api.liveLocations();
+      if (request !== latest.current) return;
       if (!Array.isArray(d.guards)) throw new Error('Invalid live location response.');
       setLocations(d.guards.map(row => ({ ...row, ...liveLocation(row) })));
       setLastRefresh(new Date());
       setLoadError('');
     } catch (err) {
+      if (request !== latest.current) return;
       setLocations([]);
       setLastRefresh(null);
       setLoadError(err.message || 'Unable to load live locations.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (request === latest.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }
 
   useEffect(() => {
     load();
     const t = setInterval(load, 30000);
-    return () => clearInterval(t);
+    return () => { ++latest.current; clearInterval(t); };
   }, []);
 
   return (
     <div>
       <PageHeader
         title="Live Locations"
-        subtitle={lastRefresh ? `${locations.length} on duty · Updated ${format(lastRefresh, 'HH:mm:ss')}` : 'On-duty guards at assigned sites and projects'}
+        subtitle={lastRefresh ? `${locations.length} sharing · Updated ${format(lastRefresh, 'HH:mm:ss')}` : 'On-duty guards at assigned sites and projects'}
         action={
           <button onClick={load} disabled={refreshing} className="btn-secondary flex items-center gap-2">
             <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} />
@@ -60,7 +66,7 @@ export default function LiveLocations() {
           <EmptyState
             icon={Radio}
             title="No active location data"
-            subtitle="Guards appear here when they send GPS pings while on shift"
+            subtitle="Only on-duty guards sharing their location at your assigned sites and projects appear here."
           />
         ) : (
           <div className="space-y-4">

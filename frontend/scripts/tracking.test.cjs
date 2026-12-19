@@ -91,3 +91,39 @@ test("a delayed rejection from the previous duty leaves the new duty intact", as
   assert.equal(device.running(), true);
   assert.equal(JSON.parse(device.stored()).id, "new");
 });
+
+test("disabling live sharing stops this device and gates a returning Time Clock screen", async () => {
+  const saved = Promise.withResolvers();
+  let reads = 0;
+  const device = phone(async (url, options) => {
+    assert.equal(url, "/settings");
+    if (options?.method === "PUT") {
+      assert.equal(options.body.location_sharing, false);
+      return saved.promise;
+    }
+    reads++;
+    return { location_sharing: false };
+  });
+  await device.startDutyLocationTracking("active");
+  const pending = device.setLocationSharing(false);
+  const returning = device.locationSharingEnabled();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(device.running(), false);
+  assert.equal(device.stored(), null);
+  assert.equal(reads, 0);
+  saved.resolve({ location_sharing: false });
+  assert.equal(await pending, true);
+  assert.equal(await returning, false);
+  assert.equal(reads, 1);
+});
+
+test("a remote opt-out stops the background task without treating the shift as over", async () => {
+  const disabled = { status: 403 };
+  const device = phone(async () => { throw disabled; });
+  await device.startDutyLocationTracking("active");
+  await device.ping();
+  assert.equal(device.trackingDisabled(disabled), true);
+  assert.equal(device.trackingEnded(disabled), false);
+  assert.equal(device.running(), false);
+  assert.equal(device.stored(), null);
+});

@@ -176,7 +176,7 @@ SOS_OLDEST = Gauge("disptchr_sos_oldest_seconds", "Age of the oldest unacknowled
 NOTIFICATION_WORKER_AGE_SECONDS = Gauge("disptchr_notification_worker_heartbeat_age_seconds", "Seconds since the notification worker heartbeat")
 
 SENSITIVE_USER_FIELDS = (
-    "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit", "schedule_revision", "password_version",
+    "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit", "schedule_revision", "location_revision", "password_version",
     "sin_last4", "direct_deposit_last4", "onboarding_revision",
     "direct_deposit_encrypted", "mfa_secret_encrypted", "mfa_recovery_hashes", "mfa_last_step",
 )
@@ -1477,6 +1477,11 @@ async def reset_password(request: Request, body: ResetPasswordIn):
 # ============================================================
 # SETTINGS / PREFERENCES
 # ============================================================
+# The live map is the only manager view that can expose duty pings.
+DUTY_PING_FIELDS = ("last_ping_lat", "last_ping_lng", "last_ping_accuracy_m", "last_ping_ts")
+NO_DUTY_PINGS = dict.fromkeys(DUTY_PING_FIELDS, 0)
+
+
 @api.get("/settings")
 async def get_settings(user=Depends(get_current_user)):
     defaults = {
@@ -1491,16 +1496,20 @@ async def get_settings(user=Depends(get_current_user)):
 @api.put("/settings")
 async def update_settings(body: SettingsIn, user=Depends(get_current_user)):
     updates = {f"preferences.{k}": v for k, v in body.model_dump(exclude_none=True).items()}
+    async def save(session):
+        await db.users.update_one({"id": user["id"]}, {"$set": updates}, session=session)
+        if body.location_sharing is False:
+            await db.timeclock.update_many(
+                {"user_id": user["id"], "clock_out": None},
+                {"$unset": dict.fromkeys(DUTY_PING_FIELDS, "")}, session=session,
+            )
+
     if updates:
-        await db.users.update_one({"id": user["id"]}, {"$set": updates})
-    fresh = await db.users.find_one({"id": user["id"]}, SENSITIVE_USER_PROJECTION)
-    defaults = {
-        "push_notifications": True,
-        "location_sharing": True,
-        "shift_reminders": True,
-        "community_notifications": True,
-    }
-    return {**defaults, **(fresh.get("preferences") or {})}
+        await schedules.run(save)
+    fresh = await db.users.find_one({"id": user["id"]}, {"_id": 0, "preferences": 1})
+    if fresh is None:
+        raise HTTPException(401, "User not found")
+    return await get_settings(fresh)
 
 
 # ============================================================
@@ -3645,7 +3654,7 @@ async def admin_get_guard(guard_id: str, admin=Depends(require_admin)):
         s["project"] = await db.projects.find_one({"id": s.get("project_id")}, {"_id": 0}) if s.get("project_id") else None
     recent_clock = await db.timeclock.find(
         {"user_id": guard_id},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+        {**NO_DUTY_PINGS, "_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     ).sort("clock_in", -1).to_list(10)
     equipment = await db.equipment.find({"user_id": guard_id}, {"_id": 0}).to_list(20)
     documents = await db.wallet_documents.find({"user_id": guard_id}, {"_id": 0}).sort("created_at", -1).to_list(50)
@@ -4493,7 +4502,7 @@ async def admin_list_timeclock(
     if user_id: q["user_id"] = user_id
     if active_only: q["clock_out"] = None
     entries = await db.timeclock.find(
-        q, {"_id": 0, "selfie_in": 0, "selfie_out": 0},
+        q, {**NO_DUTY_PINGS, "_id": 0, "selfie_in": 0, "selfie_out": 0},
     ).sort("clock_in", -1).to_list(200)
     for entry in entries:
         entry["selfie_captures"] = [
@@ -4562,7 +4571,7 @@ async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, ad
     await schedules.run(lambda session: schedules.update_clock(current, update, session))
     return await db.timeclock.find_one(
         {"id": entry_id},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+        {**NO_DUTY_PINGS, "_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     )
 
 
@@ -4858,6 +4867,15 @@ async def get_incident(inc_id: str, user=Depends(get_current_user)):
 async def location_ping(body: LocationPingIn, user=Depends(get_current_user)):
     async def record(session):
         ts = iso(now_utc())
+        # Write the same user document as the preference change. A racing ping
+        # must retry with fresh consent before it can update either collection.
+        consent = await db.users.update_one(
+            {"id": user["id"], "role": "employee", "access_status": {"$in": ["active", None]},
+             "preferences.location_sharing": {"$in": [True, None]}},
+            {"$inc": {"location_revision": 1}}, session=session,
+        )
+        if not consent.matched_count:
+            raise HTTPException(403, "Live location sharing is disabled")
         # A queued phone update cannot cross a clock-out or follow a new login.
         result = await db.timeclock.update_one(
             {"id": body.timeclock_id, "user_id": user["id"], "clock_out": None},
@@ -4893,7 +4911,8 @@ async def live_locations(admin=Depends(require_admin)):
         return {"guards": []}
     uids = list({e["user_id"] for e in active_entries})
     users = {u["id"]: u async for u in db.users.find(
-        {"id": {"$in": uids}, "role": "employee", "access_status": {"$in": ["active", None]}},
+        {"id": {"$in": uids}, "role": "employee", "preferences.location_sharing": {"$in": [True, None]},
+         "access_status": {"$in": ["active", None]}},
         {"_id": 0, "id": 1, "full_name": 1},
     )}
     names = {"_id": 0, "id": 1, "name": 1}

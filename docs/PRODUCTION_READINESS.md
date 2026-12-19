@@ -22,7 +22,7 @@ Production must exclude preview accounts, synthetic records, default passwords a
 | Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50044612994) include PostgreSQL 17 backup and restore, migration of 19 synthetic documents to encrypted storage, repeat migration, scanner rejection, private file access, TypeScript, production build, container build and liveness. |
 | Cross-application access | Green | The [paired API job](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50045132276) runs the panel client against a pinned workforce backend. It verifies manager and guard creation, assigned sites, scheduling, shift retrieval and immediate access revocation. |
 | Guard application | Green | Assignment, tracking, payroll, session, password recovery and retry tests, lint and TypeScript passed. Device verification remains open. |
-| Native bundles | Green | production-style Expo exports completed for iOS and Android |
+| Native bundles | Green | CI checks the compiled iOS and Android bundles for a disposable API origin. [Native release setup](../frontend/README.md) covers the company project, provider credentials and device checks. |
 | Integrated local runtime | Green | All six local entry and dependency checks passed on December 19. Recheck with `npm run verify:local` in the combined workspace. Hosted services require separate verification. |
 
 ## Completed full-stack capabilities
@@ -54,7 +54,9 @@ New assigned and open shifts require an explicit hourly rate. Payroll imports re
 
 The isolated scheduling database tests cover concurrent writes, waitlists, overnight projects, cancellations, inactive sites and location access. On physical devices, verify the project location, contact, directions, clock-in boundary and local day across midnight. Confirm an existing claim opens its assigned shift and only a confirmed cancellation releases it.
 
-Release the updated guard client with the API. Location updates must include the active timeclock ID. Older clients without this field cannot send live positions. For a project shift, only managers with access to that project and the Live Locations permission can see the position. For a site-only shift, site assignment controls access. Verify native tracking stops on clock-out and logout, including when background permission is still pending.
+Release the updated guard client with the API. In Guard Settings, turning off Shift Location Tracking stops background collection on that device. The API rejects further duty updates from all devices and omits the guard from the next live map refresh. Other signed-in devices stop their trackers on rejection. The preference leaves the active shift, attendance locations and existing historical records intact. Check this during an active shift, including after reopening Time Clock and signing in on another phone. Enable sharing again and open Time Clock to resume.
+
+Location updates must include the active timeclock ID. Older clients without this field cannot send live positions. For a project shift, only managers with access to that project and the Live Locations permission can see the position. For a site-only shift, site assignment controls access. Verify native tracking stops on clock-out and logout, including when background permission is still pending.
 
 ### Director and manager sign-in
 

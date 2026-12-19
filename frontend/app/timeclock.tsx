@@ -1,7 +1,7 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useCallback, useEffect, useState, useRef } from "react";
 import { View, Text, StyleSheet, Pressable, ScrollView } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import * as Location from "expo-location";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { Ionicons } from "@expo/vector-icons";
@@ -11,7 +11,7 @@ import { api } from "@/src/api/client";
 import { formatShiftTime } from "@/src/utils/format";
 import { assignmentDetails, clockShift } from "@/src/utils/assignment";
 import { success as hapticSuccess, impact as hapticImpact } from "@/src/utils/haptics";
-import { sendDutyLocation, startDutyLocationTracking, stopDutyLocationTracking, trackingEnded } from "@/src/background/locationTracking";
+import { locationSharingEnabled, trackingDisabled, sendDutyLocation, startDutyLocationTracking, stopDutyLocationTracking, trackingEnded } from "@/src/background/locationTracking";
 
 type Step = "idle" | "locating" | "camera" | "confirming";
 
@@ -84,10 +84,16 @@ export default function TimeClock() {
   // Native background tracking is preferred. Foreground polling remains a
   // transparent fallback when the user has not granted "always" permission.
   const dutyId = active?.id;
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     if (!dutyId) return;
     let cancelled = false;
     let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+    const pause = async () => {
+      cancelled = true;
+      if (fallbackTimer) clearInterval(fallbackTimer);
+      setLocationWarning("Live location sharing is off in Settings. Your shift is still active.");
+      await stopDutyLocationTracking().catch(() => undefined);
+    };
     const ping = async () => {
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
@@ -102,6 +108,7 @@ export default function TimeClock() {
         if (!cancelled && fallbackTimer) setLocationWarning("Keep the Time Clock screen open for live updates.");
       } catch (error) {
         if (cancelled) return;
+        if (trackingDisabled(error)) return pause();
         if (trackingEnded(error)) {
           cancelled = true;
           setActive(null);
@@ -115,6 +122,14 @@ export default function TimeClock() {
     };
     (async () => {
       setLocationWarning(null);
+      try {
+        const enabled = await locationSharingEnabled();
+        if (cancelled) return;
+        if (!enabled) return pause();
+      } catch {
+        if (!cancelled) setLocationWarning("Unable to check location settings. Reopen Time Clock to retry.");
+        return;
+      }
       await ping();
       if (cancelled) return;
       const started = await startDutyLocationTracking(dutyId).catch(() => false);
@@ -126,7 +141,7 @@ export default function TimeClock() {
       cancelled = true;
       if (fallbackTimer) clearInterval(fallbackTimer);
     };
-  }, [dutyId]);
+  }, [dutyId]));
 
   const beginClockIn = async () => {
     setError(null);

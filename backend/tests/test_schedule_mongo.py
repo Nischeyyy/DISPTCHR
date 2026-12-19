@@ -379,6 +379,36 @@ def test_location_scope_and_ping_lifetime(replica, monkeypatch):
     exercise(replica, monkeypatch, scenario)
 
 
+def test_location_opt_out_serializes_with_pings_and_preserves_attendance(replica, monkeypatch):
+    async def scenario(db):
+        guard = {"id": "a", "preferences": {"location_sharing": True}}
+        await db.timeclock.insert_one({"id": "clock", "user_id": "a", "site_id": "site",
+                                       "clock_in": START, "clock_in_lat": 43, "clock_out": None})
+        ping = server.LocationPingIn(timeclock_id="clock", latitude=41, longitude=-70, accuracy_m=3)
+        await server.location_ping(ping, guard)
+        for entry in [(await server.admin_list_timeclock(ADMIN))["entries"][0],
+                      (await server.admin_get_guard("a", ADMIN))["recent_clock"][0]]:
+            assert not set(server.DUTY_PING_FIELDS).intersection(entry)
+        results = await asyncio.gather(
+            server.update_settings(server.SettingsIn(location_sharing=False), guard),
+            server.location_ping(ping, guard), return_exceptions=True,
+        )
+        assert results[0]["location_sharing"] is False
+        assert results[1] == {"ok": True} or results[1].status_code == 403
+        count = await db.location_pings.count_documents({})
+        with pytest.raises(HTTPException) as error:
+            await server.location_ping(ping, guard)  # stale authenticated snapshot
+        assert error.value.status_code == 403
+        assert await db.location_pings.count_documents({}) == count
+        assert (await server.live_locations(ADMIN))["guards"] == []
+        entry = (await server.timeclock_status(guard))["active"]
+        assert entry["clock_in_lat"] == 43 and not set(server.DUTY_PING_FIELDS).intersection(entry)
+        await server.update_settings(server.SettingsIn(location_sharing=True), guard)
+        assert await server.location_ping(ping, guard) == {"ok": True}
+        assert (await server.live_locations(ADMIN))["guards"][0]["last_lat"] == 41
+    exercise(replica, monkeypatch, scenario)
+
+
 def test_project_only_overnight_dashboard_and_announcement_scope(replica, monkeypatch):
     async def scenario(db):
         now = datetime(2026, 12, 11, 4, 30, tzinfo=timezone.utc)

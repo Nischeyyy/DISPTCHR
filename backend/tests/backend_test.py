@@ -789,6 +789,13 @@ class TestTimeClock:
             assert point["last_ping_ts"] and not point["stale"]
             assert point["site"] is None and set(point["project"]) == {"id", "name"}
             assert point["project"]["id"] == eligible["project_id"]
+            settings_url = f"{BASE_URL}/api/settings"
+            saved = expect(session.put(settings_url, headers=guard_headers, json={"location_sharing": False}), 200)
+            assert saved["location_sharing"] is False
+            expect(session.post(ping_url, headers=guard_headers, json=location), 403)
+            assert all(row["user_id"] != point["user_id"] for row in expect(media_manager.get(live_url), 200)["guards"])
+            expect(session.put(settings_url, headers=guard_headers, json={"location_sharing": True}), 200)
+            expect(session.post(ping_url, headers=guard_headers, json=location), 200)
         current_shift = expect(session.get(f"{BASE_URL}/api/shifts/{eligible['id']}", headers=guard_headers), 200)
         assert current_shift["status"] == "active"
         # duplicate clock-in
