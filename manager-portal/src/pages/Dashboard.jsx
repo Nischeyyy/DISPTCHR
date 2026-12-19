@@ -1,3 +1,4 @@
+import SoftFocusSwap from "@/components/ui/soft-focus-swap";
 import { WorkspaceNames } from "@/components/ui/rotating-words";
 import { useEffect, useState, useCallback } from 'react';
 import { Link, useNavigate, useOutletContext } from 'react-router-dom';
@@ -14,7 +15,6 @@ export default function Dashboard() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const navigate = useNavigate();
   const { workspaces, user } = useOutletContext();
 
   const load = useCallback(async () => {
@@ -32,9 +32,29 @@ export default function Dashboard() {
   useEffect(() => { load(); }, [load]);
   useAutoRefresh(load, 30_000);
 
-  if (loading) return <div className="text-gray-600 text-sm">Loading dashboard…</div>;
-  if (loadError || !data) return <LoadFailure message={loadError || 'Dashboard information could not be loaded.'} onRetry={() => { setLoading(true); load(); }} />;
+  return <>
+    <div className="portal-dashboard-title">
+      <PageHeader title="Dashboard" subtitle={format(new Date(), 'EEEE, d MMMM yyyy')} />
+      <WorkspaceNames names={workspaces} />
+    </div>
+    <SoftFocusSwap loading={loading} inView={false} loadingLabel="Loading dashboard"
+      blur={4} duration={0.3} offset={6}
+      fallback={<div aria-hidden="true" className="grid gap-5 motion-safe:animate-pulse lg:grid-cols-3">
+        {[0, 1, 2].map(i => <div key={i} className="h-40 rounded-2xl border border-gray-200 bg-white p-6">
+          <div className="mb-6 h-4 w-1/2 rounded-full bg-gray-100" />
+          <div className="mb-4 h-7 w-1/4 rounded-lg bg-gray-100" />
+          <div className="h-3 w-2/3 rounded-full bg-gray-100" />
+        </div>)}
+      </div>}>
+      {loadError || !data
+        ? <LoadFailure message={loadError || 'Dashboard information could not be loaded.'} onRetry={() => { setLoading(true); load(); }} />
+        : <DashboardContent data={data} user={user} />}
+    </SoftFocusSwap>
+  </>;
+}
 
+function DashboardContent({ data, user }) {
+  const navigate = useNavigate();
   const can = key => hasManagerPermission(user, MANAGER_PERMISSIONS[key]);
   const action = (key, label) => can(key) ? { label, run: () => navigate('/' + key) } : undefined;
   const series = (data.shift_activity ?? []).map(day => ({
@@ -61,11 +81,7 @@ export default function Dashboard() {
         [{ label: 'Pending payroll', value: data.pending_payroll, action: action('payroll', 'Review payroll') }] : [],
     },
   ];
-  return <>
-    <div className="portal-dashboard-title">
-      <PageHeader title="Dashboard" subtitle={format(new Date(), 'EEEE, d MMMM yyyy')} />
-      <WorkspaceNames names={workspaces} />
-    </div>
+  return (
     <AgencyDashboard metrics={metrics}
       activity={series.length ? { title: 'Shift activity', series, labels: ['Sites', 'Projects'], unit: 'days' } : undefined}
       mix={days => ({
@@ -96,5 +112,5 @@ export default function Dashboard() {
           };
         })} />}
     </AgencyDashboard>
-  </>;
+  );
 }

@@ -1,3 +1,4 @@
+import SoftFocusSwap from "@/components/ui/soft-focus-swap";
 import { ChevronRight, HouseIcon } from 'lucide-react';
 import { Link, Navigate, useOutletContext, useParams } from 'react-router-dom';
 
@@ -50,16 +51,18 @@ export function WorkspaceDirectory() {
       {visible.map(group => (
         <div key={group.id || 'home'} className="mb-6">
           {!groupId && group.label && <h2 className="mb-2 font-semibold">{group.label}</h2>}
-          <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-            {group.items.map(({ to, label, icon: Icon }) => (
-              <li key={to}>
-                <Link to={'/' + to} className="flex items-center gap-3 rounded-2xl border border-gray-200 bg-white p-5 font-medium hover:border-gray-400 focus-visible:outline-2">
-                  <Icon size={20} aria-hidden="true" />{label}
-                  <ChevronRight className="ml-auto text-gray-400" size={16} aria-hidden="true" />
-                </Link>
-              </li>
-            ))}
-          </ul>
+          <SoftFocusSwap duration={0.28} blur={4} offset={5}>
+            <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {group.items.map(({ to, label, icon: Icon }) => (
+                <li key={to}>
+                  <Link to={'/' + to} className="flex items-center gap-3 rounded-2xl border border-gray-200 bg-white p-5 font-medium hover:border-gray-400 focus-visible:outline-2">
+                    <Icon size={20} aria-hidden="true" />{label}
+                    <ChevronRight className="ml-auto text-gray-400" size={16} aria-hidden="true" />
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </SoftFocusSwap>
         </div>
       ))}
     </section>
