@@ -49,3 +49,7 @@ ios/
 **/*.tgz
 **/*.tar.gz
 **/*.zip
+
+**/google-services.json
+**/GoogleService-Info.plist
+**/*firebase-adminsdk*.json

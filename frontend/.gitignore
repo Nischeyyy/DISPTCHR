@@ -38,3 +38,8 @@ yarn-error.*
 *.tsbuildinfo
 
 app-example
+
+# Native notification configuration
+google-services.json
+GoogleService-Info.plist
+*firebase-adminsdk*.json

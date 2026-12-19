@@ -162,12 +162,30 @@ jobs:
       - run: node --test scripts/*.test.cjs
       - run: npx tsc --noEmit
       - run: yarn audit --level moderate
+      - name: Configure disposable guard exports
+        run: |
+          cat > "$RUNNER_TEMP/guard-client.json" <<'JSON'
+          {
+            "project_info":{"project_number":"123456","project_id":"guard-fixture"},
+            "client":[{
+              "client_info":{"mobilesdk_app_id":"1:123456:android:abcd","android_client_info":{"package_name":"com.skyhawksecurity.disptchr.guard"}},
+              "api_key":[{"current_key":"test-only"}]
+            }]
+          }
+          JSON
+          {
+            echo "EXPO_NO_DOTENV=1"
+            echo "EXPO_PUBLIC_BACKEND_URL=https://guard-$GITHUB_RUN_ID.example.invalid"
+            echo "EAS_PROJECT_ID=00000000-0000-4000-8000-000000000001"
+            echo "GOOGLE_SERVICES_JSON=$RUNNER_TEMP/guard-client.json"
+          } >> "$GITHUB_ENV"
       - run: yarn validate:production
-        env:
-          EXPO_PUBLIC_BACKEND_URL: https://workforce.example.invalid
-          EAS_PROJECT_ID: 00000000-0000-4000-8000-000000000001
       - run: npx expo export --platform ios
+      - name: Check iOS API binding
+        run: node scripts/check-native-export.cjs ios dist
       - run: npx expo export --platform android
+      - name: Check Android API binding
+        run: node scripts/check-native-export.cjs android dist
 
   container-images:
     runs-on: ubuntu-latest

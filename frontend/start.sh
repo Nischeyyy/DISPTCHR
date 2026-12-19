@@ -1,6 +1,6 @@
 #!/bin/bash
 # Set the full public URL so API calls work from Expo Go on a real device
-echo "EXPO_PUBLIC_BACKEND_URL=https://${REPLIT_DEV_DOMAIN}" > .env
+export EXPO_PUBLIC_BACKEND_URL="https://${REPLIT_DEV_DOMAIN:?Set the Replit development hostname}"
 
 # Tell Metro to advertise itself at the Replit Expo domain.
 # Expo Go will connect to: exp://REPLIT_EXPO_DEV_DOMAIN

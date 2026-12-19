@@ -1,50 +1,17 @@
-# Welcome to your Expo app 👋
+# Disptchr Guard
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+This Expo app uses the workforce API for scheduling, timekeeping, employee records and notifications. Directors manage access in Ds Panel. For local development run `npm run dev` from the combined workspace root. The browser preview uses the same-origin API at the workforce proxy. A physical phone needs a network-reachable workforce origin and a development build for native background work.
 
-## Get started
+## Native release setup
 
-1. Install dependencies
+1. Confirm the app owner, slug, iOS bundle ID and Android package in `app.json` with the company’s Expo and store accounts. Associate the app with its company-owned project. Set `EAS_PROJECT_ID` to that project UUID.
+2. Set `EXPO_PUBLIC_BACKEND_URL` to the approved bare workforce HTTPS origin. Omit the path, query and trailing slash. This value is visible to the app. Keep credentials out of public variables.
+3. Use a file variable named `GOOGLE_SERVICES_JSON` for the Firebase **Android client** configuration matching the package. For a local readiness check, point it at the file outside this checkout. Register the separate FCM V1 service account credential with Expo and configure Apple push and signing credentials through the company accounts. Keep private keys out of the client.
+4. In this directory run `yarn validate:production` with those three settings, then `node --test scripts/*.test.cjs`, `npx tsc --noEmit` and `yarn lint`. Run `npx expo export --platform ios` and `node scripts/check-native-export.cjs ios dist`. Repeat for Android using `android` in both commands. Verify each export before the next one replaces the output.
+5. Build with the company's production EAS profile after staging approval. Archive the source revision, project, API origin, store build IDs, versions and device test results with the matching server release. CI uses disposable values and never signs or submits an app.
 
-   ```bash
-   npm install
-   ```
+See Expo’s [environment configuration](https://docs.expo.dev/eas/environment-variables/usage/) and [FCM setup](https://docs.expo.dev/push-notifications/fcm-credentials/).
 
-2. Start the app
+## Physical device checks
 
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
-
-```bash
-npm run reset-project
-```
-
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
-
-## Learn more
-
-To learn more about developing your project with Expo, look at the following resources:
-
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+On each platform use a dedicated staging guard and manager. Verify sign-in, recovery, camera and location prompts, an assigned clock-in, background tracking, the location opt-out, clock-out and protected downloads. Confirm notification delivery in the foreground and background. Tap a notification, revoke push access, and verify that sharing the device between two accounts never delivers the previous guard’s notifications. Confirm sign-out invalidates the session. Repeat access checks after manager revocation. Record failures without logging employee records or tokens.
