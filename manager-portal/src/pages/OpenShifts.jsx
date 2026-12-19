@@ -1,3 +1,5 @@
+import ToggleSwitch from "@/components/ui/toggle-switch-glass";
+import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState } from 'react';
 import AssignmentFields from '../components/AssignmentFields.jsx';
 import { api } from '../api/client.js';
@@ -114,13 +116,13 @@ export default function OpenShifts() {
             <div className="grid grid-cols-2 gap-4">
               <AssignmentFields form={form} setForm={setForm} sites={sites} projects={projects} />
               <p className="col-span-2 text-xs text-gray-500">Times shown in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
-              <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>
-              <div><label className="label">End</label><input type="datetime-local" className="input" value={form.end} onChange={f('end')} required /></div>
-              <div><label className="label">Role</label><input className="input" value={form.role} onChange={f('role')} /></div>
-              <label><span className="label">Pay Rate ($/hr)</span><input type="number" min="0" max="1000" step="0.01" className="input" value={form.pay_rate} onChange={f('pay_rate')} required /></label>
-              <div><label className="label">Available Spots</label><input type="number" min={1} className="input" value={form.spots_available} onChange={f('spots_available')} /></div>
+              <div><FloatingLabelInput label="Start" type="datetime-local" value={form.start} onChange={f('start')} required /></div>
+              <div><FloatingLabelInput label="End" type="datetime-local" value={form.end} onChange={f('end')} required /></div>
+              <div><FloatingLabelInput label="Role" value={form.role} onChange={f('role')} /></div>
+              <FloatingLabelInput label="Pay Rate ($/hr)" type="number" min="0" max="1000" step="0.01" value={form.pay_rate} onChange={f('pay_rate')} required />
+              <div><FloatingLabelInput label="Available Spots" type="number" min={1} value={form.spots_available} onChange={f('spots_available')} /></div>
               <label className="col-span-2 flex items-center gap-2 text-sm font-medium text-gray-700">
-                <input type="checkbox" checked={form.urgent} onChange={e => setForm(p => ({ ...p, urgent: e.target.checked }))} /> Mark as urgent
+                <ToggleSwitch label="Mark as urgent" size="sm" isActive={form.urgent} onChange={urgent => setForm(p => ({ ...p, urgent }))} /> Mark as urgent
               </label>
             </div>
             <div className="flex justify-end gap-3 pt-2">

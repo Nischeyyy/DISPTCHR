@@ -1,3 +1,4 @@
+import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useCallback, useState } from "react";
 import { Image, View, Text, StyleSheet, ScrollView, Pressable, TextInput, KeyboardAvoidingView, Platform } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -131,8 +132,8 @@ export default function Incidents() {
             />
 
             <Text style={styles.label}>Witness (optional)</Text>
-            <TextInput testID="witness-name" value={witnessName} onChangeText={setWitnessName} placeholder="Name" placeholderTextColor={theme.colors.textTertiary} style={styles.input} />
-            <TextInput testID="witness-phone" value={witnessPhone} onChangeText={setWitnessPhone} placeholder="Phone" placeholderTextColor={theme.colors.textTertiary} keyboardType="phone-pad" style={styles.input} />
+            <FloatingLabelInput dark label="Name" testID="witness-name" value={witnessName} onChangeText={setWitnessName} placeholder="Name" placeholderTextColor={theme.colors.textTertiary} style={{ marginBottom: 8 }} />
+            <FloatingLabelInput dark label="Phone" testID="witness-phone" value={witnessPhone} onChangeText={setWitnessPhone} placeholder="Phone" placeholderTextColor={theme.colors.textTertiary} keyboardType="phone-pad" style={{ marginBottom: 8 }} />
 
             <Text style={styles.label}>Photos ({photos.length}/5)</Text>
             <View style={styles.photoRow}>

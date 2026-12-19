@@ -1,5 +1,6 @@
+import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useState } from "react";
-import { ScrollView, StyleSheet, Text, TextInput, Pressable, View } from "react-native";
+import { ScrollView, StyleSheet, Text, Pressable, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { api } from "@/src/api/client";
@@ -60,11 +61,9 @@ function ResetForm({ initial }: { initial: string }) {
         ) : (
           <>
             <Text style={styles.body}>Choose a new password for your guard account.</Text>
-            <Text style={styles.body}>Reset code</Text>
-            <TextInput style={styles.input} accessibilityLabel="Reset code" secureTextEntry editable={!busy} value={code} onChangeText={setCode} placeholder="Paste the code from your email" autoCapitalize="none" autoCorrect={false} />
-            <Text style={styles.body}>New password (12–128 characters)</Text>
-            <TextInput accessibilityLabel="New password" style={styles.input} secureTextEntry editable={!busy} value={password} onChangeText={setPassword} placeholder="New password" autoCapitalize="none" />
-            <TextInput accessibilityLabel="Confirm password" style={styles.input} secureTextEntry editable={!busy} value={confirmation} onChangeText={setConfirmation} placeholder="Confirm password" autoCapitalize="none" />
+            <FloatingLabelInput label="Reset code" accessibilityLabel="Reset code" secureTextEntry editable={!busy} value={code} onChangeText={setCode} placeholder="Paste the code from your email" autoCapitalize="none" autoCorrect={false} />
+            <FloatingLabelInput label="New password (12–128 characters)" accessibilityLabel="New password" secureTextEntry editable={!busy} value={password} onChangeText={setPassword} placeholder="New password" autoCapitalize="none" />
+            <FloatingLabelInput label="Confirm password" secureTextEntry editable={!busy} value={confirmation} onChangeText={setConfirmation} placeholder="Confirm password" autoCapitalize="none" />
             {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
             <Pressable style={[styles.button, busy && styles.disabled]} disabled={busy} onPress={submit}>
               <Text style={styles.buttonText}>{busy ? "Updating…" : "Update Password"}</Text>
@@ -87,7 +86,6 @@ const styles = StyleSheet.create({
   card: { backgroundColor: "white", borderRadius: 18, padding: 24, gap: 14 },
   title: { fontSize: 27, fontWeight: "700", color: "#111" },
   body: { fontSize: 15, lineHeight: 22, color: "#5B5B60" },
-  input: { backgroundColor: "#F2F2F7", borderRadius: 12, paddingHorizontal: 15, paddingVertical: 14, fontSize: 16 },
   error: { color: "#C62828", fontSize: 13 },
   button: { backgroundColor: "#111", borderRadius: 12, minHeight: 52, alignItems: "center", justifyContent: "center", marginTop: 4 },
   disabled: { opacity: 0.55 },

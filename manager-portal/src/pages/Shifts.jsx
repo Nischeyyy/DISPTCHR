@@ -1,3 +1,4 @@
+import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState, useCallback } from 'react';
 import AssignmentFields from '../components/AssignmentFields.jsx';
 import { api } from '../api/client.js';
@@ -145,16 +146,16 @@ export default function Shifts() {
               </div>
               <AssignmentFields form={form} setForm={setForm} sites={sites} projects={projects} />
               <p className="col-span-2 text-xs text-gray-500">Times shown in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
-              <div><label className="label">Start</label><input type="datetime-local" className="input" value={form.start} onChange={f('start')} required /></div>
-              <div><label className="label">End</label><input type="datetime-local" className="input" value={form.end} onChange={f('end')} required /></div>
-              <div><label className="label">Role / Position</label><input className="input" value={form.role} onChange={f('role')} /></div>
+              <div><FloatingLabelInput label="Start" type="datetime-local" value={form.start} onChange={f('start')} required /></div>
+              <div><FloatingLabelInput label="End" type="datetime-local" value={form.end} onChange={f('end')} required /></div>
+              <div><FloatingLabelInput label="Role / Position" value={form.role} onChange={f('role')} /></div>
               <div>
                 <label className="label">Status</label>
                 <select className="input" value={form.status} onChange={f('status')} disabled={!editing}>
                   {['scheduled','active','completed','cancelled'].map(s => <option key={s}>{s}</option>)}
                 </select>
               </div>
-              <label><span className="label">Pay Rate ($/hr)</span><input type="number" min="0" max="1000" step="0.01" className="input" value={form.pay_rate} onChange={f('pay_rate')} required /></label>
+              <FloatingLabelInput label="Pay Rate ($/hr)" type="number" min="0" max="1000" step="0.01" value={form.pay_rate} onChange={f('pay_rate')} required />
               <div className="col-span-2"><label className="label">Notes</label><textarea className="input resize-none" rows={2} value={form.notes} onChange={f('notes')} /></div>
             </div>
             <div className="flex justify-end gap-3 pt-2">

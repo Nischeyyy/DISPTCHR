@@ -1,3 +1,4 @@
+import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState } from 'react';
 import PrivateImage from '../components/PrivateImage.jsx';
 import { localMinute, timeEntryChanges } from './timeEntry.js';
@@ -128,12 +129,10 @@ export default function Timeclock() {
               Guard: <span className="text-gray-900 font-medium">{editModal.user?.full_name || editModal.user_id}</span>
             </div>
             <div>
-              <label className="label">Clock In</label>
-              <input type="datetime-local" className="input" value={form.clock_in} onChange={e => setForm(f => ({...f, clock_in: e.target.value}))} />
+              <FloatingLabelInput label="Clock In" type="datetime-local" value={form.clock_in} onChange={e => setForm(f => ({...f, clock_in: e.target.value}))} />
             </div>
             <div>
-              <label className="label">Clock Out</label>
-              <input type="datetime-local" className="input" value={form.clock_out} onChange={e => setForm(f => ({...f, clock_out: e.target.value}))} />
+              <FloatingLabelInput label="Clock Out" type="datetime-local" value={form.clock_out} onChange={e => setForm(f => ({...f, clock_out: e.target.value}))} />
             </div>
             <div>
               <label className="label">Notes (Reason for adjustment)</label>

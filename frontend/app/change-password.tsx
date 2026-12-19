@@ -1,5 +1,6 @@
+import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useState } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, TextInput, ActivityIndicator, Alert } from "react-native";
+import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, Alert } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -63,40 +64,34 @@ export default function ChangePassword() {
       <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
         <View style={styles.card}>
           <View style={[styles.field, styles.fieldBorder]}>
-            <Text style={styles.fieldLabel}>Current password</Text>
-            <TextInput
+            <FloatingLabelInput label="Current password"
               testID="current-password-input"
               value={currentPassword}
               onChangeText={setCurrentPassword}
               secureTextEntry
               placeholder="••••••••"
               placeholderTextColor={C.textTertiary}
-              style={styles.input}
-            />
+              />
           </View>
           <View style={[styles.field, styles.fieldBorder]}>
-            <Text style={styles.fieldLabel}>New password</Text>
-            <TextInput
+            <FloatingLabelInput label="New password"
               testID="new-password-input"
               value={newPassword}
               onChangeText={setNewPassword}
               secureTextEntry
               placeholder="12–128 characters"
               placeholderTextColor={C.textTertiary}
-              style={styles.input}
-            />
+              />
           </View>
           <View style={styles.field}>
-            <Text style={styles.fieldLabel}>Confirm new password</Text>
-            <TextInput
+            <FloatingLabelInput label="Confirm new password"
               testID="confirm-password-input"
               value={confirmPassword}
               onChangeText={setConfirmPassword}
               secureTextEntry
               placeholder="Re-enter new password"
               placeholderTextColor={C.textTertiary}
-              style={styles.input}
-            />
+              />
           </View>
         </View>
 
@@ -125,8 +120,6 @@ const styles = StyleSheet.create({
   card: { backgroundColor: C.card, borderRadius: 14, paddingHorizontal: 16, marginTop: 12, marginBottom: 16, shadowColor: "#000", shadowOpacity: 0.04, shadowRadius: 4, shadowOffset: { width: 0, height: 1 } },
   field: { paddingVertical: 12 },
   fieldBorder: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.divider },
-  fieldLabel: { color: C.textSecondary, fontSize: 12, marginBottom: 6 },
-  input: { color: C.text, fontSize: 15, padding: 0 },
 
   error: { color: C.red, fontSize: 13, marginBottom: 12, paddingHorizontal: 4 },
 

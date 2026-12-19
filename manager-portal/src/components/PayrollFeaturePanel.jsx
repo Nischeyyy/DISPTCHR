@@ -1,3 +1,4 @@
+import ToggleSwitch from "@/components/ui/toggle-switch-glass";
 import { X, FileText, CheckSquare, BarChart2, AlertTriangle, Calendar, MessageSquare } from 'lucide-react';
 
 export const FEATURE_DEFS = [
@@ -70,11 +71,8 @@ export default function PayrollFeaturePanel({ features, onToggle, onClose }) {
             const Icon = f.icon;
             const on = features[f.id];
             return (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => onToggle(f.id)}
-                className={`w-full text-left flex items-start gap-4 p-4 rounded-xl border-2 transition-all ${
+              <label key={f.id}
+                className={`cursor-pointer w-full text-left flex items-start gap-4 p-4 rounded-xl border-2 transition-all ${
                   on ? 'border-gray-900 bg-gray-50 shadow-sm' : `border-gray-100 hover:${f.border} bg-white`
                 }`}
               >
@@ -84,14 +82,11 @@ export default function PayrollFeaturePanel({ features, onToggle, onClose }) {
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-gray-900 text-sm">{f.title}</span>
-                    {/* Toggle pill */}
-                    <div className={`w-11 h-6 rounded-full flex-shrink-0 relative transition-colors ${on ? 'bg-gray-900' : 'bg-gray-200'}`}>
-                      <div className={`absolute top-1 w-4 h-4 rounded-full bg-white shadow transition-all duration-200 ${on ? 'left-6' : 'left-1'}`} />
-                    </div>
+                    <ToggleSwitch size="sm" label={f.title} isActive={!!on} onChange={() => onToggle(f.id)} />
                   </div>
                   <p className="text-xs text-gray-400 mt-1 leading-relaxed">{f.desc}</p>
                 </div>
-              </button>
+              </label>
             );
           })}
         </div>

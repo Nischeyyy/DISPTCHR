@@ -1,7 +1,9 @@
+import GlassSwitch from "@/src/components/ui/toggle-switch-glass";
+import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, TextInput,
-  Modal, KeyboardAvoidingView, Platform, Switch, Image,
+  View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator,
+  Modal, KeyboardAvoidingView, Platform, Image,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
@@ -123,12 +125,11 @@ function AgreementReview({ saving, setSaving, onSaved }: {
       {receipt ? <Text selectable style={styles.agreementText}>Document fingerprint · {version.digest}</Text> : <>
         <Text style={styles.label}>Type your full name as shown on your account</Text>
         <Text style={styles.agreementText}>{copy.name}</Text>
-        <TextInput accessibilityLabel="Full name for signature" autoCapitalize="words" editable={!saving}
-          style={styles.input} value={name} maxLength={200} onChangeText={setName} />
+        <FloatingLabelInput label="Full name for signature" autoCapitalize="words" editable={!saving}
+          style={{ marginTop: 14 }} value={name} maxLength={200} onChangeText={setName} />
         <View style={styles.switchRow}>
           <Text style={styles.switchLabel}>I have read and agree to all three documents in version {version.revision}.</Text>
-          <Switch accessibilityLabel="Agree to all three documents" value={agreed} onValueChange={setAgreed}
-            disabled={saving} trackColor={{ false: W.border, true: W.accent }} thumbColor="#FFFFFF" />
+          <GlassSwitch label="Agree to all three documents" value={agreed} onChange={setAgreed} disabled={saving} />
         </View>
         {!!error && <Text accessibilityRole="alert" style={{ color: W.danger, marginBottom: 12 }}>{error}</Text>}
         <Button label={saving ? "Saving…" : "Sign agreements"} onPress={sign}
@@ -395,12 +396,9 @@ export default function Onboarding() {
                       </Pressable>
                     ))}
                   </View>
-                  <Text style={styles.label}>Document name</Text>
-                  <TextInput style={styles.input} value={docName} onChangeText={setDocName} placeholder="e.g. Ontario Security Licence" placeholderTextColor={W.textTertiary} />
-                  <Text style={styles.label}>Number</Text>
-                  <TextInput style={styles.input} value={docNumber} onChangeText={setDocNumber} placeholder="Licence or certificate number" placeholderTextColor={W.textTertiary} />
-                  <Text style={styles.label}>Expiry date (YYYY-MM-DD)</Text>
-                  <TextInput style={styles.input} value={docExpiry} onChangeText={setDocExpiry} placeholder="2027-12-31" placeholderTextColor={W.textTertiary} />
+                  <FloatingLabelInput label="Document name" style={{ marginTop: 14 }} value={docName} onChangeText={setDocName} placeholder="e.g. Ontario Security Licence" placeholderTextColor={W.textTertiary} />
+                  <FloatingLabelInput label="Number" style={{ marginTop: 14 }} value={docNumber} onChangeText={setDocNumber} placeholder="Licence or certificate number" placeholderTextColor={W.textTertiary} />
+                  <FloatingLabelInput label="Expiry date (YYYY-MM-DD)" style={{ marginTop: 14 }} value={docExpiry} onChangeText={setDocExpiry} placeholder="2027-12-31" placeholderTextColor={W.textTertiary} />
 
                   <Text style={styles.label}>Photo / scan</Text>
                   {docPhoto ? (
@@ -429,9 +427,8 @@ export default function Onboarding() {
 
               {activeStep === "sin_submitted" && (
                 <View>
-                  <Text style={styles.label}>Social Insurance Number</Text>
-                  <TextInput
-                    style={styles.input}
+                  <FloatingLabelInput label="Social Insurance Number"
+                    style={{ marginTop: 14 }}
                     value={sin}
                     onChangeText={setSin}
                     placeholder="000 000 000"
@@ -446,24 +443,18 @@ export default function Onboarding() {
 
               {activeStep === "direct_deposit_submitted" && (
                 <View>
-                  <Text style={styles.label}>Institution number</Text>
-                  <TextInput style={styles.input} value={ddInstitution} onChangeText={setDdInstitution} placeholder="e.g. 001" placeholderTextColor={W.textTertiary} keyboardType="number-pad" maxLength={3} />
-                  <Text style={styles.label}>Transit number</Text>
-                  <TextInput style={styles.input} value={ddTransit} onChangeText={setDdTransit} placeholder="e.g. 12345" placeholderTextColor={W.textTertiary} keyboardType="number-pad" maxLength={5} />
-                  <Text style={styles.label}>Account number</Text>
-                  <TextInput style={styles.input} value={ddAccount} onChangeText={setDdAccount} placeholder="Your account number" placeholderTextColor={W.textTertiary} keyboardType="number-pad" />
+                  <FloatingLabelInput label="Institution number" style={{ marginTop: 14 }} value={ddInstitution} onChangeText={setDdInstitution} placeholder="e.g. 001" placeholderTextColor={W.textTertiary} keyboardType="number-pad" maxLength={3} />
+                  <FloatingLabelInput label="Transit number" style={{ marginTop: 14 }} value={ddTransit} onChangeText={setDdTransit} placeholder="e.g. 12345" placeholderTextColor={W.textTertiary} keyboardType="number-pad" maxLength={5} />
+                  <FloatingLabelInput label="Account number" style={{ marginTop: 14 }} value={ddAccount} onChangeText={setDdAccount} placeholder="Your account number" placeholderTextColor={W.textTertiary} keyboardType="number-pad" />
                   <Button label={submitting ? "Saving…" : "Save Direct Deposit"} onPress={submitDirectDeposit} disabled={submitting} />
                 </View>
               )}
 
               {activeStep === "emergency_contact_added" && (
                 <View>
-                  <Text style={styles.label}>Full name</Text>
-                  <TextInput style={styles.input} value={ecName} onChangeText={setEcName} placeholder="Contact name" placeholderTextColor={W.textTertiary} />
-                  <Text style={styles.label}>Phone</Text>
-                  <TextInput style={styles.input} value={ecPhone} onChangeText={setEcPhone} placeholder="+1 416 555 0123" placeholderTextColor={W.textTertiary} keyboardType="phone-pad" />
-                  <Text style={styles.label}>Relationship</Text>
-                  <TextInput style={styles.input} value={ecRelation} onChangeText={setEcRelation} placeholder="Spouse, parent, sibling…" placeholderTextColor={W.textTertiary} />
+                  <FloatingLabelInput label="Full name" style={{ marginTop: 14 }} value={ecName} onChangeText={setEcName} placeholder="Contact name" placeholderTextColor={W.textTertiary} />
+                  <FloatingLabelInput label="Phone" style={{ marginTop: 14 }} value={ecPhone} onChangeText={setEcPhone} placeholder="+1 416 555 0123" placeholderTextColor={W.textTertiary} keyboardType="phone-pad" />
+                  <FloatingLabelInput label="Relationship" style={{ marginTop: 14 }} value={ecRelation} onChangeText={setEcRelation} placeholder="Spouse, parent, sibling…" placeholderTextColor={W.textTertiary} />
                   <Button label={submitting ? "Saving…" : "Save Emergency Contact"} onPress={submitEmergencyContact} disabled={submitting} />
                 </View>
               )}
@@ -496,7 +487,6 @@ const styles = StyleSheet.create({
   modalTitle: { flex: 1, color: W.text, fontSize: 18, fontWeight: "600", textAlign: "center" },
   label: { color: W.text, fontSize: 14, fontWeight: "500", marginTop: 20, marginBottom: 8 },
   hint: { color: W.textSecondary, fontSize: 13, marginTop: 6, marginBottom: 20 },
-  input: { backgroundColor: W.card, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 12, color: W.text, fontSize: 15 },
   optionRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   optionPill: { backgroundColor: W.card, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 9, marginBottom: 4 },
   optionPillActive: { backgroundColor: W.text },

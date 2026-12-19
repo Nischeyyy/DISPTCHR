@@ -48,3 +48,11 @@
     @apply px-4 py-3 text-xs font-semibold text-gray-400 uppercase tracking-wider text-left;
   }
 }
+
+/* A date/time picker needs more space than a half-width phone field. */
+@media (max-width: 639px) {
+  .grid:has(> .floating-field, > div > .floating-field) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .grid:has(> .floating-field, > div > .floating-field) > * { grid-column: 1 / -1; }
+}

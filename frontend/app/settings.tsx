@@ -1,5 +1,6 @@
+import GlassSwitch from "@/src/components/ui/toggle-switch-glass";
 import React, { useState, useCallback } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, Switch, ActivityIndicator, Alert } from "react-native";
+import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, Alert } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, useFocusEffect } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -25,12 +26,7 @@ function ToggleRow({ icon, label, value, onChange, last }: { icon: any; label: s
     <View style={[styles.row, !last && styles.rowBorder]}>
       <Ionicons name={icon} size={19} color={C.text} style={{ marginRight: 14 }} />
       <Text style={styles.rowLabel}>{label}</Text>
-      <Switch
-        value={value}
-        onValueChange={onChange}
-        trackColor={{ false: C.border, true: C.accent }}
-        thumbColor="#FFFFFF"
-      />
+      <GlassSwitch label={label} value={value} onChange={onChange} />
     </View>
   );
 }

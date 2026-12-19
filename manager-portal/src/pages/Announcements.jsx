@@ -1,3 +1,4 @@
+import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState } from 'react';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
@@ -141,8 +142,7 @@ export default function Announcements() {
           <form onSubmit={handleSave} className="space-y-4">
             {error && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
             <div>
-              <label className="label">Title</label>
-              <input className="input" value={form.title} onChange={f('title')} required placeholder="e.g. Holiday schedule update" />
+              <FloatingLabelInput label="Title" value={form.title} onChange={f('title')} required hint="e.g. Holiday schedule update" />
             </div>
             <div>
               <label className="label">Message</label>

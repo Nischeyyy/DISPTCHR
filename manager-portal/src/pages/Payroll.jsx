@@ -1,3 +1,5 @@
+import ToggleSwitch from "@/components/ui/toggle-switch-glass";
+import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState, useMemo } from 'react';
 import { api } from '../api/client.js';
 import { importGrossCents, importSelection } from '../domain/payroll.js';
@@ -683,18 +685,14 @@ export default function Payroll() {
                 <p className="px-2 py-1 text-xs font-semibold text-gray-400 uppercase tracking-wider">Standard columns</p>
                 {TABLE_COLS.filter(c => !c.group).map(col => (
                   <label key={col.key} className="flex items-center gap-3 px-2 py-1.5 rounded-lg hover:bg-gray-50 cursor-pointer">
-                    <input type="checkbox" className="w-4 h-4 accent-gray-900 cursor-pointer"
-                      checked={!!colSettings[col.key]}
-                      onChange={() => toggleCol(col.key)} />
+                    <ToggleSwitch size="sm" label={col.label} isActive={!!colSettings[col.key]} onChange={() => toggleCol(col.key)} />
                     <span className="text-sm text-gray-700">{col.label}</span>
                   </label>
                 ))}
                 <p className="px-2 pt-2 pb-1 text-xs font-semibold text-gray-400 uppercase tracking-wider border-t border-gray-100 mt-1">Timesheet columns</p>
                 {TABLE_COLS.filter(c => c.group === 'Timesheet').map(col => (
                   <label key={col.key} className="flex items-center gap-3 px-2 py-1.5 rounded-lg hover:bg-gray-50 cursor-pointer">
-                    <input type="checkbox" className="w-4 h-4 accent-gray-900 cursor-pointer"
-                      checked={!!colSettings[col.key]}
-                      onChange={() => toggleCol(col.key)} />
+                    <ToggleSwitch size="sm" label={col.label} isActive={!!colSettings[col.key]} onChange={() => toggleCol(col.key)} />
                     <span className="text-sm text-gray-700">{col.label}</span>
                   </label>
                 ))}
@@ -973,21 +971,21 @@ export default function Payroll() {
 
             {/* Period */}
             <div className="grid grid-cols-3 gap-3">
-              <div><label className="label">Period Start</label><input type="date" className="input" disabled={Boolean(editing?.line_items?.length)} aria-label="Period Start" value={form.period_start} onChange={f('period_start')} required /></div>
-              <div><label className="label">Period End</label><input type="date" className="input" disabled={Boolean(editing?.line_items?.length)} aria-label="Period End" value={form.period_end} onChange={f('period_end')} required /></div>
-              <div><label className="label">Pay Date</label><input type="date" className="input" aria-label="Pay Date" value={form.pay_date} onChange={f('pay_date')} /></div>
+              <div><FloatingLabelInput label="Period Start" type="date" disabled={Boolean(editing?.line_items?.length)} aria-label="Period Start" value={form.period_start} onChange={f('period_start')} required /></div>
+              <div><FloatingLabelInput label="Period End" type="date" disabled={Boolean(editing?.line_items?.length)} aria-label="Period End" value={form.period_end} onChange={f('period_end')} required /></div>
+              <div><FloatingLabelInput label="Pay Date" type="date" aria-label="Pay Date" value={form.pay_date} onChange={f('pay_date')} /></div>
             </div>
 
             {/* Hours & Rate */}
             <div className="grid grid-cols-3 gap-3">
-              <div><label className="label">Hours Worked</label><input type="number" step="0.01" min="0" className="input" aria-label="Hours Worked" value={form.hours_regular} onChange={f('hours_regular')} required /></div>
-              <div><label className="label">Overtime Hours</label><input type="number" step="0.01" min="0" className="input" aria-label="Overtime Hours" value={form.hours_overtime} onChange={f('hours_overtime')} /></div>
-              <div><label className="label">Hourly Rate ($)</label><input type="number" step="0.01" min="0.01" max="1000" className="input" aria-label="Hourly Rate" value={form.pay_rate} onChange={f('pay_rate')} required /></div>
+              <div><FloatingLabelInput label="Hours Worked" type="number" step="0.01" min="0" aria-label="Hours Worked" value={form.hours_regular} onChange={f('hours_regular')} required /></div>
+              <div><FloatingLabelInput label="Overtime Hours" type="number" step="0.01" min="0" aria-label="Overtime Hours" value={form.hours_overtime} onChange={f('hours_overtime')} /></div>
+              <div><FloatingLabelInput label="Hourly Rate ($)" type="number" step="0.01" min="0.01" max="1000" aria-label="Hourly Rate" value={form.pay_rate} onChange={f('pay_rate')} required /></div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
-              <label><span className="label">Withholding (%)</span><input type="number" min="0" max="100" step="0.01" required className="input" value={form.tax_percent} onChange={f('tax_percent')} /></label>
-              <label><span className="label">Overtime multiplier</span><input type="number" min="1" max="10" step="0.01" required className="input" value={form.overtime_multiplier} onChange={f('overtime_multiplier')} /></label>
+              <FloatingLabelInput label="Withholding (%)" type="number" min="0" max="100" step="0.01" required value={form.tax_percent} onChange={f('tax_percent')} />
+              <FloatingLabelInput label="Overtime multiplier" type="number" min="1" max="10" step="0.01" required value={form.overtime_multiplier} onChange={f('overtime_multiplier')} />
             </div>
             {/* Deductions */}
             <div>
@@ -1195,12 +1193,10 @@ export default function Payroll() {
                 {tsSettingsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
               </button>
               {tsSettingsOpen && (
-                <div className="px-4 pb-4 pt-1 border-t border-gray-100 grid grid-cols-3 gap-2">
+                <div className="px-4 pb-4 pt-1 border-t border-gray-100 grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
                   {TS_COLS.map(col => (
                     <label key={col.key} className="flex items-center gap-2 cursor-pointer select-none text-sm text-gray-700">
-                      <input type="checkbox" className="w-4 h-4 accent-gray-900 cursor-pointer"
-                        checked={!!tsSettings[col.key]}
-                        onChange={() => toggleTsCol(col.key)} />
+                      <ToggleSwitch size="sm" label={col.label} isActive={!!tsSettings[col.key]} onChange={() => toggleTsCol(col.key)} />
                       {col.label}
                     </label>
                   ))}
@@ -1471,8 +1467,8 @@ export default function Payroll() {
 
               {/* Period + rate */}
               <div className="grid grid-cols-2 gap-4">
-                <div><label className="label">Period Start</label><input type="date" className="input" value={calcForm.period_start} onChange={fc('period_start')} required /></div>
-                <div><label className="label">Period End</label><input type="date" className="input" value={calcForm.period_end} onChange={fc('period_end')} required /></div>
+                <div><FloatingLabelInput label="Period Start" type="date" value={calcForm.period_start} onChange={fc('period_start')} required /></div>
+                <div><FloatingLabelInput label="Period End" type="date" value={calcForm.period_end} onChange={fc('period_end')} required /></div>
                 <div><label className="label">Pay Date <span className="text-gray-400 font-normal">(optional)</span></label><input type="date" className="input" value={calcForm.pay_date} onChange={fc('pay_date')} /></div>
                 <div>
                   <label className="label">Hourly Rate ($)</label>
@@ -1484,9 +1480,9 @@ export default function Payroll() {
               </div>
 
               <div className="grid grid-cols-2 gap-3">
-                <label><span className="label">Withholding (%)</span><input className="input" type="number" min="0" max="100" step="0.01" required value={calcForm.tax_percent} onChange={fc('tax_percent')} /></label>
-                <label><span className="label">Overtime after (hours per period)</span><input className="input" type="number" min="0" max="1000" step="0.01" required value={calcForm.overtime_threshold} onChange={fc('overtime_threshold')} /></label>
-                <label><span className="label">Overtime multiplier</span><input className="input" type="number" min="1" max="10" step="0.01" required value={calcForm.overtime_multiplier} onChange={fc('overtime_multiplier')} /></label>
+                <FloatingLabelInput label="Withholding (%)" type="number" min="0" max="100" step="0.01" required value={calcForm.tax_percent} onChange={fc('tax_percent')} />
+                <FloatingLabelInput label="Overtime after (hours per period)" type="number" min="0" max="1000" step="0.01" required value={calcForm.overtime_threshold} onChange={fc('overtime_threshold')} />
+                <FloatingLabelInput label="Overtime multiplier" type="number" min="1" max="10" step="0.01" required value={calcForm.overtime_multiplier} onChange={fc('overtime_multiplier')} />
               </div>
               <p className="text-xs text-gray-600">Includes completed shifts by clock-in date in {Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'}. Enter your approved rates for the full period.</p>
 

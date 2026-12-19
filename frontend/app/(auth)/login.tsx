@@ -1,8 +1,8 @@
+import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useEffect, useState } from "react";
 import {
   View,
   Text,
-  TextInput,
   StyleSheet,
   KeyboardAvoidingView,
   Platform,
@@ -18,7 +18,6 @@ import { api } from "@/src/api/client";
 // ── Light-theme palette (auth screens only) ───────────────────────────────────
 const W = {
   bg: "#FFFFFF",
-  input: "#F2F2F7",
   border: "#E5E5EA",
   text: "#000000",
   textSecondary: "#6C6C70",
@@ -115,8 +114,7 @@ export default function Login() {
           {/* ── Form ── */}
           <View style={styles.form}>
             <View style={styles.fieldGroup}>
-              <Text style={styles.label}>Email</Text>
-              <TextInput
+              <FloatingLabelInput label="Email"
                 testID="login-email-input"
                 value={email}
                 onChangeText={setEmail}
@@ -125,20 +123,17 @@ export default function Login() {
                 keyboardType="email-address"
                 placeholder="you@example.com"
                 placeholderTextColor={W.textTertiary}
-                style={styles.input}
               />
             </View>
 
             <View style={styles.fieldGroup}>
-              <Text style={styles.label}>Password</Text>
-              <TextInput
+              <FloatingLabelInput label="Password"
                 testID="login-password-input"
                 value={password}
                 onChangeText={setPassword}
                 secureTextEntry
                 placeholder="••••••••"
                 placeholderTextColor={W.textTertiary}
-                style={styles.input}
               />
               <View style={styles.resetActions}>
                 <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={() => router.push("/reset-password")} disabled={loading || requestingCode}>
@@ -220,25 +215,8 @@ const styles = StyleSheet.create({
   sessionText: { color: W.danger, fontSize: 13, textAlign: "center" },
 
   // Form
-  form: { gap: 8, marginBottom: 28 },
+  form: { gap: 16, marginBottom: 28 },
   fieldGroup: { gap: 0 },
-  label: {
-    color: W.textSecondary,
-    fontSize: 14,
-    fontWeight: "500",
-    marginBottom: 6,
-    marginTop: 14,
-  },
-  input: {
-    backgroundColor: W.input,
-    color: W.text,
-    borderRadius: 14,
-    paddingHorizontal: 16,
-    paddingVertical: 15,
-    fontSize: 16,
-    borderWidth: 1,
-    borderColor: W.border,
-  },
   forgotWrap: { alignSelf: "flex-end", marginTop: 10 },
   forgotText: { color: W.textSecondary, fontSize: 13 },
   error: {

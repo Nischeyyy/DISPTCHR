@@ -4,7 +4,8 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client.js';
 import { firstAllowedManagerPath } from '../auth/permissions.js';
-import { ArrowRight, Lock, Mail, ShieldCheck } from 'lucide-react';
+import FloatingLabelInput from "@/components/ui/floating-label-input";
+import { ArrowRight } from 'lucide-react';
 
 export default function Login({ company, monogram }) {
   const navigate = useNavigate();
@@ -44,25 +45,10 @@ export default function Login({ company, monogram }) {
         <p>Manager access</p>
         <WorkspaceNames names={workspaceNames(NAV_GROUPS)} />
         <form onSubmit={handleSubmit} className="loginForm">
-          <label>
-            <span>Email address</span>
-            <span className="portal-field"><Mail size={16} aria-hidden />
-              <input name="email" type="email" autoComplete="username" value={email} onChange={e => setEmail(e.target.value)} required />
-            </span>
-          </label>
-          <label>
-            <span>Password</span>
-            <span className="portal-field"><Lock size={16} aria-hidden />
-              <input name="password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} required />
-            </span>
-          </label>
-          <label>
-            <span>Authenticator or recovery code</span>
-            <span className="portal-field"><ShieldCheck size={16} aria-hidden />
-              <input name="secondFactor" value={mfaCode} onChange={e => setMfaCode(e.target.value)}
+          <FloatingLabelInput label="Email address" name="email" type="email" autoComplete="username" value={email} onChange={e => setEmail(e.target.value)} required />
+          <FloatingLabelInput label="Password" name="password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} required />
+          <FloatingLabelInput label="Authenticator or recovery code" name="secondFactor" value={mfaCode} onChange={e => setMfaCode(e.target.value)}
                 autoComplete="one-time-code" minLength={6} maxLength={32} required />
-            </span>
-          </label>
           <button type="submit" disabled={loading}>
             {loading ? 'Signing in…' : 'Sign in'}<ArrowRight size={17} aria-hidden />
           </button>

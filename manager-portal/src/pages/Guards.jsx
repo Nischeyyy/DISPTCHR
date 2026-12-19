@@ -1,3 +1,4 @@
+import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { lazy, Suspense, useEffect, useState, useCallback } from 'react';
 import { api } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
@@ -375,32 +376,25 @@ export default function Guards() {
             {error && <p className="text-red-600 text-sm bg-red-50 rounded-lg px-3 py-2 border border-red-200">{error}</p>}
             <div className="grid grid-cols-2 gap-4">
               <div className="col-span-2">
-                <label className="label">Full Name</label>
-                <input className="input" value={form.full_name} onChange={e => setForm(f => ({...f, full_name: e.target.value}))} required />
+                <FloatingLabelInput label="Full Name" value={form.full_name} onChange={e => setForm(f => ({...f, full_name: e.target.value}))} required />
               </div>
               <div>
-                <label className="label">Email</label>
-                <input type="email" className="input" value={form.email} onChange={e => setForm(f => ({...f, email: e.target.value}))} required={modal === 'create'} />
+                <FloatingLabelInput label="Email" type="email" value={form.email} onChange={e => setForm(f => ({...f, email: e.target.value}))} required={modal === 'create'} />
               </div>
               <div>
-                <label className="label">Phone</label>
-                <input className="input" value={form.phone} onChange={e => setForm(f => ({...f, phone: e.target.value}))} />
+                <FloatingLabelInput label="Phone" value={form.phone} onChange={e => setForm(f => ({...f, phone: e.target.value}))} />
               </div>
               <div>
-                <label className="label">{modal === 'create' ? 'Password' : 'New Password (leave blank to keep)'}</label>
-                <input type="password" className="input" value={form.password} onChange={e => setForm(f => ({...f, password: e.target.value}))} required={modal === 'create'} minLength={12} maxLength={128} />
+                <FloatingLabelInput label={modal === 'create' ? 'Password' : 'New Password'} hint={modal === 'edit' ? 'Leave blank to keep the current password.' : undefined} type="password" value={form.password} onChange={e => setForm(f => ({...f, password: e.target.value}))} required={modal === 'create'} minLength={12} maxLength={128} />
               </div>
               <div>
-                <label className="label">Employee #</label>
-                <input className="input" value={form.employee_number} onChange={e => setForm(f => ({...f, employee_number: e.target.value}))} />
+                <FloatingLabelInput label="Employee #" value={form.employee_number} onChange={e => setForm(f => ({...f, employee_number: e.target.value}))} />
               </div>
               <div>
-                <label className="label">Licence Number</label>
-                <input className="input" value={form.licence_number} onChange={e => setForm(f => ({...f, licence_number: e.target.value}))} />
+                <FloatingLabelInput label="Licence Number" value={form.licence_number} onChange={e => setForm(f => ({...f, licence_number: e.target.value}))} />
               </div>
               <div>
-                <label className="label">Licence Expiry</label>
-                <input type="date" className="input" value={form.licence_expiry} onChange={e => setForm(f => ({...f, licence_expiry: e.target.value}))} />
+                <FloatingLabelInput label="Licence Expiry" type="date" value={form.licence_expiry} onChange={e => setForm(f => ({...f, licence_expiry: e.target.value}))} />
               </div>
               <div>
                 <label className="label">Employment Status</label>
@@ -412,8 +406,7 @@ export default function Guards() {
                 </select>
               </div>
               <div className="col-span-2">
-                <label className="label">Certifications (comma separated)</label>
-                <input className="input" value={form.certifications.join(', ')} onChange={e => setForm(f => ({ ...f, certifications: e.target.value.split(',').map(value => value.trim()).filter(Boolean) }))} placeholder="First Aid, Use of Force" />
+                <FloatingLabelInput label="Certifications (comma separated)" value={form.certifications.join(', ')} onChange={e => setForm(f => ({ ...f, certifications: e.target.value.split(',').map(value => value.trim()).filter(Boolean) }))} hint="First Aid, Use of Force" />
               </div>
             </div>
             <div className="flex justify-end gap-3 pt-2">
