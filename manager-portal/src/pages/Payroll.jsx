@@ -548,9 +548,9 @@ export default function Payroll() {
           </button>
 
           {/* Features */}
-          <button onClick={() => setFeaturePanelOpen(true)}
+          <button aria-label="Payroll features" aria-expanded={featurePanelOpen} onClick={() => setFeaturePanelOpen(true)}
             className={`flex items-center gap-1.5 px-3 py-2 text-sm rounded-lg border transition-colors ${Object.values(features).some(Boolean) ? 'border-gray-900 bg-gray-900 text-white' : 'border-gray-200 text-gray-500 hover:bg-gray-50'}`}>
-            <Settings2 size={14} />
+            <Settings2 size={14} /> Features
             {Object.values(features).filter(Boolean).length > 0 && (
               <span className="bg-white text-gray-900 rounded-full px-1.5 text-xs font-bold leading-none py-0.5">
                 {Object.values(features).filter(Boolean).length}

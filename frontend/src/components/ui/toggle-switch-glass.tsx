@@ -16,7 +16,7 @@ export default function GlassSwitch({ label, value, onChange, disabled }: {
     spring.start();
     return () => spring.stop();
   }, [value, position, reduce]);
-  return <Pressable accessibilityRole="switch" accessibilityState={{ checked: value, disabled: !!disabled }}
+  return <Pressable accessibilityRole="switch" aria-checked={value} aria-disabled={!!disabled}
     accessibilityLabel={label} disabled={disabled} onPress={() => onChange(!value)}
     onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
     style={[styles.touch, { opacity: disabled ? .5 : 1, borderColor: focused ? "#777" : "transparent" }]}>

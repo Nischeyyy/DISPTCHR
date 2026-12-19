@@ -53,14 +53,14 @@ export default function PayrollFeaturePanel({ features, onToggle, onClose }) {
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
       <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={onClose} />
-      <div className="relative w-[420px] bg-white h-full shadow-2xl flex flex-col">
+      <div className="relative w-[420px] max-w-full bg-white h-full shadow-2xl flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-5 border-b border-gray-100">
           <div>
             <h2 className="font-bold text-gray-900 text-lg">Payroll Features</h2>
             <p className="text-xs text-gray-400 mt-0.5">{enabledCount} of {FEATURE_DEFS.length} features active</p>
           </div>
-          <button onClick={onClose} className="p-2 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition-colors">
+          <button aria-label="Close payroll features" onClick={onClose} className="p-2 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition-colors">
             <X size={18} />
           </button>
         </div>
