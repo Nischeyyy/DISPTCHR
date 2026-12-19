@@ -6,7 +6,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { Button } from "@/src/ui";
 import { api } from "@/src/api/client";
 import { assignmentDetails } from "@/src/utils/assignment";
-import { formatShiftTime, formatDate, hoursBetween, formatCurrency } from "@/src/utils/format";
+import { formatShiftTime, formatDate, hoursBetween, formatCurrency, hourlyRate, isShiftRate } from "@/src/utils/format";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
 const C = {
@@ -84,10 +84,21 @@ export default function ShiftDetail() {
   };
 
   if (loading) return <SafeAreaView style={styles.safe}><ActivityIndicator color={C.textSecondary} style={{ marginTop: 40 }} /></SafeAreaView>;
-  if (loadError || !s) return <SafeAreaView style={styles.safe}><LoadError message={loadError || "This shift is unavailable."} onRetry={load} /></SafeAreaView>;
+  if (loadError || !s) return (
+    <SafeAreaView style={styles.safe}>
+      <View style={styles.header}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Go back" hitSlop={12}
+          onPress={() => router.canGoBack() ? router.back() : router.replace("/(tabs)/schedule")}>
+          <Ionicons name="chevron-back" size={26} color={C.text} />
+        </Pressable>
+      </View>
+      <LoadError message={loadError || "This shift is unavailable."} onRetry={load} />
+    </SafeAreaView>
+  );
 
   const scheduledHrs = hoursBetween(s.start, s.end);
   const actualHrs = s.hours_worked ?? null;
+  const rate = isShiftRate(s.pay_rate) ? s.pay_rate : null;
   const statusCfg = STATUS_CONFIG[s.status] ?? STATUS_CONFIG.scheduled;
   const isCompleted = s.status === "completed";
   const location = assignmentDetails(s);
@@ -124,14 +135,14 @@ export default function ShiftDetail() {
           <Text style={styles.groupLabel}>Pay Details</Text>
           <View style={styles.group}>
             <Row label="Scheduled Hours" value={`${scheduledHrs}h`} />
-            <Row label="Rate" value={`${formatCurrency(s.pay_rate)}/hr`} />
+            <Row label="Rate" value={hourlyRate(rate)} last={rate === null && !(isCompleted && actualHrs !== null)} />
             {isCompleted && actualHrs !== null ? (
               <>
-                <Row label="Actual Hours" value={`${actualHrs}h`} highlight />
-                <Row label="Actual Earnings" value={formatCurrency(actualHrs * s.pay_rate)} highlight last />
+                <Row label="Actual Hours" value={`${actualHrs}h`} highlight last={rate === null} />
+                {rate !== null && <Row label="Actual Earnings" value={formatCurrency(actualHrs * rate)} highlight last />}
               </>
-            ) : (
-              <Row label="Est. Earnings" value={formatCurrency(scheduledHrs * s.pay_rate)} last />
+            ) : rate !== null && (
+              <Row label="Est. Earnings" value={formatCurrency(scheduledHrs * rate)} last />
             )}
           </View>
         </>}
@@ -190,7 +201,8 @@ export default function ShiftDetail() {
           <View style={styles.completedBanner}>
             <Ionicons name="checkmark-circle" size={20} color="#22C55E" />
             <Text style={styles.completedText}>
-              {actualHrs !== null ? `Clocked ${actualHrs}h — ${formatCurrency(actualHrs * s.pay_rate)} earned` : "Shift completed"}
+              {actualHrs === null ? "Shift completed" : `Clocked ${actualHrs}h`}
+              {actualHrs !== null && rate !== null && ` — ${formatCurrency(actualHrs * rate)} earned`}
             </Text>
           </View>
         )}

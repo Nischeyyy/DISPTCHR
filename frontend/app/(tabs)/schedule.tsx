@@ -6,6 +6,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { light } from "@/src/theme/light";
 import { api } from "@/src/api/client";
 import { assignmentDetails, deviceTimeZone } from "@/src/utils/assignment";
+import { isShiftRate } from "@/src/utils/format";
 import { tap } from "@/src/utils/haptics";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
@@ -37,7 +38,7 @@ function estEarnings(start: string, end: string, rate: number): string {
 const DOW = ["S","M","T","W","T","F","S"];
 const DOW_FULL = ["SUN","MON","TUE","WED","THU","FRI","SAT"];
 
-type Stats = { week_hours: number; week_earnings: number; upcoming_shifts: number; needs_ack: number; active_clock: boolean };
+type Stats = { week_hours: number; week_earnings: number; earnings_incomplete?: boolean; upcoming_shifts: number; needs_ack: number; active_clock: boolean };
 
 export default function Schedule() {
   const router = useRouter();
@@ -156,8 +157,8 @@ export default function Schedule() {
               </View>
               <View style={styles.statDivider} />
               <View style={styles.statChip}>
-                <Text style={styles.statVal} numberOfLines={1}>${stats.week_earnings.toFixed(0)}</Text>
-                <Text style={styles.statLbl} numberOfLines={1}>est. pay</Text>
+                <Text style={styles.statVal} numberOfLines={1}>{stats.earnings_incomplete ? "—" : "$" + stats.week_earnings.toFixed(0)}</Text>
+                <Text style={styles.statLbl} numberOfLines={1}>{stats.earnings_incomplete ? "rate missing" : "est. pay"}</Text>
               </View>
               <View style={styles.statDivider} />
               <View style={styles.statChip}>
@@ -350,7 +351,7 @@ function ShiftRow({ shift, bordered, onPress, dark }: { shift: any; bordered: bo
         <Text style={[styles.shiftSite, dark && styles.shiftSiteDark]}>{assignmentDetails(shift).name}</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2 }}>
           <Text style={[styles.shiftRole, dark && styles.shiftRoleDark]}>{shift.role}</Text>
-          {cancelled ? <Text style={{ color: accentColor }}>Cancelled</Text> : shift.pay_rate != null && (
+          {cancelled ? <Text style={{ color: accentColor }}>Cancelled</Text> : isShiftRate(shift.pay_rate) && (
             <Text style={[styles.shiftPay, dark && { color: "rgba(255,255,255,0.4)" }]}>
               · {estEarnings(shift.start, shift.end, shift.pay_rate)} est.
             </Text>

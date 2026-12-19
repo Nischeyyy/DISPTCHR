@@ -12,6 +12,14 @@ export function formatDateTime(iso: string): string {
   return `${formatDate(iso)} · ${formatShiftTime(iso)}`;
 }
 
+export function isShiftRate(rate: unknown): rate is number {
+  return typeof rate === "number" && rate >= 0 && rate <= 1000;
+}
+
+export function hourlyRate(rate: unknown): string {
+  return isShiftRate(rate) ? formatCurrency(rate) + "/hr" : "Rate unavailable";
+}
+
 export function formatCurrency(n: number): string {
   return `$${n.toFixed(2)}`;
 }

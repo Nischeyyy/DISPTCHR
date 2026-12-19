@@ -684,3 +684,23 @@ def test_community_reply_author_only_and_live_preferences(replica, monkeypatch):
         assert await db.notification_jobs.count_documents({"status": "suppressed"}) == 2
         assert await db.notifications.count_documents({}) == 1
     exercise(replica, monkeypatch, scenario)
+
+
+def test_incomplete_shift_rate_keeps_hours_without_offering_unknown_pay(replica, monkeypatch):
+    async def scenario(db):
+        monkeypatch.setattr(server, "now_utc", lambda: datetime(2026, 12, 10, 12, tzinfo=timezone.utc))
+        shift = await assign("a")
+        source = await open_shift()
+        await db.open_shifts.update_one({"id": source["id"]}, {"$unset": {"pay_rate": ""}})
+        with pytest.raises(HTTPException) as conflict:
+            await server.claim_shift(source["id"], {"id": "b"})
+        assert conflict.value.status_code == 409
+        assert not await db.shifts.find_one({"user_id": "b"})
+        for rate in [None, "25", -1, 0, 25]:
+            await db.shifts.update_one({"id": shift["id"]}, {"$set": {"pay_rate": rate}})
+            stats = await server.schedule_stats({"id": "a"})
+            assert stats["week_hours"] == 8
+            assert stats["earnings_incomplete"] == (rate not in (0, 25))
+            if rate in (0, 25):
+                assert stats["week_earnings"] == 8 * rate
+    exercise(replica, monkeypatch, scenario)

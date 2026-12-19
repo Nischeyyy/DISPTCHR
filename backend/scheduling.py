@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 
-from guard_schedule import parse_datetime_utc
+from guard_schedule import parse_datetime_utc, valid_shift_rate
 from jobs import schedule_reminder
 
 
@@ -150,7 +150,7 @@ class ScheduleStore:
         return shift["id"]
 
     async def claimable(self, source, session):
-        if parse_datetime_utc(source["end"]) <= claim_time():
+        if not valid_shift_rate(source.get("pay_rate")) or parse_datetime_utc(source["end"]) <= claim_time():
             return False
         if source.get("project_id"):
             if not await self.db.projects.find_one({

@@ -8,7 +8,7 @@ import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { theme } from "@/src/theme";
 import { api } from "@/src/api/client";
-import { formatDate, formatShiftTime, formatCurrency, hoursBetween } from "@/src/utils/format";
+import { formatDate, formatShiftTime, hourlyRate, hoursBetween } from "@/src/utils/format";
 import { StatusPill } from "@/src/ui";
 import { impact as hapticImpact, success as hapticSuccess } from "@/src/utils/haptics";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
@@ -131,7 +131,7 @@ export default function AdminShiftSwaps() {
                   <View>
                     <Text style={styles.cardDate}>{formatDate(s.start)}</Text>
                     <Text style={styles.cardTime}>{formatShiftTime(s.start)} – {formatShiftTime(s.end)}</Text>
-                    <Text style={styles.cardMeta}>{s.role} · {hrs}h · {formatCurrency(s.pay_rate)}/hr</Text>
+                    <Text style={styles.cardMeta}>{s.role} · {hrs}h · {hourlyRate(s.pay_rate)}</Text>
                   </View>
                   <StatusPill label={s.status} tone={STATUS_TONE[s.status] ?? "neutral"} />
                 </View>

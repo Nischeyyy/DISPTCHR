@@ -48,6 +48,10 @@ async def add_guard_locations(db, shifts, *, marketplace=False):
             shift.pop("posted_by", None)
 
 
+def valid_shift_rate(rate):
+    return type(rate) in (int, float) and 0 <= rate <= 1000
+
+
 def available_listing(shift):
     for name in ("site", "project"):
         location = shift.get(name)

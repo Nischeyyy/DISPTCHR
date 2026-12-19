@@ -53,3 +53,16 @@ test("clock-in selects the current shift over earlier or upcoming grace windows"
   assert.equal(clockShift([current], Date.parse("2026-12-11T09:01Z")), null);
   assert.equal(clockShift([current], Date.parse("2026-12-11T00:59Z")), null);
 });
+
+test("a missing rate is distinct from a valid zero rate in schedules, details and swaps", () => {
+  const format = {};
+  vm.runInNewContext(ts.transpileModule(readFileSync(require.resolve("../src/utils/format.ts"), "utf8"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText, { exports: format });
+  for (const invalid of [undefined, null, "25", -1, 1001, NaN, Infinity]) {
+    assert.equal(format.isShiftRate(invalid), false);
+    assert.equal(format.hourlyRate(invalid), "Rate unavailable");
+  }
+  assert.equal(format.hourlyRate(0), "$0.00/hr");
+  assert.equal(format.hourlyRate(18.25), "$18.25/hr");
+});

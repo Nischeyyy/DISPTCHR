@@ -40,7 +40,7 @@ from timesheet_import import parse_workbook
 from payroll_records import (
     FINAL, GUARD_FIELDS, check_transition, guard_period, pay_amounts, payroll_window, revision_filter,
 )
-from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period, parse_datetime_utc
+from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period, parse_datetime_utc, valid_shift_rate
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
@@ -1925,6 +1925,7 @@ async def schedule_stats(user=Depends(get_current_user), time_zone: str = "UTC",
 
     week_hours = 0.0
     week_earnings = 0.0
+    missing_rate = False
     for s in week_shifts:
         if s.get("hours_worked") is not None:
             hrs = s["hours_worked"]
@@ -1939,7 +1940,10 @@ async def schedule_stats(user=Depends(get_current_user), time_zone: str = "UTC",
         else:
             hrs = 0.0
         week_hours += hrs
-        week_earnings += hrs * s.get("pay_rate", 0)
+        if valid_shift_rate(s.get("pay_rate")):
+            week_earnings += hrs * s["pay_rate"]
+        else:
+            missing_rate = True
 
     upcoming = await db.shifts.count_documents({
         "user_id": user["id"], "status": "scheduled", "start": {"$gte": iso(now)},
@@ -1955,6 +1959,7 @@ async def schedule_stats(user=Depends(get_current_user), time_zone: str = "UTC",
     return {
         "week_hours": round(week_hours, 1),
         "week_earnings": round(week_earnings, 2),
+        "earnings_incomplete": missing_rate,
         "upcoming_shifts": upcoming,
         "needs_ack": needs_ack,
         "active_clock": bool(active_clock),

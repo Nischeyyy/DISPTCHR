@@ -6,7 +6,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { api } from "@/src/api/client";
 import { assignmentDetails } from "@/src/utils/assignment";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
-import { formatShiftTime, formatDate, hoursBetween, formatCurrency } from "@/src/utils/format";
+import { formatShiftTime, formatDate, hoursBetween, formatCurrency, hourlyRate, isShiftRate } from "@/src/utils/format";
 import { success as hapticSuccess, impact as hapticImpact } from "@/src/utils/haptics";
 
 // ─── Light palette (matches Profile / Community / Wallet) ──────────────────
@@ -165,7 +165,7 @@ export default function OpenShifts() {
                     </View>
                     <View style={styles.detailRow}>
                       <Ionicons name="cash-outline" size={14} color={C.textSecondary} />
-                      <Text style={styles.detailText}>{formatCurrency(s.pay_rate)}/hr · Est. {formatCurrency(hrs * s.pay_rate)}</Text>
+                      <Text style={styles.detailText}>{hourlyRate(s.pay_rate)}{isShiftRate(s.pay_rate) && " · Est. " + formatCurrency(hrs * s.pay_rate)}</Text>
                     </View>
                   </View>
                 )}
@@ -198,6 +198,8 @@ export default function OpenShifts() {
                         <Text style={styles.cancelLinkText}>Cancel claim</Text>
                       </Pressable>}
                     </View>
+                  ) : !isShiftRate(s.pay_rate) ? (
+                    <Text style={styles.itemMeta}>Contact your manager to confirm the rate before claiming.</Text>
                   ) : (
                     <View>
                       <Pressable testID={`claim-${s.id}`} onPress={() => claim(s.id)} disabled={claiming === s.id} style={styles.primaryBtn}>

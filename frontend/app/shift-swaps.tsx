@@ -8,7 +8,7 @@ import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { theme } from "@/src/theme";
 import { api } from "@/src/api/client";
-import { formatShiftTime, formatDate, formatCurrency, hoursBetween } from "@/src/utils/format";
+import { formatShiftTime, formatDate, hourlyRate, hoursBetween } from "@/src/utils/format";
 import { StatusPill } from "@/src/ui";
 import { impact as hapticImpact, success as hapticSuccess } from "@/src/utils/haptics";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
@@ -202,8 +202,7 @@ export default function ShiftSwaps() {
                     <View style={styles.cardHeader}>
                       <Text style={styles.cardDate}>{formatDate(s.start)}</Text>
                       <Text style={styles.cardPay}>
-                        {formatCurrency(s.pay_rate)}
-                        <Text style={{ fontSize: 12, color: theme.colors.textSecondary }}>/hr</Text>
+                        {hourlyRate(s.pay_rate)}
                       </Text>
                     </View>
                     <Text style={styles.cardTime}>
