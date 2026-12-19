@@ -100,22 +100,22 @@ export default function Community() {
   useFocusEffect(useCallback(() => { setLoading(true); load(filter); }, [load, filter]));
 
   const pickAttachment = async () => {
-    const p = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!p.granted) return;
-    const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.6 });
-    if (r.canceled || !r.assets[0]) return;
-    const asset = r.assets[0];
+    if (attaching) return;
     setAttaching(true);
     try {
+      const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.6 });
+      if (r.canceled || !r.assets[0]) return;
+      const asset = r.assets[0];
       const uploaded = await apiUpload<{ url: string; name: string; content_type: string; size: number; kind: string }>(
         "/uploads",
         { uri: asset.uri, name: asset.fileName || "photo.jpg", type: asset.mimeType || "image/jpeg" }
       );
       setPendingAttachment({ url: uploaded.url, name: uploaded.name, kind: uploaded.kind, size: uploaded.size });
     } catch (e: any) {
-      Alert.alert("Upload failed", e.message || "Could not upload photo");
+      Alert.alert("Attachment failed", e.message || "Could not select or upload the photo.");
+    } finally {
+      setAttaching(false);
     }
-    setAttaching(false);
   };
 
   const submitPost = async () => {

@@ -12,14 +12,14 @@
       "bundleIdentifier": "com.skyhawksecurity.disptchr.guard",
       "buildNumber": "1",
       "infoPlist": {
-        "NSCameraUsageDescription": "Verify identity with selfie at clock-in",
-        "NSLocationWhenInUseUsageDescription": "Verify shift location at clock-in",
-        "NSLocationAlwaysAndWhenInUseUsageDescription": "Share duty location with authorized managers while clocked in, including when the app is in the background",
+        "NSCameraUsageDescription": "Take a clock-in selfie or photograph a document for onboarding.",
+        "NSLocationWhenInUseUsageDescription": "Verify attendance at clock-in and clock-out, share your location during a shift when enabled, or include it in an SOS alert.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Share your location with authorized managers while clocked in, including in the background, when Shift Location Tracking is enabled.",
         "UIBackgroundModes": [
           "location",
           "remote-notification"
         ],
-        "NSPhotoLibraryUsageDescription": "Attach photos to incident reports"
+        "NSPhotoLibraryUsageDescription": "Select a document for onboarding or a photo for an incident report or community post."
       },
       "privacyManifests": {
         "NSPrivacyAccessedAPITypes": [
@@ -64,6 +64,13 @@
         "ACCESS_BACKGROUND_LOCATION",
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_LOCATION"
+      ],
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO"
       ]
     },
     "web": {
@@ -85,28 +92,41 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Verify identity with selfie at clock-in"
+          "cameraPermission": "Take a clock-in selfie or photograph a document for onboarding.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
         }
       ],
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "Share duty location with authorized managers while clocked in, including when the app is in the background",
+          "locationAlwaysAndWhenInUsePermission": "Share your location with authorized managers while clocked in, including in the background, when Shift Location Tracking is enabled.",
           "isIosBackgroundLocationEnabled": true,
           "isAndroidBackgroundLocationEnabled": true,
-          "isAndroidForegroundServiceEnabled": true
+          "isAndroidForegroundServiceEnabled": true,
+          "locationWhenInUsePermission": "Verify attendance at clock-in and clock-out, share your location during a shift when enabled, or include it in an SOS alert.",
+          "locationAlwaysPermission": false,
+          "locationFullAccuracyPermission": false,
+          "motionUsagePermission": false
         }
       ],
       [
         "expo-image-picker",
         {
-          "photosPermission": "Attach photos to incident reports"
+          "photosPermission": "Select a document for onboarding or a photo for an incident report or community post.",
+          "cameraPermission": "Take a clock-in selfie or photograph a document for onboarding.",
+          "microphonePermission": false
         }
       ],
       "expo-notifications",
       "expo-font",
       "expo-image",
-      "expo-secure-store",
+      [
+        "expo-secure-store",
+        {
+          "faceIDPermission": false
+        }
+      ],
       "expo-status-bar",
       "expo-web-browser"
     ],

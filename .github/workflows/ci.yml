@@ -180,6 +180,10 @@ jobs:
             echo "GOOGLE_SERVICES_JSON=$RUNNER_TEMP/guard-client.json"
           } >> "$GITHUB_ENV"
       - run: yarn validate:production
+      - name: Inspect generated guard permissions and push entitlement
+        run: |
+          set -eo pipefail
+          EAS_BUILD_PROFILE=production npx expo config --type introspect --json | node scripts/check-native-permissions.cjs
       - run: npx expo export --platform ios
       - name: Check iOS API binding
         run: node scripts/check-native-export.cjs ios dist

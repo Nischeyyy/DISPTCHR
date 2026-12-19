@@ -229,11 +229,8 @@ export default function Onboarding() {
   const pickDocumentPhoto = async (fromCamera: boolean) => {
     setFormError("");
     try {
-      const permission = fromCamera
-        ? await ImagePicker.requestCameraPermissionsAsync()
-        : await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        setFormError(fromCamera ? "Allow camera access to take a photo." : "Allow photo access to select a document.");
+      if (fromCamera && !(await ImagePicker.requestCameraPermissionsAsync()).granted) {
+        setFormError("Allow camera access to take a photo.");
         return;
       }
       const pick = fromCamera ? ImagePicker.launchCameraAsync : ImagePicker.launchImageLibraryAsync;

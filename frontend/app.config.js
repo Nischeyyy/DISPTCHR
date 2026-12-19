@@ -5,6 +5,11 @@ module.exports = ({ config }) => {
   const services = process.env.GOOGLE_SERVICES_JSON;
   const resolved = {
     ...config,
+    plugins: config.plugins.map(plugin =>
+      plugin === "expo-notifications" && process.env.EAS_BUILD_PROFILE === "production"
+        ? [plugin, { mode: "production" }]
+        : plugin
+    ),
     android: {
       ...config.android,
       ...(services ? { googleServicesFile: services } : {}),
