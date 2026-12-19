@@ -18,6 +18,7 @@ import struct
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 from datetime import datetime, timedelta, timezone, date
+from zoneinfo import ZoneInfo
 from typing import Optional, List, Annotated, Literal
 from contextlib import asynccontextmanager
 
@@ -3458,10 +3459,14 @@ class AdminUpdateTimeclockIn(BaseModel):
 @api.get("/admin/dashboard")
 async def admin_dashboard(admin=Depends(require_admin), time_zone: str = "UTC"):
     today_start, today_end = local_period(now_utc(), time_zone)
+    zone = ZoneInfo(time_zone)
+    today = today_start.astimezone(zone)
+    first_day = today - timedelta(days=13)
+    permissions = normalize_manager_permissions(admin.get("manager_permissions"))
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
     assignment_filter = {"$or": [
-        {"site_id": {"$in": allowed_site_ids}},
+        {"site_id": {"$in": allowed_site_ids}, "project_id": None},
         {"project_id": {"$in": allowed_project_ids}},
     ]}
     unassigned_incident_filter = {"$or": [
@@ -3471,28 +3476,50 @@ async def admin_dashboard(admin=Depends(require_admin), time_zone: str = "UTC"):
     ]}
     assigned_guard_ids = await db.shifts.distinct("user_id", assignment_filter)
     total_guards = await db.users.count_documents({"role": "employee", "id": {"$in": assigned_guard_ids}})
-    shifts_today = await db.shifts.count_documents({
-        "$and": [assignment_filter, {"start": {"$gte": iso(today_start), "$lt": iso(today_end)},
-                                     "status": {"$ne": "cancelled"}}],
-    })
-    active_clocked = await db.timeclock.count_documents({"$and": [assignment_filter, {"clock_out": None}]})
-    open_incidents = await db.incidents.count_documents({
-        "$and": [unassigned_incident_filter, {"status": {"$in": ["submitted", "open", "under_review", "escalated"]}}],
-    })
-    pending_payroll = await db.payroll.count_documents({
-        "user_id": {"$in": assigned_guard_ids}, "status": {"$in": ["submitted", "under_review"]},
-    })
-    recent_incidents = await db.incidents.find(
-        unassigned_incident_filter,
-        {"_id": 0, "id": 1, "title": 1, "type": 1, "created_at": 1, "status": 1},
-    ).sort("created_at", -1).to_list(5)
+    # Group by local calendar day, including across DST transitions. Only
+    # aggregate activity is part of dashboard.view, never individual shifts.
+    days = {(first_day + timedelta(days=i)).date().isoformat(): {"sites": 0, "projects": 0}
+            for i in range(14)}
+    shifts = db.shifts.aggregate([
+        {"$match": {**assignment_filter, "status": {"$ne": "cancelled"},
+                    "start": {"$gte": iso(first_day.astimezone(timezone.utc)), "$lt": iso(today_end)}}},
+        {"$group": {"_id": {
+            "day": {"$dateToString": {"format": "%Y-%m-%d", "date": {"$toDate": "$start"}, "timezone": time_zone}},
+            "kind": {"$cond": ["$project_id", "projects", "sites"]},
+        }, "count": {"$sum": 1}}},
+    ])
+    async for bucket in shifts:
+        key = bucket["_id"]
+        days[key["day"]][key["kind"]] = bucket["count"]
+    shifts_today = sum(days[today.date().isoformat()].values())
+    active_filter = {**assignment_filter, "clock_out": None}
+    active_clocked = await db.timeclock.count_documents(active_filter)
+    result = {
+        "total_guards": total_guards, "shifts_today": shifts_today,
+        "active_clocked": active_clocked,
+        "shift_activity": [{"date": day, **counts} for day, counts in days.items()],
+    }
+    if "payroll.manage" in permissions:
+        result["pending_payroll"] = await db.payroll.count_documents({
+            "user_id": {"$in": assigned_guard_ids}, "status": {"$in": ["submitted", "under_review"]},
+        })
+    if "incidents.manage" in permissions:
+        result["open_incidents"] = await db.incidents.count_documents({
+            **unassigned_incident_filter, "status": {"$in": ["submitted", "open", "under_review", "escalated"]},
+        })
+        result["recent_incidents"] = await db.incidents.find(
+            unassigned_incident_filter,
+            {"_id": 0, "id": 1, "title": 1, "type": 1, "created_at": 1, "status": 1},
+        ).sort("created_at", -1).to_list(10)
+    if "timeclock.manage" not in permissions:
+        return result
     active_entries = await db.timeclock.find(
-        {"$and": [assignment_filter, {"clock_out": None}]},
+        active_filter,
         {"_id": 0, "id": 1, "user_id": 1, "clock_in": 1, "site_id": 1, "project_id": 1},
-    ).to_list(20)
+    ).sort("clock_in", -1).to_list(20)
     if active_entries:
         uids = [e["user_id"] for e in active_entries]
-        sids = [e["site_id"] for e in active_entries if e.get("site_id")]
+        sids = [e["site_id"] for e in active_entries if e.get("site_id") in allowed_site_ids]
         pids = [e["project_id"] for e in active_entries if e.get("project_id")]
         um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, {"_id": 0, "id": 1, "full_name": 1}).to_list(20)}
         names = {"_id": 0, "id": 1, "name": 1}
@@ -3502,12 +3529,8 @@ async def admin_dashboard(admin=Depends(require_admin), time_zone: str = "UTC"):
             e["user"] = um.get(e["user_id"])
             e["site"] = sm.get(e.get("site_id"))
             e["project"] = pm.get(e.get("project_id"))
-    return {
-        "total_guards": total_guards, "shifts_today": shifts_today,
-        "active_clocked": active_clocked, "open_incidents": open_incidents,
-        "pending_payroll": pending_payroll, "recent_incidents": recent_incidents,
-        "active_entries": active_entries,
-    }
+    result["active_entries"] = active_entries
+    return result
 
 
 # ============================================================

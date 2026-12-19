@@ -453,3 +453,37 @@ def test_import_payroll_review_and_race(replica, monkeypatch):
             await server.bulk_create_payroll(body, ADMIN)
         assert "expired" in error.value.detail
     exercise(replica, monkeypatch, scenario)
+
+
+def test_dashboard_activity_access_and_calendar(replica, monkeypatch):
+    async def scenario(db):
+        monkeypatch.setattr(server, "now_utc", lambda: datetime(2026, 3, 9, 3, 30, tzinfo=timezone.utc))
+        await db.projects.insert_one({"id": "project", "assignment_scope": "all"})
+        await db.shifts.insert_many([
+            {"id": str(i), "user_id": "a", "start": start, "status": status, **where}
+            for i, (start, status, where) in enumerate([
+                ("2026-03-08T04:59:00+00:00", "assigned", {"site_id": "site"}),
+                ("2026-03-08T05:00:00+00:00", "assigned", {"site_id": "site"}),
+                ("2026-03-09T03:30:00+00:00", "assigned", {"project_id": "project"}),
+                ("2026-03-09T04:00:00+00:00", "assigned", {"site_id": "site"}),
+                ("2026-03-08T18:00:00+00:00", "cancelled", {"site_id": "site"}),
+                ("2026-03-08T18:00:00+00:00", "assigned", {"site_id": "site", "project_id": "private"}),
+            ])
+        ])
+        await db.incidents.insert_many([{"id": "visible", "site_id": "site", "status": "open"},
+                                        {"id": "hidden", "site_id": "private", "status": "open"}])
+        await db.timeclock.insert_one({"id": "clock", "user_id": "a", "site_id": "site", "clock_out": None})
+        await db.payroll.insert_one({"id": "pay", "user_id": "a", "status": "submitted"})
+        summary = await server.admin_dashboard({**ADMIN, "manager_permissions": ["dashboard.view"]}, "America/Toronto")
+        assert set(summary) == {"shift_activity", "active_clocked", "total_guards", "shifts_today"}
+        assert len(summary["shift_activity"]) == 14
+        assert summary["shift_activity"][-2:] == [
+            {"date": "2026-03-07", "sites": 1, "projects": 0},
+            {"date": "2026-03-08", "sites": 1, "projects": 1}]
+        assert summary["shifts_today"] == 2
+        full = await server.admin_dashboard({**ADMIN, "manager_permissions": list(server.MANAGER_PERMISSION_KEYS)})
+        assert full["pending_payroll"] == full["active_clocked"] == full["open_incidents"] == 1
+        assert full["active_entries"][0]["user"]["full_name"] == "a"
+        assert [item["id"] for item in full["recent_incidents"]] == ["visible"]
+
+    exercise(replica, monkeypatch, scenario)

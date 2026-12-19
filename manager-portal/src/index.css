@@ -1,5 +1,6 @@
 @import "tailwindcss" source(none);
 @import "./components/ui/portal-theme.css";
+@import "./components/ui/agency-dashboard.css";
 @source "./";
 @source "../index.html";
 

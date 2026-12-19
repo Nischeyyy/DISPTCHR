@@ -235,7 +235,7 @@ export default function Layout({ initialUser, company, monogram }) {
         {/* Page content */}
         <main className={dashboard ? 'flex-1 overflow-y-auto portal-home' : 'flex-1 overflow-y-auto px-4 py-6 lg:px-8 lg:py-8 bg-(--portal-canvas)'}>
           {canViewCurrentPage ? (
-            <Outlet context={workspaceNames(visibleNavGroups)} />
+            <Outlet context={{ workspaces: workspaceNames(visibleNavGroups), user }} />
           ) : (
             <section className="max-w-2xl border border-amber-200 bg-amber-50 rounded-xl p-6">
               <h1 className="text-xl font-bold text-gray-900">Access not assigned</h1>
