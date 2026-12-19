@@ -53,7 +53,7 @@ class ScheduleStore:
                         max_commit_time_ms=5000,
                     )
             except TimeoutError as exc:
-                raise HTTPException(503, "Schedule update timed out. Refresh before retrying.") from exc
+                raise HTTPException(503, "Update timed out. Refresh before retrying.") from exc
 
     async def available(self, user_id, start, end, session, exclude=None):
         # A shared write forces competing transactions for the same person to

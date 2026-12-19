@@ -1,0 +1,164 @@
+"""Guard recovery over HTTP against a temporary replica set. Only email is intercepted."""
+import asyncio
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from test_schedule_mongo import exercise, replica  # noqa: F401
+
+import job_worker
+import server
+
+pytestmark = pytest.mark.skipif(os.getenv("DISPTCHR_SCHEDULE_TESTS") != "1", reason="Requires mongod")
+
+
+def client(number):
+    transport = httpx.ASGITransport(app=server.app, client=(f"127.0.1.{number}", 1234))
+    return httpx.AsyncClient(base_url="http://test/api/auth/", transport=transport)
+
+
+async def request_code(api, email="a@example.com"):
+    response = await api.post("forgot-password", json={"email": email})
+    assert response.status_code == 200
+    assert response.json() == {"status": "if_registered_email_sent"}
+
+
+async def deliver(db, status):
+    job = await job_worker.claim_job(db)
+    assert job["kind"] == "password_reset"
+    assert set(job["payload"]) == {"user_id", "request_id"}
+    await job_worker.process_job(db, job, None)
+    result = await db.notification_jobs.find_one({"id": job["id"]})
+    assert result["status"] == status
+    if status != "queued":
+        assert "payload" not in result
+    return result
+
+
+def sent_code(send):
+    address, subject, html, text = send.await_args.args
+    assert address == "a@example.com"
+    assert send.await_args.kwargs["disable_tracking"]
+    link = re.search(r"disptchr://reset-password\?token=([A-Za-z0-9_-]{43})", text)
+    assert link and link[0] in html and text.count(link[1]) == 2
+    return link[1]
+
+
+def test_guard_recovery_replay_and_session_revocation(replica, monkeypatch):
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(server.notif, "send_email", send)
+
+    async def scenario(db):
+        original = {"email": "a@example.com", "password": "old-test-password"}
+        await db.users.update_one({"id": "a"}, {"$set": {"hashed_password": server.hash_password(original["password"])}})
+        async with client(1) as api:
+            auth = (await api.post("login", json=original)).json()
+            headers = {"Authorization": "Bearer " + auth["access_token"]}
+            assert (await api.get("me", headers=headers)).status_code == 200
+            await request_code(api)
+            await request_code(api)
+            await deliver(db, "suppressed")
+            send.assert_not_awaited()
+            await deliver(db, "completed")
+            code = sent_code(send)
+            assert code not in str(await db.password_resets.find_one({}))
+            assert code not in str(await db.notification_jobs.find({}).to_list(10))
+            body = {"token": code, "new_password": "new-test-password"}
+            results = await asyncio.gather(*(api.post("reset-password", json=body) for _ in range(2)))
+            assert sorted(r.status_code for r in results) == [200, 400]
+            assert (await api.get("me", headers=headers)).status_code == 401
+            assert (await api.post("refresh", json={"refresh_token": auth["refresh_token"]})).status_code == 401
+            assert (await api.post("login", json=original)).status_code == 401
+            login = await api.post("login", json={**original, "password": body["new_password"]})
+            assert login.status_code == 200 and "password_version" not in login.json()["user"]
+            assert await db.access_audit.count_documents({"action": "employee.password_reset"}) == 1
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_ineligible_and_expired_requests_do_not_send(replica, monkeypatch):
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(server.notif, "send_email", send)
+
+    async def scenario(db):
+        await db.users.update_one({"id": "b"}, {"$set": {"role": "admin"}})
+        await db.users.update_one({"id": "c"}, {"$set": {"access_status": "disabled"}})
+        async with client(2) as api:
+            for email in ["b@example.com", "c@example.com", "absent@example.com"]:
+                await request_code(api, email)
+            assert not await db.password_resets.find_one({})
+            assert not await db.notification_jobs.find_one({})
+            await request_code(api)
+            await db.password_resets.update_one({}, {"$set": {"expires_at": datetime.now(timezone.utc) - timedelta(minutes=1)}})
+            await deliver(db, "suppressed")
+            await request_code(api)
+            await db.users.update_one({"id": "a"}, {"$set": {"email": "different@example.com"}})
+            await deliver(db, "suppressed")
+            send.assert_not_awaited()
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_delivery_retry_and_manager_reset_cancel_stale_codes(replica, monkeypatch):
+    send = AsyncMock(side_effect=[False, True, True])
+    monkeypatch.setattr(server.notif, "send_email", send)
+
+    async def scenario(db):
+        async with client(3) as api:
+            await request_code(api)
+            job = await deliver(db, "queued")
+            failed = sent_code(send)
+            assert failed not in str(job)
+            await db.notification_jobs.update_one({"id": job["id"]}, {"$set": {"available_at": "2000-01-01"}})
+            await deliver(db, "completed")
+            current = sent_code(send)
+            assert current != failed
+            await server.admin_update_guard("a", server.AdminUpdateGuardIn(password="manager-supplied"), {"id": "m"})
+            assert await db.password_resets.count_documents({}) == 0
+            await request_code(api)
+            await deliver(db, "completed")
+            latest = sent_code(send)
+            await server.control_update_employee("a", server.ControlEmployeeUpdateIn(status="disabled"), {})
+            await server.control_update_employee("a", server.ControlEmployeeUpdateIn(status="active"), {})
+            for token in [failed, current, latest]:
+                response = await api.post("reset-password", json={"token": token, "new_password": "invalid-attempt"})
+                assert response.status_code == 400
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_change_password_handles_typo_then_revokes_every_session(replica, monkeypatch):
+    async def scenario(db):
+        credentials = {"email": "a@example.com", "password": "old-test-password"}
+        await db.users.update_one({"id": "a"}, {"$set": {"hashed_password": server.hash_password(credentials["password"])}})
+        async with client(4) as api:
+            sessions = [(await api.post("login", json=credentials)).json() for _ in range(2)]
+            headers = [{"Authorization": "Bearer " + session["access_token"]} for session in sessions]
+            body = {"current_password": "typo", "new_password": "updated-test-password"}
+            assert (await api.post("change-password", headers=headers[0], json=body)).status_code == 400
+            assert (await api.get("me", headers=headers[0])).status_code == 200
+            await request_code(api)
+            body["current_password"] = credentials["password"]
+            assert (await api.post("change-password", headers=headers[0], json=body)).status_code == 200
+            for header in headers:
+                assert (await api.get("me", headers=header)).status_code == 401
+            await deliver(db, "suppressed")
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_reset_during_sign_in_does_not_leave_a_session(replica, monkeypatch):
+    async def scenario(db):
+        credentials = {"email": "a@example.com", "password": "old-test-password"}
+        await db.users.update_one({"id": "a"}, {"$set": {"hashed_password": server.hash_password(credentials["password"])}})
+        create = server.create_refresh_token
+
+        async def concurrent_reset(uid, family):
+            await server.control_reset_employee_password(
+                uid, server.ControlEmployeePasswordResetIn(new_password="director-replacement"), {})
+            return await create(uid, family)
+
+        monkeypatch.setattr(server, "create_refresh_token", concurrent_reset)
+        async with client(5) as api:
+            assert (await api.post("login", json=credentials)).status_code == 401
+            assert await db.refresh_tokens.count_documents({}) == 0
+    exercise(replica, monkeypatch, scenario)

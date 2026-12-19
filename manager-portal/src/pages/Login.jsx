@@ -109,6 +109,9 @@ export default function Login({ company }) {
               {loading ? 'Signing in…' : 'Sign in'}
             </button>
           </form>
+          <p className="mt-4 text-sm text-gray-500">
+            Forgot your password or lost your authenticator? Ask a director to reset your Manager Portal access in Ds Panel.
+          </p>
 
         </div>
       </div>

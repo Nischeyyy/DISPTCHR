@@ -167,7 +167,14 @@ def test_sendgrid_http_delivery_uses_authenticated_provider_request(monkeypatch)
     assert request["headers"] == {"Authorization": "Bearer test-key"}
     assert request["json"]["personalizations"][0]["to"][0]["email"] == "guard@example.invalid"
     assert request["json"]["from"]["email"] == "verified@example.invalid"
+    assert "tracking_settings" not in request["json"]
     assert options["timeout"] == 15.0
+    assert asyncio.run(notifications.send_email(
+        "guard@example.invalid", "Reset", "<p>Reset</p>", "Reset", disable_tracking=True,
+    ))
+    settings = ProviderClient.requests[-1][1]["json"]["tracking_settings"]
+    assert settings["click_tracking"] == {"enable": False, "enable_text": False}
+    assert settings["open_tracking"] == {"enable": False}
 
 
 def test_twilio_http_delivery_uses_basic_auth_and_form_payload(monkeypatch):

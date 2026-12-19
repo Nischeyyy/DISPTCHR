@@ -12,6 +12,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "@/src/auth/AuthContext";
+import { useRouter } from "expo-router";
 import { api } from "@/src/api/client";
 
 // ── Light-theme palette (auth screens only) ───────────────────────────────────
@@ -26,10 +27,12 @@ const W = {
 };
 
 export default function Login() {
+  const router = useRouter();
   const { login, sessionExpired, clearSessionExpired } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
+  const [requestingCode, setRequestingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
 
@@ -51,14 +54,14 @@ export default function Login() {
       setError("Enter your work email first.");
       return;
     }
-    setLoading(true);
+    setRequestingCode(true);
     try {
       await api('/auth/forgot-password', { method: 'POST', body: { email: email.trim() }, auth: false });
-      setResetMessage("If that address is registered, a password-reset link has been emailed.");
+      setResetMessage("If you have an active guard account, check your work email for a link and code. Only the latest code works.");
     } catch (e: any) {
       setError(e.message);
     } finally {
-      setLoading(false);
+      setRequestingCode(false);
     }
   };
 
@@ -137,9 +140,14 @@ export default function Login() {
                 placeholderTextColor={W.textTertiary}
                 style={styles.input}
               />
-              <Pressable style={styles.forgotWrap} onPress={requestPasswordReset} disabled={loading}>
-                <Text style={styles.forgotText}>Forgot Password?</Text>
-              </Pressable>
+              <View style={styles.resetActions}>
+                <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={() => router.push("/reset-password")} disabled={loading || requestingCode}>
+                  <Text style={styles.forgotText}>Enter reset code</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={requestPasswordReset} disabled={loading || requestingCode}>
+                  <Text style={styles.forgotText}>{requestingCode ? "Requesting…" : "Forgot Password?"}</Text>
+                </Pressable>
+              </View>
             </View>
 
             {error && <Text style={styles.error}>{error}</Text>}
@@ -150,10 +158,10 @@ export default function Login() {
           <Pressable
             testID="login-submit-button"
             onPress={submit}
-            disabled={loading || !email || !password}
+            disabled={loading || requestingCode || !email || !password}
             style={({ pressed }) => [
               styles.signInBtn,
-              (loading || !email || !password) && styles.signInBtnDisabled,
+              (loading || requestingCode || !email || !password) && styles.signInBtnDisabled,
               pressed && styles.signInBtnPressed,
             ]}
           >
@@ -174,6 +182,7 @@ export default function Login() {
 }
 
 const styles = StyleSheet.create({
+  resetActions: { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8 },
   safe: { flex: 1, backgroundColor: W.bg },
   container: { paddingHorizontal: 28, paddingTop: 56, paddingBottom: 48 },
 

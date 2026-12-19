@@ -158,7 +158,7 @@ SOS_OLDEST = Gauge("disptchr_sos_oldest_seconds", "Age of the oldest unacknowled
 NOTIFICATION_WORKER_AGE_SECONDS = Gauge("disptchr_notification_worker_heartbeat_age_seconds", "Seconds since the notification worker heartbeat")
 
 SENSITIVE_USER_FIELDS = (
-    "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit", "schedule_revision",
+    "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit", "schedule_revision", "password_version",
     "direct_deposit_encrypted", "mfa_secret_encrypted", "mfa_recovery_hashes", "mfa_last_step",
 )
 SENSITIVE_USER_PROJECTION = dict.fromkeys(SENSITIVE_USER_FIELDS, False)
@@ -827,7 +827,7 @@ class ForgotPasswordIn(BaseModel):
 
 
 class ResetPasswordIn(BaseModel):
-    token: str
+    token: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=12, max_length=128)
 
 
@@ -1222,6 +1222,15 @@ async def register(request: Request, body: RegisterIn):
     return result
 
 
+async def login_still_current(user):
+    # A director reset or disable can finish while the password / MFA check is
+    # in flight. Check again after session creation, before returning credentials.
+    return await db.users.find_one({
+        "id": user["id"], "role": user["role"], "password_version": user.get("password_version"),
+        "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
+    }, {"_id": 1}) is not None
+
+
 @api.post("/auth/login", response_model=AuthOut)
 @limiter.limit("10/minute")
 async def login(request: Request, response: Response, body: LoginIn):
@@ -1235,6 +1244,9 @@ async def login(request: Request, response: Response, body: LoginIn):
     family_id = str(uuid.uuid4())
     token = create_access_token(user["id"], user["email"], user["role"], session_id=family_id)
     refresh_token = await create_refresh_token(user["id"], family_id)
+    if not await login_still_current(user):
+        await db.refresh_tokens.delete_many({"user_id": user["id"], "family_id": family_id})
+        raise HTTPException(401, "Account access changed. Sign in again.")
     result = {"access_token": token, "refresh_token": refresh_token, "user": safe_user_document(user)}
     result.update(token_type=OAUTH_SCHEME)
     return result
@@ -1259,6 +1271,9 @@ async def manager_login(request: Request, response: Response, body: LoginIn):
         "created_at": now_utc(),
         "expires_at": expires_at,
     })
+    if not await login_still_current(user):
+        await db.manager_sessions.delete_one({"id": session_id})
+        raise HTTPException(401, "Account access changed. Sign in again.")
     token = create_access_token(
         user["id"], user["email"], user["role"],
         expires_minutes=MANAGER_SESSION_HOURS * 60,
@@ -1352,77 +1367,75 @@ async def me(user=Depends(get_current_user)):
 async def change_password(request: Request, body: ChangePasswordIn, user=Depends(get_current_user)):
     full_user = await db.users.find_one({"id": user["id"]})
     if not full_user or not verify_password(body.current_password, full_user["hashed_password"]):
-        raise HTTPException(401, "Current password is incorrect")
-    await db.users.update_one(
-        {"id": user["id"]},
-        {"$set": {"hashed_password": hash_password(body.new_password)}},
-    )
-    # Invalidate any outstanding reset tokens once the password changes.
-    await db.password_resets.delete_many({"user_id": user["id"]})
-    await db.refresh_tokens.delete_many({"user_id": user["id"]})
-    await db.manager_sessions.delete_many({"user_id": user["id"]})
+        raise HTTPException(400, "Current password is incorrect")
+    hashed = await asyncio.to_thread(hash_password, body.new_password)
+    async def change(session):
+        result = await db.users.update_one(
+            {"id": user["id"], "hashed_password": full_user["hashed_password"]},
+            {"$set": {"hashed_password": hashed, "password_version": str(uuid.uuid4())}}, session=session,
+        )
+        if not result.matched_count:
+            raise HTTPException(409, "Password already changed. Sign in again.")
+        await db.password_resets.delete_many({"user_id": user["id"]}, session=session)
+        await db.refresh_tokens.delete_many({"user_id": user["id"]}, session=session)
+        await db.push_devices.delete_many({"user_id": user["id"]}, session=session)
+        await db.manager_sessions.delete_many({"user_id": user["id"]}, session=session)
+    await schedules.run(change)
     return {"status": "password_updated"}
 
 
 @api.post("/auth/forgot-password")
 @limiter.limit("5/minute")
 async def forgot_password(request: Request, body: ForgotPasswordIn):
-    user = await db.users.find_one({"email": body.email.lower()})
-    # Always return a generic response so this endpoint can't be used to
-    # enumerate registered emails.
-    generic = {"status": "if_registered_email_sent"}
-    if not user:
-        return generic
-    raw_token = secrets.token_urlsafe(32)
-    token_digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-    await db.password_resets.update_one(
-        {"user_id": user["id"]},
-        {"$set": {
-            "user_id": user["id"],
-            "token_digest": token_digest,
-            "expires_at": now_utc() + timedelta(minutes=RESET_TOKEN_TTL_MINUTES),
-            "created_at": iso(now_utc()),
-        }},
-        upsert=True,
-    )
-    reset_link = f"disptchr://reset-password?token={raw_token}"
-    html = notif.email_template(
-        f"Reset your {COMPANY['display']} password",
-        [
-            f"Hi {user.get('full_name', 'there')},",
-            "We received a request to reset your password. Click the button below — "
-            "the link expires in 30 minutes.",
-            "If you didn't request this, you can safely ignore this email.",
-        ],
-        cta_text="Reset Password",
-        cta_link=reset_link,
-    )
-    await queue_email(
-        user["email"],
-        f"Reset your {COMPANY['display']} password",
-        html,
-        f"Password reset link (expires in 30 min): {reset_link}",
-        f"password-reset:{user['id']}:{token_digest}",
-    )
-    return generic
+    # The guard app cannot reset a manager's credentials. Queue a reference,
+    # never a usable link. Only the worker generates and sends the one-time code.
+    async def issue(session):
+        user = await db.users.find_one({
+            "email": body.email.lower(), "role": "employee",
+            "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
+        }, ["id", "email", "password_version"], session=session)
+        if not user:
+            return
+        request_id = str(uuid.uuid4())
+        now = now_utc()
+        await db.password_resets.replace_one({"user_id": user["id"]}, {
+            "user_id": user["id"], "request_id": request_id, "email": user["email"],
+            "password_version": user.get("password_version"),
+            "expires_at": now + timedelta(minutes=RESET_TOKEN_TTL_MINUTES), "created_at": iso(now),
+        }, upsert=True, session=session)
+        await enqueue_job(db, "password_reset", {"user_id": user["id"], "request_id": request_id},
+                          f"password-reset:{user['id']}:{request_id}", session=session)
+    await schedules.run(issue)
+    return {"status": "if_registered_email_sent"}
 
 
 @api.post("/auth/reset-password")
 @limiter.limit("5/minute")
 async def reset_password(request: Request, body: ResetPasswordIn):
     token_digest = hashlib.sha256(body.token.encode("utf-8")).hexdigest()
-    match = await db.password_resets.find_one_and_delete({
-        "token_digest": token_digest,
-        "expires_at": {"$gte": now_utc()},
-    })
-    if not match:
-        raise HTTPException(400, "Invalid or expired reset token")
-    await db.users.update_one(
-        {"id": match["user_id"]},
-        {"$set": {"hashed_password": hash_password(body.new_password)}},
-    )
-    await db.refresh_tokens.delete_many({"user_id": match["user_id"]})
-    await db.manager_sessions.delete_many({"user_id": match["user_id"]})
+    async def redeem(session):
+        match = await db.password_resets.find_one_and_delete({
+            "token_digest": token_digest, "expires_at": {"$gt": now_utc()},
+            "request_id": {"$exists": True},
+        }, session=session)
+        if not match:
+            raise HTTPException(400, "Invalid or expired reset code")
+        uid = match["user_id"]
+        hashed = await asyncio.to_thread(hash_password, body.new_password)
+        result = await db.users.update_one({
+            "id": uid, "role": "employee", "email": match["email"],
+            "password_version": match.get("password_version"),
+            "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
+        }, {"$set": {"hashed_password": hashed, "password_version": str(uuid.uuid4())}}, session=session)
+        if not result.matched_count:
+            raise HTTPException(400, "Invalid or expired reset code")
+        await db.refresh_tokens.delete_many({"user_id": uid}, session=session)
+        await db.push_devices.delete_many({"user_id": uid}, session=session)
+        await db.access_audit.insert_one({
+            "id": str(uuid.uuid4()), "action": "employee.password_reset", "employee_id": uid,
+            "occurred_at": iso(now_utc()), "source": "guard-app",
+        }, session=session)
+    await schedules.run(redeem)
     return {"status": "password_reset"}
 
 
@@ -2896,11 +2909,13 @@ async def control_update_employee(
     changed_at = iso(now_utc())
     result = await db.users.update_one(
         {"id": employee_id, "role": "employee"},
-        {"$set": {"access_status": body.status, "access_updated_at": changed_at}},
+        {"$set": {"access_status": body.status, "access_updated_at": changed_at,
+                  **({"password_version": str(uuid.uuid4())} if body.status == "disabled" else {})}},
     )
     if result.matched_count != 1:
         raise HTTPException(404, "Employee account not found")
     if body.status == "disabled":
+        await db.password_resets.delete_many({"user_id": employee_id})
         await db.refresh_tokens.update_many(
             {"user_id": employee_id, "revoked_at": None},
             {"$set": {"revoked_at": changed_at, "revoke_reason": "account_disabled"}},
@@ -2926,7 +2941,8 @@ async def control_reset_employee_password(
     changed_at = iso(now_utc())
     await db.users.update_one(
         {"id": employee_id, "role": "employee"},
-        {"$set": {"hashed_password": hash_password(body.new_password), "access_updated_at": changed_at}},
+        {"$set": {"hashed_password": hash_password(body.new_password), "access_updated_at": changed_at,
+                  "password_version": str(uuid.uuid4())}},
     )
     await db.refresh_tokens.update_many(
         {"user_id": employee_id, "revoked_at": None},
@@ -2947,6 +2963,7 @@ async def control_reset_manager_mfa(manager_id: str, control_actor=Depends(requi
     if not manager:
         raise HTTPException(404, "Manager not found")
     mfa_fields, mfa_setup = _manager_mfa_setup(manager["email"])
+    mfa_fields["password_version"] = str(uuid.uuid4())
     result = await db.users.update_one({"id": manager_id, "role": "admin"}, {"$set": mfa_fields})
     if result.matched_count != 1:
         raise HTTPException(404, "Manager not found")
@@ -2970,7 +2987,8 @@ async def control_reset_manager_password(
         raise HTTPException(404, "Manager not found")
     await db.users.update_one(
         {"id": manager_id, "role": "admin"},
-        {"$set": {"hashed_password": hash_password(body.new_password), "access_updated_at": iso(now_utc())}},
+        {"$set": {"hashed_password": hash_password(body.new_password), "access_updated_at": iso(now_utc()),
+                  "password_version": str(uuid.uuid4())}},
     )
     await db.manager_sessions.delete_many({"user_id": manager_id})
     await db.password_resets.delete_many({"user_id": manager_id})
@@ -2998,6 +3016,8 @@ async def control_update_manager(
         update["full_name"] = update["full_name"].strip()
     if "status" in update:
         update["access_status"] = update.pop("status")
+        if update["access_status"] == "disabled":
+            update["password_version"] = str(uuid.uuid4())
     if "permissions" in update:
         update["manager_permissions"] = normalize_manager_permissions(update.pop("permissions"))
     update["access_updated_at"] = iso(now_utc())
@@ -3509,12 +3529,14 @@ async def admin_update_guard(guard_id: str, body: AdminUpdateGuardIn, admin=Depe
     new_password = update.pop("password", None)
     if new_password:
         update["hashed_password"] = hash_password(new_password)
+        update["password_version"] = str(uuid.uuid4())
     if not update:
         raise HTTPException(400, "No fields to update")
     r = await db.users.update_one({"id": guard_id, "role": "employee"}, {"$set": update})
     if r.matched_count == 0:
         raise HTTPException(404, "Guard not found")
     if new_password:
+        await db.password_resets.delete_many({"user_id": guard_id})
         await db.refresh_tokens.delete_many({"user_id": guard_id})
         await db.access_audit.insert_one({
             "id": str(uuid.uuid4()), "action": "guard.password_reset", "guard_id": guard_id,

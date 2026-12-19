@@ -4,6 +4,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { api } from "@/src/api/client";
+import { useAuth } from "@/src/auth/AuthContext";
 import { success as hapticSuccess } from "@/src/utils/haptics";
 
 // ─── Light palette (matches Profile / Schedule / Settings) ──────────────────
@@ -21,13 +22,14 @@ const C = {
 
 export default function ChangePassword() {
   const router = useRouter();
+  const { logout } = useAuth();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const canSubmit = currentPassword.length > 0 && newPassword.length >= 6 && newPassword === confirmPassword;
+  const canSubmit = currentPassword.length > 0 && newPassword.length >= 12 && newPassword.length <= 128 && newPassword === confirmPassword;
 
   const submit = async () => {
     setError(null);
@@ -41,9 +43,8 @@ export default function ChangePassword() {
         body: { current_password: currentPassword, new_password: newPassword },
       });
       hapticSuccess();
-      Alert.alert("Password updated", "Your password has been changed.", [
-        { text: "OK", onPress: () => router.back() },
-      ]);
+      await logout();
+      Alert.alert("Password updated", "Sign in again with your new password.");
     } catch (e: any) {
       setError(e.message || "Could not update password");
     }
@@ -80,7 +81,7 @@ export default function ChangePassword() {
               value={newPassword}
               onChangeText={setNewPassword}
               secureTextEntry
-              placeholder="At least 12 characters"
+              placeholder="12–128 characters"
               placeholderTextColor={C.textTertiary}
               style={styles.input}
             />

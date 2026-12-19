@@ -53,6 +53,8 @@ async def send_email(
     subject: str,
     body_html: str,
     body_text: Optional[str] = None,
+    *,
+    disable_tracking: bool = False,
 ) -> bool:
     """Send a transactional email via SendGrid. Returns True on success."""
     if not EMAIL_ENABLED:
@@ -69,6 +71,11 @@ async def send_email(
         "subject": subject,
         "content": content,
     }
+    if disable_tracking:
+        payload["tracking_settings"] = {
+            "click_tracking": {"enable": False, "enable_text": False},
+            "open_tracking": {"enable": False},
+        }
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             response = await client.post(

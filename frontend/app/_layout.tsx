@@ -11,6 +11,7 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 
 import { useIconFonts } from "@/src/hooks/use-icon-fonts";
 import { AuthProvider, useAuth } from "@/src/auth/AuthContext";
+import { authRedirect } from "@/src/auth/navigation";
 import { NotificationsProvider } from "@/src/context/NotificationsContext";
 import { theme } from "@/src/theme";
 import { api } from "@/src/api/client";
@@ -48,12 +49,8 @@ function AuthGate() {
 
   useEffect(() => {
     if (loading) return;
-    const inAuthGroup = segments[0] === "(auth)";
-    if (!user && !inAuthGroup) {
-      router.replace("/(auth)/login");
-    } else if (user && inAuthGroup) {
-      router.replace("/(tabs)");
-    }
+    const target = authRedirect(segments[0], Boolean(user));
+    if (target) router.replace(target);
   }, [user, loading, segments, router]);
 
   useEffect(() => {
@@ -98,7 +95,7 @@ function AuthGate() {
   }, [userId]);
 
   const handled = useRef<string | null>(null);
-  const canOpen = !!userId && !loading && segments[0] !== "(auth)";
+  const canOpen = !!userId && !loading && segments[0] !== "(auth)" && segments[0] !== "reset-password";
   useEffect(() => {
     if (!canOpen || Platform.OS === "web") return;
     const open = (response: Notifications.NotificationResponse) => {

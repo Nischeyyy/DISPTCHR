@@ -78,6 +78,10 @@ jobs:
           trap 'docker rm -v "$container" >/dev/null' EXIT
           docker cp "$container:/usr/bin/mongod" "$RUNNER_TEMP/mongod"
           PATH="$RUNNER_TEMP:$PATH" python -m pytest tests/test_schedule_mongo.py -q
+      - name: Exercise guard password recovery and revocation
+        env:
+          DISPTCHR_SCHEDULE_TESTS: "1"
+        run: PATH="$RUNNER_TEMP:$PATH" python -m pytest tests/test_recovery_mongo.py -q
       - name: Run complete API workflow
         env:
           DISPTCHR_CI_RESTORE: "1"

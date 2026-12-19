@@ -1,5 +1,7 @@
 """DISPTCHR durable notification worker with retries and dead-letter state."""
 import asyncio
+import hashlib
+import secrets
 import logging
 import os
 import signal
@@ -185,10 +187,48 @@ async def check_sos_recipient(db, job):
             break
 
 
+async def deliver_reset(db, payload):
+    scope = {"user_id": payload["user_id"], "request_id": payload["request_id"]}
+    pending = await db.password_resets.find_one(scope)
+    if not pending:
+        raise Suppressed()
+    user = await db.users.find_one({
+        "id": scope["user_id"], "role": "employee", "email": pending["email"],
+        "password_version": pending.get("password_version"),
+        "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
+    }, {"email": 1})
+    if not user:
+        raise Suppressed()
+    code = secrets.token_urlsafe(32)
+    updated = await db.password_resets.update_one(
+        {**scope, "expires_at": {"$gt": datetime.now(timezone.utc)}},
+        {"$set": {"token_digest": hashlib.sha256(code.encode()).hexdigest()}},
+    )
+    if not updated.matched_count:
+        raise Suppressed()
+    link = f"disptchr://reset-password?token={code}"
+    subject = f"Reset your {notif.COMPANY['display']} guard password"
+    lines = [
+        "Open the link on your phone or choose Enter reset code on the Guard app sign-in screen and paste this code.",
+        code, "Only the latest code works. It expires 30 minutes after your request.",
+        "If you did not request a reset, ignore this message. Never share your code.",
+    ]
+    if not await notif.send_email(
+        user["email"], subject, notif.email_template(subject, lines, "Reset password", link),
+        "\n\n".join(lines + [link]), disable_tracking=True,
+    ):
+        raise RuntimeError("Reset email delivery failed")
+
+
 async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
     if job.get("phase") == "receipts":
         return await check_receipts(job, push_client, db)
     payload = job["payload"]
+    if job["kind"] == "password_reset":
+        return await deliver_reset(db, payload)
+    if job.get("idempotency_key", "").startswith("password-reset:"):
+        # Legacy outbox records contain pre-rendered links without account binding.
+        raise Suppressed()
     await check_sos_recipient(db, job)
     if job["kind"] == "email":
         if not await notif.send_email(payload["to"], payload["subject"], payload["html"], payload.get("text")):

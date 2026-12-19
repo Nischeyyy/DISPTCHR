@@ -102,6 +102,27 @@ Run `DISPTCHR_SCHEDULE_TESTS=1 python -m pytest tests/test_schedule_mongo.py -q`
 
 ## Notification rollout and recovery
 
+### Guard password recovery
+
+Deploy the worker and API together. The updated worker suppresses old queued
+reset emails and the API rejects links generated before this release. Ask
+affected guards to request a new code. Do not run an old worker against new
+password reset jobs.
+
+For the staging check, use a designated guard mailbox. Request a reset from
+the Guard app, open the message on a signed-out phone and verify the app opens
+the reset form. If the email app blocks custom links, paste the code using
+**Enter reset code** on the sign-in screen. The code expires 30 minutes after
+the request. A new request or delivery retry supersedes the previous code.
+Confirm the previous password and active sessions stop working, the new
+password works and the same code fails on reuse. Verify the audit event
+without copying the email, password or code into the release record.
+
+This flow is for active guards. A director resets manager credentials and
+authenticator enrollment through Ds Panel **Access & Roles**.
+
+### Worker rollout
+
 The API and worker containers default to production. Each worker validates the
 email and SMS settings before connecting to the queue. A successful startup
 does not prove delivery. Use distinct values for the access-token signing key,
