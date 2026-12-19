@@ -16,7 +16,7 @@
     "framer-motion": "^15.0.3",
     "html5-qrcode": "^2.3.8",
     "jspdf": "^4.2.1",
-    "jspdf-autotable": "^5.0.8",
+    "jspdf-autotable": "^5.0.9",
     "lucide-react": "^0.447.0",
     "motion": "^15.0.3",
     "react": "^18.3.1",
