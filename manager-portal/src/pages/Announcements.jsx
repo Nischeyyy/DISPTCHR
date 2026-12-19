@@ -148,10 +148,10 @@ export default function Announcements() {
               <FloatingLabelInput label="Title" value={form.title} onChange={f('title')} required hint="e.g. Holiday schedule update" />
             </div>
             <div>
-              <label className="label">Message</label>
-              <textarea className="input resize-none" rows={4} value={form.body} onChange={f('body')} required placeholder="Write your message here…" />
+              <label className="label" htmlFor="announcement-body">Message</label>
+              <textarea id="announcement-body" className="input resize-none" rows={4} value={form.body} onChange={f('body')} required placeholder="Write your message here…" />
             </div>
-            <div className="space-y-4">
+            <div className="grid gap-4">
               <PlanRadioCards label="Priority" value={form.severity}
                 onChange={severity => setForm(prev => ({ ...prev, severity }))}
                 options={[
@@ -160,8 +160,8 @@ export default function Announcements() {
                   {value: 'critical', name: 'Urgent', description: 'Time-sensitive instructions for guards.'},
                 ]} />
               <div>
-                <label className="label">Target Site (optional)</label>
-                <select className="input" value={form.site_id} onChange={f('site_id')}>
+                <label className="label" htmlFor="announcement-site">Target site (optional)</label>
+                <select id="announcement-site" className="input" value={form.site_id} onChange={f('site_id')}>
                   <option value="">All guards (Global)</option>
                   {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                 </select>

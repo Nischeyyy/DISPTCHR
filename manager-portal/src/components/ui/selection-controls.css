@@ -15,6 +15,11 @@
 [data-selected=true] > .plan-dot { border-color: currentColor; }
 .plan-dot::before { content: ""; border-radius: inherit; width: 12px; height: 12px; background: currentColor; transform: scale(0); }
 [data-selected=true] > .plan-dot::before { transform: scale(1); }
+@media (prefers-reduced-motion: no-preference) {
+  .plan-options > label { transition: border-color .2s, box-shadow .2s; }
+  .plan-dot { transition: border-color .2s; }
+  .plan-dot::before { transition: transform .2s; }
+}
 .dual-range { flex: 1; min-width: 0; font-size: 13px; line-height: 1.4; color: var(--foreground); user-select: none; }
 .range-caption { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
 .range-caption span { font-variant-numeric: tabular-nums; color: var(--muted-foreground); }

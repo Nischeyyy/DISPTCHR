@@ -11,11 +11,11 @@ export interface PlanOption {
   badge?: string;
 }
 
-export function PlanRadioCards({ options, value, onChange, label, className, name }: {
+export function PlanRadioCards({ options, value, onChange, label = "Choose a plan", className, name }: {
   options: PlanOption[];
   value: string;
   onChange: (value: string) => void;
-  label: string;
+  label?: string;
   className?: string;
   name?: string;
 }) {
@@ -24,10 +24,10 @@ export function PlanRadioCards({ options, value, onChange, label, className, nam
     <legend>{label}</legend>
     {options.map((o, index) => <label key={o.value} data-selected={o.value === value}>
       <input type="radio" name={name ?? id} value={o.value} checked={o.value === value}
-        aria-label={o.name} aria-describedby={id + index} onChange={() => onChange(o.value)} />
+        aria-label={o.name} aria-describedby={id + "-" + index} onChange={() => onChange(o.value)} />
       <span aria-hidden className="plan-dot" />
       <span><strong>{o.name}{o.badge && <span className="plan-badge">{o.badge}</span>}</strong>
-        <span id={id + index}>{o.description}</span></span>
+        <span id={id + "-" + index}>{o.description}</span></span>
       {o.price && <b>{o.price}</b>}
     </label>)}
   </fieldset>;
