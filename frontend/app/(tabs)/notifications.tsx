@@ -1,16 +1,19 @@
 import React, { useCallback, useState } from 'react';
 import {
   View, Text, FlatList, Pressable, StyleSheet,
-  ActivityIndicator, RefreshControl,
+  ActivityIndicator, Alert, RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { LoadError, errorMessage } from '@/src/components/LoadError';
+import { formatDateTime } from '@/src/utils/format';
 import {
   AppNotification,
   fetchNotifications,
   markNotificationRead,
   markAllNotificationsRead,
+  notificationTarget,
 } from '@/src/api/notifications';
 import { useNotifications } from '@/src/context/NotificationsContext';
 
@@ -31,6 +34,7 @@ const C = {
 const CATEGORY: Record<string, { icon: string; color: string; label: string }> = {
   sos:          { icon: 'warning',         color: '#EF4444', label: 'SOS' },
   shift:        { icon: 'calendar',        color: '#3B82F6', label: 'Shift' },
+  community:    { icon: 'chatbubbles',     color: '#0F766E', label: 'Community' },
   payroll:      { icon: 'cash-outline',    color: '#10B981', label: 'Payroll' },
   announcement: { icon: 'megaphone',       color: '#F59E0B', label: 'Announcement' },
   swap:         { icon: 'repeat',          color: '#8B5CF6', label: 'Swap' },
@@ -58,10 +62,17 @@ function NotificationCard({
   onRead: (id: string) => void;
 }) {
   const cfg = CATEGORY[item.category] ?? CATEGORY.general;
+  const router = useRouter();
+  const target = notificationTarget(item);
   return (
     <Pressable
       style={[s.card, !item.read && s.cardUnread]}
-      onPress={() => { if (!item.read) onRead(item.id); }}
+      accessibilityRole="button"
+      accessibilityHint={target ? "Opens the related record" : "Marks this notification as read"}
+      onPress={() => {
+        if (!item.read) onRead(item.id);
+        if (target) router.push(target);
+      }}
       android_ripple={{ color: 'rgba(0,0,0,0.08)' }}
     >
       {/* Category icon */}
@@ -75,7 +86,9 @@ function NotificationCard({
           <Text style={s.cardTitle} numberOfLines={1}>{item.title}</Text>
           <Text style={s.cardTime}>{timeAgo(item.created_at)}</Text>
         </View>
-        <Text style={s.cardText} numberOfLines={3}>{item.body}</Text>
+        <Text style={s.cardText} numberOfLines={3}>
+          {item.shift_start ? formatDateTime(item.shift_start) + ' · ' : ''}{item.body}
+        </Text>
         <View style={[s.chip, { backgroundColor: cfg.color + '22' }]}>
           <Text style={[s.chipText, { color: cfg.color }]}>{cfg.label}</Text>
         </View>
@@ -83,6 +96,7 @@ function NotificationCard({
 
       {/* Unread indicator */}
       {!item.read && <View style={s.unreadDot} />}
+      {target && <Ionicons name="chevron-forward" color={C.textSecondary} size={15} />}
     </Pressable>
   );
 }
@@ -92,6 +106,7 @@ export default function NotificationsScreen() {
   const [items, setItems]         = useState<AppNotification[]>([]);
   const [loading, setLoading]     = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const { refresh: refreshBadge } = useNotifications();
 
   const load = useCallback(async (showRefresh = false) => {
@@ -99,7 +114,10 @@ export default function NotificationsScreen() {
     try {
       const data = await fetchNotifications();
       setItems(data);
-    } catch { /* non-fatal */ }
+      setLoadError('');
+    } catch (error) {
+      setLoadError(errorMessage(error, 'Could not load notifications.'));
+    }
     setLoading(false);
     setRefreshing(false);
   }, []);
@@ -108,15 +126,23 @@ export default function NotificationsScreen() {
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
   const markRead = useCallback(async (id: string) => {
-    setItems(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
-    await markNotificationRead(id);
-    refreshBadge();
+    try {
+      await markNotificationRead(id);
+      setItems(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
+      refreshBadge();
+    } catch (error) {
+      Alert.alert('Still unread', errorMessage(error, 'Try again when connected.'));
+    }
   }, [refreshBadge]);
 
   const markAll = useCallback(async () => {
-    setItems(prev => prev.map(n => ({ ...n, read: true })));
-    await markAllNotificationsRead();
-    refreshBadge();
+    try {
+      await markAllNotificationsRead();
+      setItems(prev => prev.map(n => ({ ...n, read: true })));
+      refreshBadge();
+    } catch (error) {
+      Alert.alert('Could not mark all as read', errorMessage(error, 'Try again when connected.'));
+    }
   }, [refreshBadge]);
 
   const unread = items.filter(n => !n.read).length;
@@ -149,7 +175,7 @@ export default function NotificationsScreen() {
         )}
       </View>
 
-      <FlatList
+      {loadError ? <LoadError message={loadError} onRetry={() => load()} /> : <FlatList
         data={items}
         keyExtractor={n => n.id}
         renderItem={({ item }) => <NotificationCard item={item} onRead={markRead} />}
@@ -170,7 +196,7 @@ export default function NotificationsScreen() {
             </Text>
           </View>
         }
-      />
+      />}
     </SafeAreaView>
   );
 }

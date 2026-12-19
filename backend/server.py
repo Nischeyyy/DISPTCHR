@@ -35,12 +35,12 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import DocumentTooLarge
-from scheduling import ScheduleStore, parse_datetime_utc, validate_shift_interval
+from scheduling import ScheduleStore, validate_shift_interval
 from timesheet_import import parse_workbook
 from payroll_records import (
     FINAL, GUARD_FIELDS, check_transition, guard_period, pay_amounts, payroll_window, revision_filter,
 )
-from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period
+from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period, parse_datetime_utc
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
@@ -60,7 +60,7 @@ from production_settings import auth_errors, environment_name
 from worker_status import heartbeat_age
 from object_storage import ObjectStorage
 from malware_scanner import MalwareDetectedError, MalwareScanner, MalwareScannerUnavailableError
-from jobs import enqueue as enqueue_job
+from jobs import backfill_reminders, enqueue as enqueue_job, schedule_reminder
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -916,8 +916,9 @@ async def lifespan(app: FastAPI):
         await schedules.configure(IS_PRODUCTION)
         await ensure_indexes()
         logger.info("Database indexes ensured")
+        await backfill_reminders(db)
     except Exception as exc:
-        logger.critical("Failed to create required DB indexes: %s", exc)
+        logger.critical("Database startup failed (%s)", type(exc).__name__)
         raise
     notif.log_status()
     yield
@@ -1083,6 +1084,7 @@ async def ensure_indexes():
     await db.onboarding.create_index("user_id", unique=True)
     await db.wallet_documents.create_index([("user_id", 1), ("created_at", -1)])
     await db.shifts.create_index("id", unique=True)
+    await db.shifts.create_index([("status", 1), ("start", 1)])
     await db.shifts.create_index(
         [("claimed_from_open", 1), ("user_id", 1)],
         unique=True,
@@ -1541,6 +1543,19 @@ async def get_notifications(user=Depends(get_current_user), limit: int = 60):
     items = await db.notifications.find(
         {"user_id": user["id"]}, {"_id": 0}
     ).sort("created_at", -1).to_list(min(limit, 100))
+    # A published reminder can outlive a transfer, time change or deletion.
+    # Resolve all visible reminders together before returning shift links.
+    ids = [item["shift_id"] for item in items if item.get("shift_start") and item.get("shift_id")]
+    if ids:
+        current = {shift["id"]: parse_datetime_utc(shift["start"]) async for shift in db.shifts.find(
+            {"id": {"$in": ids}, "user_id": user["id"], "status": {"$ne": "cancelled"}},
+            {"id": 1, "start": 1},
+        )}
+        for item in items:
+            if item.get("shift_start") and current.get(item.get("shift_id")) != parse_datetime_utc(item["shift_start"]):
+                item.pop("shift_id", None)
+                item.pop("shift_start")
+                item.update(title="Schedule changed", body="Check your schedule for the latest assignments.")
     return {"notifications": items}
 
 
@@ -3841,6 +3856,7 @@ async def admin_create_shift(body: AdminCreateShiftIn, admin=Depends(require_adm
     async def create(session):
         await schedules.require_available(shift, session)
         await db.shifts.insert_one(dict(shift), session=session)
+        await schedule_reminder(db, shift, session)
 
     await schedules.run(create)
     await notif.save_inapp(db, [body.user_id], "New shift assigned",
@@ -3895,6 +3911,7 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
             return_document=ReturnDocument.AFTER,
         )
         promotion = None
+        await schedule_reminder(db, result, session)
         just_cancelled = cancelled and current.get("status") != "cancelled"
         if just_cancelled:
             promotion = await schedules.release(current.get("claimed_from_open"), current["user_id"], session)
@@ -5114,6 +5131,7 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
                 {"$set": {"user_id": swap["volunteer_id"], "swapped_from": swap["requester_id"],
                           "instructions_acknowledged": False}}, session=session,
             )
+            await schedule_reminder(db, {**current, "user_id": swap["volunteer_id"]}, session)
         await db.shift_swaps.update_one(
             {"id": swap_id, "status": "accepted"},
             {"$set": {
@@ -5414,8 +5432,10 @@ def _serialize_post(p: dict, user_id: str) -> dict:
 
 
 @api.get("/community/posts")
-async def list_community_posts(type: Optional[str] = Query(default=None), user=Depends(get_current_user)):
-    query = {}
+async def list_community_posts(type: Optional[str] = Query(default=None), user=Depends(get_current_user),
+                               post_id: Optional[str] = None):
+    # A reply can point to an older post outside the latest 200 items.
+    query = {"id": post_id, "author_id": user["id"]} if post_id else {}
     if type and type != "all":
         query["type"] = type
     items = await db.community_posts.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
@@ -5477,10 +5497,21 @@ async def add_community_comment(post_id: str, body: CommunityCommentIn, user=Dep
         "body": body.body,
         "created_at": iso(now_utc()),
     }
-    r = await db.community_posts.update_one({"id": post_id}, {"$push": {"comments": comment}})
-    if r.matched_count == 0:
-        raise HTTPException(404, "Post not found")
-    post = await db.community_posts.find_one({"id": post_id}, {"_id": 0})
+    async def save(session):
+        post = await db.community_posts.find_one_and_update(
+            {"id": post_id}, {"$push": {"comments": comment}}, projection={"_id": 0},
+            return_document=ReturnDocument.AFTER, session=session,
+        )
+        if post is None:
+            raise HTTPException(404, "Post not found")
+        author = post.get("author_id")
+        if author and author != user["id"]:
+            await enqueue_job(db, "community_reply", {
+                "recipients": [author], "post_id": post_id, "comment_id": comment["id"],
+            }, "community-reply:" + comment["id"], session=session)
+        return post
+
+    post = await schedules.run(save)
     return _serialize_post(post, user["id"])
 
 

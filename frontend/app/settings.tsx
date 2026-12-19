@@ -49,6 +49,8 @@ export default function Settings() {
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [pushEnabled, setPushEnabled] = useState(true);
+  const [reminders, setReminders] = useState(true);
+  const [replies, setReplies] = useState(true);
   const [locationEnabled, setLocationEnabled] = useState(true);
 
   const load = useCallback(async () => {
@@ -57,6 +59,8 @@ export default function Settings() {
     try {
       const settings = await api("/settings");
       setPushEnabled(settings.push_notifications);
+      setReminders(settings.shift_reminders);
+      setReplies(settings.community_notifications);
       setLocationEnabled(settings.location_sharing);
       if (settings.location_sharing === false) await stopDutyLocationTracking().catch(() => undefined);
     } catch (error) {
@@ -67,7 +71,7 @@ export default function Settings() {
   }, []);
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
-  const updateSetting = async (key: "push_notifications" | "location_sharing", value: boolean) => {
+  const updateSetting = async (key: "push_notifications" | "shift_reminders" | "community_notifications" | "location_sharing", value: boolean) => {
     if (saving) return;
     setSaving(true);
     try {
@@ -76,8 +80,10 @@ export default function Settings() {
         setLocationEnabled(value);
         if (!stopped) Alert.alert("Sharing is off", "The server stopped accepting updates. Turn off location access in device settings to stop the phone’s GPS task.");
       } else {
-        const saved = await api("/settings", { method: "PUT", body: { push_notifications: value } });
+        const saved = await api("/settings", { method: "PUT", body: { [key]: value } });
         setPushEnabled(saved.push_notifications);
+        setReminders(saved.shift_reminders);
+        setReplies(saved.community_notifications);
       }
     } catch (error) {
       Alert.alert("Setting not saved", errorMessage(error, "Unable to save this setting."));
@@ -112,6 +118,14 @@ export default function Settings() {
         <Text style={styles.sectionLabel}>Notifications and privacy</Text>
         <View style={styles.card}>
           <ToggleRow disabled={saving} icon="notifications-outline" label="Push Notifications" value={pushEnabled} onChange={(v) => updateSetting("push_notifications", v)} />
+          <ToggleRow disabled={saving} icon="alarm-outline" label="Shift Reminders" value={reminders} onChange={(v) => updateSetting("shift_reminders", v)} />
+          <ToggleRow disabled={saving} icon="chatbubbles-outline" label="Community Replies" value={replies} onChange={(v) => updateSetting("community_notifications", v)} last />
+        </View>
+        <Text style={styles.note}>
+          Get a reminder an hour before your shift and a notice when someone comments on your post.
+          Turning off push keeps these updates in the app.
+        </Text>
+        <View style={styles.card}>
           <ToggleRow disabled={saving} icon="location-outline" label="Shift Location Tracking" value={locationEnabled} onChange={(v) => updateSetting("location_sharing", v)} last />
         </View>
 

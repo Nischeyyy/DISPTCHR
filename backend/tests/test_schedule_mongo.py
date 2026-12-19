@@ -6,7 +6,7 @@ import shutil
 import socket
 import subprocess
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -16,6 +16,8 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import MongoClient
 from starlette.datastructures import Headers
 
+import job_worker as worker
+import jobs
 import server
 import scheduling
 from scheduling import ScheduleStore
@@ -570,4 +572,115 @@ def test_dashboard_activity_access_and_calendar(replica, monkeypatch):
         assert full["active_entries"][0]["user"]["full_name"] == "a"
         assert [item["id"] for item in full["recent_incidents"]] == ["visible"]
 
+    exercise(replica, monkeypatch, scenario)
+
+
+async def drain_notices(db):
+    while job := await worker.claim_job(db):
+        await worker.process_job(db, job, None)
+    assert not await db.notification_jobs.count_documents({"status": {"$nin": ["completed", "suppressed"]}})
+
+
+def test_reminder_scheduling_rollback_offsets_and_transfers(replica, monkeypatch):
+    async def scenario(db):
+        start = datetime.now(timezone.utc) + timedelta(minutes=30)
+        end = (start + timedelta(hours=2)).isoformat()
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "schedule_reminder", AsyncMock(side_effect=RuntimeError("queue failed")))
+            with pytest.raises(RuntimeError):
+                await assign("a", start.isoformat(), end)
+            assert not await db.shifts.count_documents({})
+
+        shift = await assign("a", start.isoformat(), end)
+        moved = (start + timedelta(minutes=10)).isoformat()
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(user_id="b", start=moved), ADMIN)
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(notes="Updated"), ADMIN)
+        await jobs.backfill_reminders(db)
+        await drain_notices(db)
+        assert await db.notification_jobs.count_documents({"kind": "shift_reminder"}) == 2
+        assert await db.notification_jobs.count_documents({"status": "suppressed"}) == 1
+        assert (await server.get_notifications({"id": "a"}))["notifications"] == []
+        owner = {"id": "b"}
+        notice, = (await server.get_notifications(owner))["notifications"]
+        assert notice["shift_id"] == shift["id"] and notice["shift_start"] == moved
+        assert await server.get_unread_count(owner) == {"count": 1}
+        await server.mark_notification_read(notice["id"], owner)
+        assert await server.get_unread_count(owner) == {"count": 0}
+
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(user_id="c"), ADMIN)
+        changed, = (await server.get_notifications(owner))["notifications"]
+        assert "shift_id" not in changed and "shift_start" not in changed and changed["read"]
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(user_id="a", start=start.isoformat()), ADMIN)
+        await drain_notices(db)
+        assert await server.get_unread_count({"id": "a"}) == {"count": 1}
+        assert await server.get_unread_count({"id": "c"}) == {"count": 0}
+
+        later = start + timedelta(hours=4)
+        await db.shifts.insert_one({"id": "legacy", "user_id": "c", "status": "scheduled",
+                                    "start": later.astimezone(timezone(timedelta(hours=-5))).isoformat()})
+        await asyncio.gather(jobs.backfill_reminders(db), jobs.backfill_reminders(db))
+        assert await db.notification_jobs.count_documents({"status": "queued"}) == 1
+        queued = await db.notification_jobs.find_one({"status": "queued"})
+        assert queued["available_at"] == (later - timedelta(hours=1)).isoformat()
+        assert await worker.claim_job(db) is None
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_reminder_cancellation_deletion_and_live_opt_out(replica, monkeypatch):
+    async def scenario(db):
+        start = datetime.now(timezone.utc) + timedelta(minutes=25)
+        a, b, _ = [await assign(uid, start.isoformat(), (start + timedelta(hours=1)).isoformat())
+                   for uid in "abc"]
+        await server.admin_update_shift(a["id"], server.AdminUpdateShiftIn(status="cancelled"), ADMIN)
+        await server.admin_delete_shift(b["id"], ADMIN)
+        await server.update_settings(server.SettingsIn(shift_reminders=False), {"id": "c"})
+        await drain_notices(db)
+        assert await db.notification_jobs.count_documents({"status": "suppressed"}) == 3
+        assert not await db.notifications.count_documents({})
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_reminder_follows_waitlist_promotion_and_approved_swap(replica, monkeypatch):
+    async def scenario(db):
+        start = datetime.now(timezone.utc) + timedelta(minutes=30)
+        monkeypatch.setattr(scheduling, "claim_time", lambda: datetime.now(timezone.utc))
+        source = await server.admin_create_open_shift(server.AdminCreateOpenShiftIn(
+            start=start.isoformat(), end=(start + timedelta(hours=2)).isoformat(), site_id="site", pay_rate=25), ADMIN)
+        await server.claim_shift(source["id"], {"id": "a"})
+        await server.claim_shift(source["id"], {"id": "b"})
+        await server.cancel_claim(source["id"], {"id": "a"})
+        promoted = await db.shifts.find_one({"user_id": "b"})
+        swap = await server.request_swap(promoted["id"], server.SwapRequestIn(), {"id": "b", "full_name": "B"})
+        await server.volunteer_swap(swap["id"], {"id": "c", "full_name": "C"})
+        await server.admin_swap_decision(swap["id"], server.SwapActionIn(action="approve"), ADMIN)
+        await drain_notices(db)
+        assert await db.notification_jobs.count_documents({"kind": "shift_reminder", "status": "suppressed"}) == 2
+        notice, = await db.notifications.find({}).to_list(10)
+        assert notice["user_id"] == "c" and notice["shift_id"] == promoted["id"]
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_community_reply_author_only_and_live_preferences(replica, monkeypatch):
+    async def scenario(db):
+        owner, other = {"id": "a", "full_name": "A"}, {"id": "b", "full_name": "B"}
+        await db.community_posts.insert_one({"id": "post", "author_id": "a", "comments": []})
+        comment = server.CommunityCommentIn(body="Private contents")
+        await server.add_community_comment("post", comment, owner)
+        assert not await db.notification_jobs.count_documents({})
+        await server.add_community_comment("post", comment, other)
+        assert "Private contents" not in str(await db.notification_jobs.find_one({}))
+        await drain_notices(db)
+        notice, = (await server.get_notifications(owner))["notifications"]
+        assert notice["post_id"] == "post" and "Private contents" not in str(notice)
+        assert (await server.list_community_posts(None, owner, "post"))["posts"][0]["comment_count"] == 2
+        assert (await server.list_community_posts(None, other, "post"))["posts"] == []
+        await server.add_community_comment("post", comment, other)
+        await server.update_settings(server.SettingsIn(community_notifications=False), owner)
+        await drain_notices(db)
+        await server.update_settings(server.SettingsIn(community_notifications=True), owner)
+        await server.add_community_comment("post", comment, other)
+        await db.community_posts.delete_one({"id": "post"})
+        await drain_notices(db)
+        assert await db.notification_jobs.count_documents({"status": "suppressed"}) == 2
+        assert await db.notifications.count_documents({}) == 1
     exercise(replica, monkeypatch, scenario)

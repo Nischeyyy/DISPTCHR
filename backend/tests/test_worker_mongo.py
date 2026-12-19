@@ -121,8 +121,8 @@ def test_reassignment_before_dispatch_never_sends_to_previous_guard(monkeypatch)
         await seed(db, 2)
         original = worker.active_devices
 
-        async def handover(db, recipients):
-            async for page in original(db, recipients):
+        async def handover(db, recipients, preference=None):
+            async for page in original(db, recipients, preference):
                 assert len(page) == 2
                 await db.push_devices.update_one({"_id": "device-0"}, {"$set": {
                     "user_id": "next-guard", "family_id": "new-session", "registration_id": "replacement",
@@ -225,4 +225,49 @@ def test_successful_receipt_completes_job():
         result = await db.notification_jobs.find_one({})
         assert result["status"] == "completed" and result["receipt_ok"] == 1
         assert "tickets" not in result and "payload" not in result
+    run_disposable(scenario)
+
+
+def test_shift_reminder_retries_keep_one_read_item_and_expire_at_start():
+    from jobs import schedule_reminder
+
+    async def scenario(db):
+        await seed(db)
+        await db.notification_jobs.delete_many({})
+        start = datetime.now(timezone.utc) + timedelta(minutes=30)
+        shift = {"id": "shift-123", "user_id": "guard", "status": "scheduled", "start": start.isoformat()}
+        await db.shifts.insert_one(shift)
+        await schedule_reminder(db, shift, None)
+        provider = Provider([{"status": "error"}], [{"status": "ok", "id": "t1"}], {"t1": {"status": "ok"}})
+        await worker.process_job(db, await worker.claim_job(db), provider)
+        assert (await db.notifications.update_one({}, {"$set": {"read": True}})).matched_count == 1
+        await worker.process_job(db, await next_job(db), provider)
+        await worker.process_job(db, await next_job(db), provider)
+        assert (await db.notification_jobs.find_one({}))["status"] == "completed"
+        item, = await db.notifications.find({}).to_list(10)
+        assert item["read"] and item["shift_id"] == shift["id"]
+        for _, messages in provider.calls[:2]:
+            assert messages[0]["expiration"] == int(start.timestamp())
+            assert messages[0]["data"] == {"screen": "notifications"}
+            assert shift["id"] not in str(messages)
+    run_disposable(scenario)
+
+
+def test_reply_with_push_off_is_inbox_only_and_disabled_user_is_skipped():
+    async def scenario(db):
+        await seed(db)
+        await db.notification_jobs.delete_many({})
+        await db.community_posts.insert_one({"id": "post", "author_id": "guard", "comments": [{"id": "c"}]})
+        payload = {"post_id": "post", "comment_id": "c", "recipients": ["guard"]}
+        provider = Provider()
+        await db.users.update_one({}, {"$set": {"preferences.push_notifications": False}})
+        await enqueue(db, "community_reply", payload)
+        await worker.process_job(db, await worker.claim_job(db), provider)
+        assert await db.notifications.count_documents({"user_id": "guard", "post_id": "post"}) == 1
+        await db.users.update_one({}, {"$set": {"preferences.push_notifications": True, "access_status": "disabled"}})
+        await enqueue(db, "community_reply", payload)
+        await worker.process_job(db, await worker.claim_job(db), provider)
+        assert await db.notification_jobs.count_documents({"status": "suppressed"}) == 1
+        assert await db.notifications.count_documents({}) == 1
+        assert not provider.calls
     run_disposable(scenario)

@@ -14,6 +14,8 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument
 
 import notifications as notif
+from jobs import REMINDER_LEAD
+from guard_schedule import parse_datetime_utc
 from worker_status import record_heartbeat as heartbeat
 
 load_dotenv()
@@ -65,7 +67,10 @@ async def checkpoint(db, job, changes):
         raise LostLease()
 
 
-async def active_devices(db, recipients):
+PREFERENCE_BY_KIND = {"shift_reminder": "shift_reminders", "community_reply": "community_notifications"}
+
+
+async def active_devices(db, recipients, preference=None):
     # Evaluate live preferences and revocation at dispatch, even for queued work.
     # Process at most 100 devices in memory before contacting Expo.
     after = ""
@@ -81,6 +86,7 @@ async def active_devices(db, recipients):
             "id": {"$in": [item["user_id"] for item in page]},
             "role": "employee", "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
             "preferences.push_notifications": {"$ne": False},
+            **({f"preferences.{preference}": {"$ne": False}} if preference else {}),
         })
         eligible = [item for item in page if item["user_id"] in allowed]
         if not eligible:
@@ -100,10 +106,20 @@ async def send_push_batches(job, client, db):
     accepted = job.setdefault("tickets", [])
     sent = {entry["device"] for entry in accepted}
     failed = False
-    async for page in active_devices(db, job["payload"]["recipients"]):
+    preference = PREFERENCE_BY_KIND.get(job["kind"])
+    async for page in active_devices(db, job["payload"]["recipients"], preference):
         devices = [item for item in page if item["_id"] not in sent]
         if not devices:
             continue
+        expires = None
+        if preference:
+            # Recheck even on partial retries. An old owner must never receive
+            # an alert about a transferred shift or deleted conversation.
+            notice = await current_notice(db, job)
+            if not notice:
+                return
+            if "shift_start" in notice:
+                expires = int(parse_datetime_utc(notice["shift_start"]).timestamp())
         # The device can change owners during preference and session reads.
         # Verify the registration immediately before submitting this batch.
         current = await db.push_devices.distinct("registration_id", {
@@ -117,6 +133,7 @@ async def send_push_batches(job, client, db):
             "to": item["device_token"], "sound": "default",
             "title": notif.COMPANY["display"], "body": "Open the app to view your update.",
             "data": {"screen": "notifications"},
+            **({"expiration": expires} if expires is not None else {}),
         } for item in devices]
         response = await client.post("/--/api/v2/push/send", json=messages)
         response.raise_for_status()
@@ -232,10 +249,51 @@ async def deliver_reset(db, payload):
         raise RuntimeError("Reset email delivery failed")
 
 
+async def current_notice(db, job):
+    payload = job["payload"]
+    uid, = payload["recipients"]
+    preference = PREFERENCE_BY_KIND[job["kind"]]
+    if not await db.users.find_one({
+        "id": uid, "role": "employee", f"preferences.{preference}": {"$ne": False},
+        "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
+    }, {"_id": 1}):
+        return None
+    if job["kind"] == "shift_reminder":
+        shift = await db.shifts.find_one({
+            "id": payload["shift_id"], "user_id": uid, "status": "scheduled",
+        }, {"start": 1})
+        start = parse_datetime_utc(payload["start"])
+        if not shift or parse_datetime_utc(shift["start"]) != start:
+            return None
+        if not start - REMINDER_LEAD <= datetime.now(timezone.utc) < start:
+            return None
+        return {"title": "Shift reminder", "body": "Open your shift to review the time and location.",
+                "category": "shift", "shift_id": payload["shift_id"], "shift_start": payload["start"]}
+    if not await db.community_posts.find_one({
+        "id": payload["post_id"], "author_id": uid, "comments.id": payload["comment_id"],
+    }, {"_id": 1}):
+        return None
+    return {"title": "New reply", "body": "Someone commented on your community post.",
+            "category": "community", "post_id": payload["post_id"]}
+
+
 async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
     if job.get("phase") == "receipts":
         return await check_receipts(job, push_client, db)
     payload = job["payload"]
+    if job["kind"] in PREFERENCE_BY_KIND:
+        notice = await current_notice(db, job)
+        if not notice:
+            if job.get("tickets"):
+                return  # Collect receipts for devices reached before the change.
+            raise Suppressed()
+        # A retry or lease recovery must not duplicate the inbox item or
+        # turn a previously read item unread again.
+        await db.notifications.update_one({"_id": job["id"]}, {"$setOnInsert": {
+            **notice, "id": job["id"], "user_id": payload["recipients"][0],
+            "created_at": iso(datetime.now(timezone.utc)), "read": False,
+        }}, upsert=True)
+        return await send_push_batches(job, push_client, db)
     if job["kind"] == "password_reset":
         return await deliver_reset(db, payload)
     if job.get("idempotency_key", "").startswith("password-reset:"):

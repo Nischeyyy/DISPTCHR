@@ -4,7 +4,7 @@ import {
   ActivityIndicator, KeyboardAvoidingView, Platform, Alert, Linking,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useFocusEffect } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
 import { api, apiUpload, getProtectedFileUrl } from "@/src/api/client";
@@ -65,13 +65,17 @@ function AvatarCircle({ name, size = 44 }: { name?: string; size?: number }) {
 
 export default function Community() {
   const { user } = useAuth();
+  const router = useRouter();
+  const { postId } = useLocalSearchParams<{ postId?: string }>();
   const [posts, setPosts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState("all");
   const [draft, setDraft] = useState("");
   const [posting, setPosting] = useState(false);
   const [openComments, setOpenComments] = useState<string | null>(null);
-  const [commentDraft, setCommentDraft] = useState("");
+  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
+  const [sendingReply, setSendingReply] = useState<string | null>(null);
+  const loadVersion = useRef(0);
   const [pendingAttachment, setPendingAttachment] = useState<{ url: string; name: string; kind: string; size: number } | null>(null);
   const [attaching, setAttaching] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -85,19 +89,28 @@ export default function Community() {
   const isAdmin = user?.role === "admin";
 
   const load = useCallback(async (f: string) => {
+    const version = ++loadVersion.current;
     setLoadError("");
     try {
-      const q = f === "all" ? "" : `?type=${f}`;
+      const q = postId ? `?post_id=${encodeURIComponent(postId)}` : f === "all" ? "" : `?type=${f}`;
       const d = await api(`/community/posts${q}`);
-      setPosts(d.posts || []);
+      if (version === loadVersion.current) setPosts(d.posts || []);
     } catch (error) {
-      setLoadError(errorMessage(error, "Unable to load community posts."));
+      if (version === loadVersion.current) setLoadError(errorMessage(error, "Unable to load community posts."));
     } finally {
-      setLoading(false);
+      if (version === loadVersion.current) setLoading(false);
     }
-  }, []);
+  }, [postId]);
 
-  useFocusEffect(useCallback(() => { setLoading(true); load(filter); }, [load, filter]));
+  useFocusEffect(useCallback(() => {
+    setLoading(true);
+    if (postId) {
+      setOpenComments(postId);
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
+    }
+    load(filter);
+    return () => { loadVersion.current += 1; };
+  }, [load, filter, postId]));
 
   const pickAttachment = async () => {
     if (attaching) return;
@@ -210,18 +223,22 @@ export default function Community() {
   };
 
   const submitComment = async (id: string) => {
-    const body = commentDraft.trim();
-    if (!body) return;
+    const body = commentDrafts[id]?.trim();
+    if (!body || sendingReply) return;
+    setSendingReply(id);
     try {
       const updated = await api(`/community/posts/${id}/comments`, { method: "POST", body: { body } });
       setPosts((prev) => prev.map((p) => (p.id === id ? updated : p)));
-      setCommentDraft("");
+      setCommentDrafts((prev) => ({ ...prev, [id]: "" }));
     } catch (error) {
       Alert.alert("Comment failed", errorMessage(error, "Unable to publish your comment."));
+    } finally {
+      setSendingReply(null);
     }
   };
 
   const filteredPosts = posts.filter((p) => {
+    if (postId) return p.id === postId;
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
     return (
@@ -250,9 +267,18 @@ export default function Community() {
           <View style={styles.header}>
             <View style={{ flex: 1 }}>
               <Text style={styles.title}>Community</Text>
-              <Text style={styles.subtitle}>Updates & announcements from your team</Text>
+              <Text style={styles.subtitle}>{postId ? "Replies to your post" : "Updates & announcements from your team"}</Text>
             </View>
-            <View style={styles.headerIcons}>
+            {postId ? (
+              <Pressable accessibilityRole="button" hitSlop={10} onPress={() => {
+                setFilter("all");
+                setSearchQuery("");
+                setOpenComments(null);
+                router.setParams({ postId: "" });
+              }}>
+                <Text style={styles.chipText}>All posts</Text>
+              </Pressable>
+            ) : <View style={styles.headerIcons}>
               <Pressable
                 hitSlop={10}
                 style={styles.iconBtn}
@@ -271,10 +297,11 @@ export default function Community() {
               >
                 <Ionicons name="create-outline" size={18} color="#FFFFFF" />
               </Pressable>
-            </View>
+            </View>}
           </View>
 
           <View style={{ paddingHorizontal: 20 }}>
+            {!postId && <>
             {/* Search bar */}
             {searchOpen && (
               <View style={styles.searchBar}>
@@ -374,6 +401,7 @@ export default function Community() {
                 })}
               </View>
             </ScrollView>
+            </>}
 
             {/* Feed */}
             {loading ? (
@@ -381,7 +409,7 @@ export default function Community() {
             ) : loadError ? (
               <LoadError message={loadError} onRetry={() => load(filter)} />
             ) : filteredPosts.length === 0 ? (
-              <Text style={styles.empty}>{searchQuery ? "No posts match your search" : "Nothing here yet"}</Text>
+              <Text style={styles.empty}>{postId ? "This post is no longer available." : searchQuery ? "No posts match your search" : "Nothing here yet"}</Text>
             ) : (
               filteredPosts.map((p) => {
                 const meta = TYPE_META[p.type];
@@ -504,13 +532,14 @@ export default function Community() {
                         <View style={styles.commentInputRow}>
                           <TextInput
                             testID={`comment-input-${p.id}`}
-                            value={commentDraft}
-                            onChangeText={setCommentDraft}
+                            editable={sendingReply !== p.id}
+                            value={commentDrafts[p.id] ?? ""}
+                            onChangeText={(value) => setCommentDrafts((prev) => ({ ...prev, [p.id]: value }))}
                             placeholder="Write a comment..."
                             placeholderTextColor={C.textTertiary}
                             style={styles.commentInput}
                           />
-                          <Pressable testID={`comment-send-${p.id}`} onPress={() => submitComment(p.id)} hitSlop={8} accessibilityLabel="Send comment" accessibilityRole="button">
+                          <Pressable testID={`comment-send-${p.id}`} disabled={!!sendingReply} onPress={() => submitComment(p.id)} hitSlop={8} accessibilityLabel="Send comment" accessibilityRole="button">
                             <Ionicons name="send" size={17} color={C.accent} />
                           </Pressable>
                         </View>

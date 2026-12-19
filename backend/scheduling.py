@@ -7,10 +7,8 @@ from fastapi import HTTPException
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 
-
-def parse_datetime_utc(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+from guard_schedule import parse_datetime_utc
+from jobs import schedule_reminder
 
 
 def validate_shift_interval(start: str, end: str) -> tuple[str, str]:
@@ -144,6 +142,7 @@ class ScheduleStore:
             "claimed_from_open": source["id"], "instructions_acknowledged": False,
         }
         await self.db.shifts.insert_one(shift, session=session)
+        await schedule_reminder(self.db, shift, session)
         await self.db.open_shifts.update_one(
             {"id": source["id"]}, {"$addToSet": {"claimed_by": guard}, "$pull": {"waitlist": guard}},
             session=session,

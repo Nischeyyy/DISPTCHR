@@ -4,11 +4,25 @@ export type AppNotification = {
   id: string;
   title: string;
   body: string;
-  category: 'sos' | 'shift' | 'payroll' | 'announcement' | 'swap' | 'incident' | 'general';
+  category: 'sos' | 'shift' | 'payroll' | 'announcement' | 'swap' | 'incident' | 'general' | 'community';
+  shift_id?: string;
+  shift_start?: string;
+  post_id?: string;
   link?: string;
   read: boolean;
   created_at: string;
 };
+
+// Only route to known app screens, never a URL from a message.
+export function notificationTarget(item: AppNotification) {
+  if (item.category === 'shift' && item.shift_id) {
+    return { pathname: '/shift/[id]', params: { id: item.shift_id } } as const;
+  }
+  if (item.category === 'community' && item.post_id) {
+    return { pathname: '/(tabs)/community', params: { postId: item.post_id } } as const;
+  }
+  return null;
+}
 
 export async function fetchNotifications(limit = 60): Promise<AppNotification[]> {
   const data = await api<{ notifications: AppNotification[] }>(`/notifications?limit=${limit}`);
