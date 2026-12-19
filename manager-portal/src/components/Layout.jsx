@@ -126,6 +126,7 @@ export default function Layout({ initialUser, company, monogram }) {
   const onSosPage = location.pathname.includes('sos');
   const showBanner = canUseSos && sosCount > 0 && !sosBannerDismissed && !onSosPage;
 
+  const stageRef = useRef(null);
   const wordmark = (
     <div className="portal-brand min-w-0">
       <span className="logoMark" aria-hidden>{monogram}</span>
@@ -158,9 +159,9 @@ export default function Layout({ initialUser, company, monogram }) {
 
   return (
     <div className="flex h-dvh overflow-hidden bg-white">
-      <CollapsibleSidebar {...sidebar} className="hidden lg:flex" />
+      <CollapsibleSidebar {...sidebar} stageRef={stageRef} className="hidden lg:flex" />
       {/* Main */}
-      <div className="flex-1 flex flex-col overflow-hidden bg-white">
+      <div ref={stageRef} className="flex-1 flex flex-col overflow-hidden bg-white">
         {logoutFailed && <div role="alert" className="bg-red-50 p-3 text-sm text-red-900">
           Sign-out could not be confirmed. Check your connection and <button className="underline" onClick={logout}>try again</button>.
         </div>}

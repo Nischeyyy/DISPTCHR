@@ -114,38 +114,10 @@
 .portal-login .loginPreviewButton { background: transparent; color: #222; border-color: #ddd; }
 .portal-login .loginPanel [role="alert"] { color: #a40012; font-size: 14px; }
 .portal-product { font-size: 20px; letter-spacing: -.7px; padding-left: 8px; white-space: nowrap; }
-.portal-sidebar nav :is(a,button) { font-size: 14px; line-height: 1.4; font-weight: 500; }
-.portal-sidebar {
-  border-right: 1px solid var(--border);
-  text-align: left;
-}
-.portal-sidebar ul, .portal-sidebar p { margin-block-start: 0; }
-.portal-sidebar ul { list-style: none; padding: 0; margin: 0; }
-.portal-sidebar button, .portal-menu-trigger {
-  border: 0; cursor: pointer; font-family: inherit;
-}
-.portal-sidebar button:not([aria-current],.bg-red-50):not(:hover) { background: transparent; }
-.portal-sidebar [aria-current="page"] { background-color: #e9edf2; color: #121417; font-weight: 600; }
-.portal-sidebar :is(a,button):focus-visible, .portal-menu-trigger:focus-visible {
-  outline: 2px solid currentColor; outline-offset: -3px;
-}
-.portal-sidebar[data-collapsed="true"] > div:first-child { gap: 0; justify-content: center; }
-.portal-sidebar[data-collapsed="true"] nav p { height: 1rem; overflow: hidden; }
-.portal-sidebar[data-collapsed="true"] .portal-user { display: none; }
-.portal-sidebar[data-collapsed="true"] .portal-signout { justify-content: center; }
-.portal-sidebar > div:last-child { border-top: 1px solid var(--border); }
-.portal-signout { display: flex; align-items: center; gap: 12px; padding: 10px; width: 100%; border-radius: 8px; background: transparent; color: var(--muted-foreground); font-size: 14px; }
-.portal-signout:hover { color: var(--foreground); background: var(--muted-surface); }
-.portal-menu-trigger { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; background: transparent; color: inherit; }
-.portal-drawer { position: fixed; inset: 0; padding: 0; margin: 0; width: 100%; height: 100dvh; max-width: none; max-height: none; background: transparent; border: 0; }
-.portal-drawer::backdrop { background: #0007; }
 @media (max-width: 640px) {
   .portal-login .loginForm input { font-size: 16px; }
   .portal-login .loginPanel { padding: 26px 20px; }
   .portal-home { padding: 24px 16px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .portal-sidebar * { transition: none !important; }
 }
 
 .workspace-names {

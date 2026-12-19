@@ -1,0 +1,37 @@
+.portal-sidebar nav :is(a,button) { font-size: 14px; line-height: 1.4; font-weight: 500; }
+.portal-sidebar { position: relative; z-index: 1; text-align: left; }
+.portal-rail { overflow: clip; border-right: 1px solid var(--border); }
+.portal-rail > div:first-child [data-pinned] { pointer-events: none; }
+.portal-rail nav { overflow-x: hidden; }
+.portal-nav-footer { border-top: 1px solid var(--border); }
+.portal-nav-label, .portal-rail .portal-user {
+  transition: opacity 110ms ease-out 45ms;
+}
+.portal-sidebar[data-collapsed="true"] .portal-rail { transform: translateX(calc(68px - 16rem)); }
+.portal-sidebar[data-collapsed="true"] [data-pinned] { transform: translateX(calc(16rem - 68px)); }
+.portal-sidebar[data-collapsed="true"] :is(.portal-nav-label,.portal-user) {
+  opacity: 0; transition-delay: 0ms; pointer-events: none;
+}
+.portal-sidebar[data-collapsed="true"] :is(nav li,.portal-signout) { width: 43px; }
+.portal-sidebar[data-collapsed="true"] nav li .portal-nav-label { flex: none; width: calc(16rem - 79px); }
+.portal-sidebar[data-collapsed="true"] .portal-nav-footer div.portal-user { position: absolute; }
+.portal-sidebar .portal-signout svg { flex: none; }
+.portal-sidebar .portal-signout span { white-space: nowrap; }
+.portal-sidebar ul, .portal-sidebar p { margin-block-start: 0; }
+.portal-sidebar ul { list-style: none; padding: 0; margin: 0; }
+.portal-sidebar button, .portal-menu-trigger {
+  border: 0; cursor: pointer; font-family: inherit;
+}
+.portal-sidebar button:not([aria-current],.bg-red-50):not(:hover) { background: transparent; }
+.portal-sidebar [aria-current="page"] { background-color: #e9edf2; color: #121417; font-weight: 600; }
+.portal-sidebar :is(a,button):focus-visible, .portal-menu-trigger:focus-visible {
+  outline: 2px solid currentColor; outline-offset: -3px;
+}
+.portal-signout { display: flex; align-items: center; gap: 12px; padding: 10px 12px; width: 100%; border-radius: 8px; background: transparent; color: var(--muted-foreground); font-size: 14px; }
+.portal-signout:hover { color: var(--foreground); background: var(--muted-surface); }
+.portal-menu-trigger { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; background: transparent; color: inherit; }
+.portal-drawer { position: fixed; inset: 0; padding: 0; margin: 0; width: 100%; height: 100dvh; max-width: none; max-height: none; background: transparent; border: 0; }
+.portal-drawer::backdrop { background: #0007; }
+@media (prefers-reduced-motion: reduce) {
+  .portal-sidebar * { transition: none !important; }
+}
