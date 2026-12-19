@@ -192,6 +192,22 @@ def bootstrap_disposable_environment(session):
     assert any(item["id"] == second_guard["id"] for item in expect(
         session.get(f"{BASE_URL}/api/control/employees"), 200
     )["employees"])
+    detail_url = f"{BASE_URL}/api/control/employees/{second_guard['id']}"
+    expect(httpx.get(detail_url), 401)
+    assert expect(session.get(detail_url), 200) == second_guard
+    expect(session.get(f"{BASE_URL}/api/control/employees/{manager['id']}"), 404)
+    directory = f"{BASE_URL}/api/control/employees/directory"
+    expect(httpx.post(directory, json={}), 401)
+    expect(session.post(directory, json={"size": 101}), 422)
+    first, last = [
+        expect(session.post(directory, json={"query": "e2e-guard-", "page": n, "size": 1}), 200)
+        for n in (1, 2)
+    ]
+    assert first["has_more"] and not last["has_more"]
+    assert {first["employees"][0]["id"], last["employees"][0]["id"]} == {guard["id"], second_guard["id"]}
+    assert expect(session.post(directory, json={"query": ".*"}), 200)["employees"] == []
+    assert expect(session.post(directory, json={"query": "E2E-LIC-002"}), 200)["employees"] == [second_guard]
+    assert expect(session.post(directory, json={"query": ADMIN_EMAIL}), 200)["employees"] == []
     expect(session.patch(
         f"{BASE_URL}/api/control/employees/{second_guard['id']}",
         json={"status": "disabled"},

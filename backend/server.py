@@ -1043,6 +1043,7 @@ async def health():
 async def ensure_indexes():
     await db.users.create_index("email", unique=True)
     await db.users.create_index("id", unique=True)
+    await db.users.create_index([("role", 1), ("full_name", 1), ("id", 1)])
     await db.shifts.create_index("id", unique=True)
     await db.shifts.create_index(
         [("claimed_from_open", 1), ("user_id", 1)],
@@ -2853,6 +2854,39 @@ async def control_list_employees(_control_actor=Depends(require_control_panel)):
         {"role": "employee"}, SENSITIVE_USER_PROJECTION
     ).sort("full_name", 1).to_list(2000)
     return {"employees": [employee_access_view(employee) for employee in employees]}
+
+
+class GuardDirectoryRequest(BaseModel):
+    query: str = Field(default="", max_length=120)
+    page: int = Field(default=1, ge=1, le=1_000_000, strict=True)
+    size: int = Field(default=50, ge=1, le=100, strict=True)
+
+
+@api.post("/control/employees/directory")
+async def control_employee_directory(body: GuardDirectoryRequest, _control_actor=Depends(require_control_panel)):
+    # Keep searches in the signed body and out of URLs. Never return manager accounts.
+    criteria = {"role": "employee"}
+    query = body.query.strip()
+    if query:
+        criteria["$or"] = [
+            {field: {"$regex": re.escape(query), "$options": "i"}}
+            for field in ("full_name", "employee_number", "email", "licence_number")
+        ]
+    cursor = db.users.find(criteria, SENSITIVE_USER_PROJECTION).sort([("full_name", 1), ("id", 1)])
+    rows = await cursor.skip((body.page - 1) * body.size).to_list(body.size + 1)
+    return {
+        "employees": [employee_access_view(row) for row in rows[:body.size]],
+        "page": body.page,
+        "has_more": len(rows) > body.size,
+    }
+
+
+@api.get("/control/employees/{employee_id}")
+async def control_employee_detail(employee_id: uuid.UUID, _control_actor=Depends(require_control_panel)):
+    row = await db.users.find_one({"role": "employee", "id": str(employee_id)}, SENSITIVE_USER_PROJECTION)
+    if not row:
+        raise HTTPException(404, "Employee account not found")
+    return employee_access_view(row)
 
 
 @api.post("/control/employees", status_code=201)

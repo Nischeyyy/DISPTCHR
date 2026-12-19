@@ -1,13 +1,13 @@
 # Production readiness report
 
-**Assessment date** 2026-12-18
+**Assessment date** 2026-12-19
 **Scope:** `Nischeyyy/DISPTCHR` workforce API, Manager Portal, guard application, and the integrated `Nischeyyy/disptchr-panel` directors' website.
 
 ## Release decision
 
 **Production remains on hold.** The code checks below cover disposable test systems. Live credentials, provider delivery, backup recovery, device signing and a deployed staging environment still need verification.
 
-No fake business records, demo accounts, default passwords, or development authentication bypasses are permitted in production. The local workforce database is intentionally empty. The locally imported Master Timesheet is held only in the ignored Panel development database; its source workbook is not part of the current Git tree.
+Production must exclude preview accounts, synthetic records, default passwords and development authentication bypasses. The local workforce preview contains isolated test accounts. Ds Panel uses managed PostgreSQL. Its connection failed during the latest local check, so the contents of that database remain unverified. The source workbook is absent from the current Git tree.
 
 ## Verified application gates
 
@@ -21,9 +21,9 @@ No fake business records, demo accounts, default passwords, or development authe
 | Ds Panel database | Green | Schema 26 repairs double-encoded JSON fields. Five business workflows passed on PostgreSQL 17. Production verifies the database certificate and hostname. |
 | Ds Panel | Green | [GitHub checks](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50044612994) include PostgreSQL 17 backup and restore, migration of 19 synthetic documents to encrypted storage, repeat migration, scanner rejection, private file access, TypeScript, production build, container build and liveness. |
 | Cross-application access | Green | The [paired API job](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50045132276) runs the panel client against a pinned workforce backend. It verifies manager and guard creation, assigned sites, scheduling, shift retrieval and immediate access revocation. |
-| Guard application | Green | Fourteen assignment, tracking, payroll, session and retry tests, lint and TypeScript passed. Device verification remains open. |
+| Guard application | Green | Assignment, tracking, payroll, session, password recovery and retry tests, lint and TypeScript passed. Device verification remains open. |
 | Native bundles | Green | production-style Expo exports completed for iOS and Android |
-| Integrated local runtime | Green | API, gateway, Manager Portal, Disptchr Panel, control connection, MongoDB, and notification worker health verified |
+| Integrated local runtime | Blocked | The workforce preview and API are running. The Ds Panel sign-in form loads, but managed PostgreSQL readiness failed. Run `npm run verify:local` in the combined workspace after restoring access. |
 
 ## Completed full-stack capabilities
 
@@ -167,7 +167,7 @@ These items cannot truthfully be marked green from source code or a local machin
 2. Provision managed MongoDB, PostgreSQL, Redis, private S3-compatible storage, ClamAV, backups, point-in-time recovery, monitoring, log retention and alert escalation. Back up the panel database before applying schema 26. Verify recovery in an isolated environment.
 3. **Delivery providers and dispatch line:** configure verified SendGrid, Twilio, Expo Push, and Sentry accounts, provide the real company `DISPATCH_PHONE`, and prove real email, SMS, push, call-link, and error delivery in staging.
 4. **Initial identity:** provision the first real director account and enroll its MFA. No default director exists.
-5. **Business data:** approve and import real manager, guard, site, rate, invoice, and operational data. The workforce development database contains no invented records.
+5. **Business data** — Approve and import real manager, guard, site, rate, invoice and operational data. Keep preview records out of the import.
 6. **Native ownership:** bind the Expo project, add company-owned Apple and Google signing credentials, validate on physical devices, complete privacy declarations, and submit through company store accounts.
 7. **Network edge:** configure production DNS, TLS, CDN/WAF, exact HTTPS origins, uptime probes, and the public API hostname.
 8. **Operational validation:** run the automated API workflow against the deployed staging environment, plus concurrency/load tests, penetration testing, accessibility review, physical-device checks, notification delivery tests, and a documented disaster-restore exercise.
