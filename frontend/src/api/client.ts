@@ -151,14 +151,21 @@ export async function apiUpload<T = any>(
   path: string,
   file: { uri: string; name?: string; type?: string }
 ): Promise<T> {
-  const form = new FormData();
-  form.append('file', {
-    uri: file.uri,
-    name: file.name || 'upload.jpg',
-    type: file.type || 'image/jpeg',
-  } as any);
-
   const expected = generation;
+  const form = new FormData();
+  const name = file.name || 'upload.jpg';
+  if (Platform.OS === 'web') {
+    // Browser FormData would serialize a native picker object as "[object Object]".
+    if (!/^(blob:|data:)/i.test(file.uri)) throw new Error('Choose a file from this device.');
+    const asset = await fetch(file.uri);
+    if (!asset.ok) throw new Error('Could not read the selected file.');
+    const blob = await asset.blob();
+    requireCurrent(expected);
+    form.append('file', blob, name);
+  } else {
+    form.append('file', { uri: file.uri, name, type: file.type || 'image/jpeg' } as any);
+  }
+
   const send = async () => {
     const token = await getToken();
     requireCurrent(expected);

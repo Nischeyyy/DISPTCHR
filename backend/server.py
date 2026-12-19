@@ -26,6 +26,8 @@ import bcrypt
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, Query, Request, Response, UploadFile, File
 from starlette.datastructures import UploadFile as MultipartFile
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
@@ -159,6 +161,7 @@ NOTIFICATION_WORKER_AGE_SECONDS = Gauge("disptchr_notification_worker_heartbeat_
 
 SENSITIVE_USER_FIELDS = (
     "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit", "schedule_revision", "password_version",
+    "sin_last4", "direct_deposit_last4", "onboarding_revision",
     "direct_deposit_encrypted", "mfa_secret_encrypted", "mfa_recovery_hashes", "mfa_last_step",
 )
 SENSITIVE_USER_PROJECTION = dict.fromkeys(SENSITIVE_USER_FIELDS, False)
@@ -844,7 +847,11 @@ class ManagerPayrollPreferencesIn(BaseModel):
     timesheet_columns: Optional[dict[str, bool]] = None
 
 
-class OnboardingDocIn(BaseModel):
+class OnboardingInput(BaseModel):
+    model_config = {"str_strip_whitespace": True, "str_min_length": 1, "extra": "forbid"}
+
+
+class OnboardingDocIn(OnboardingInput):
     type: str = Field(max_length=50)
     name: str = Field(max_length=200)
     number: str = Field(max_length=100)
@@ -852,24 +859,24 @@ class OnboardingDocIn(BaseModel):
     attachment_url: Optional[str] = Field(default=None, max_length=500)
 
 
-class OnboardingSINIn(BaseModel):
+class OnboardingSINIn(OnboardingInput):
     sin: str = Field(min_length=9, max_length=11)
 
 
-class OnboardingDirectDepositIn(BaseModel):
+class OnboardingDirectDepositIn(OnboardingInput):
     institution: str = Field(max_length=10)
     transit: str = Field(max_length=10)
     account: str = Field(max_length=20)
 
 
-class OnboardingEmergencyContactIn(BaseModel):
+class OnboardingEmergencyContactIn(OnboardingInput):
     name: str = Field(max_length=200)
     phone: str = Field(max_length=50)
     relation: str = Field(max_length=50)
 
 
-class OnboardingAgreementsIn(BaseModel):
-    signed: bool
+class OnboardingAgreementsIn(OnboardingInput):
+    signed: bool = Field(strict=True)
 
 
 # ============================================================
@@ -1044,6 +1051,8 @@ async def ensure_indexes():
     await db.users.create_index("email", unique=True)
     await db.users.create_index("id", unique=True)
     await db.users.create_index([("role", 1), ("full_name", 1), ("id", 1)])
+    await db.onboarding.create_index("user_id", unique=True)
+    await db.wallet_documents.create_index([("user_id", 1), ("created_at", -1)])
     await db.shifts.create_index("id", unique=True)
     await db.shifts.create_index(
         [("claimed_from_open", 1), ("user_id", 1)],
@@ -2425,120 +2434,124 @@ ONBOARDING_STEPS = [
 ]
 
 
-async def _onboarding_status(user: dict) -> dict:
-    ob = await db.onboarding.find_one({"user_id": user["id"]}, {"_id": 0})
-    if not ob:
-        ob = {"user_id": user["id"]}
-    # Emergency contact can also be satisfied by the user profile field.
-    if not ob.get("emergency_contact_added") and user.get("emergency_contact"):
-        ob["emergency_contact_added"] = True
-    status = {step: bool(ob.get(step)) for step in ONBOARDING_STEPS}
-    completed = sum(1 for v in status.values() if v)
-    total = len(ONBOARDING_STEPS)
-    return {"status": status, "completed": completed, "total": total, "percent": int(completed / total * 100)}
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    # The default error includes rejected input, which can be a payroll identifier.
+    if request.url.path.startswith("/api/onboarding/"):
+        return JSONResponse(status_code=422, content={"detail": "Check the required onboarding fields."})
+    return await request_validation_exception_handler(request, exc)
+
+
+async def onboarding_guard(user=Depends(get_current_user)):
+    if user.get("role") != "employee":
+        raise HTTPException(403, "A guard account is required")
+    return user
+
+
+def onboarding_progress(user: dict, record: Optional[dict]) -> dict:
+    status = {step: bool((record or {}).get(step)) for step in ONBOARDING_STEPS}
+    if user.get("emergency_contact"):
+        status["emergency_contact_added"] = True
+    completed = sum(status.values())
+    total = len(status)
+    return {"status": status, "completed": completed, "total": total, "percent": completed * 100 // total}
+
+
+async def save_onboarding_step(user, step, *, fields=None, unset=None, document=None):
+    """Save a step and its account projection together, including out-of-order finishes."""
+    async def save(session):
+        # Competing devices must take a fresh snapshot before computing the final step.
+        guard = await db.users.find_one_and_update(
+            {"id": user["id"], "role": "employee", "access_status": {"$in": ["active", None]}},
+            {"$inc": {"onboarding_revision": 1}},
+            projection={"_id": 0, "id": 1, "emergency_contact": 1, "onboarding_complete": 1},
+            return_document=ReturnDocument.AFTER, session=session,
+        )
+        if guard is None:
+            raise HTTPException(403, "Guard access is unavailable")
+        query = {"user_id": user["id"]}
+        record = await db.onboarding.find_one(query, session=session)
+        progress = onboarding_progress(guard, record)
+        if progress["status"][step]:
+            # A retry after a lost response must not duplicate a document or overwrite payroll data.
+            return progress
+
+        if document:
+            await db.wallet_documents.insert_one(dict(document), session=session)
+        update = {"$set": dict(fields or {})}
+        if unset:
+            update["$unset"] = {unset: ""}
+        progress["status"][step] = True
+        progress = onboarding_progress(guard, progress["status"])
+        if progress["completed"] == progress["total"]:
+            update["$set"]["onboarding_complete"] = True
+        if update["$set"]:
+            await db.users.update_one({"id": user["id"]}, update, session=session)
+        now = iso(now_utc())
+        await db.onboarding.update_one(
+            query, {"$set": {step: True, "updated_at": now, f"submitted_at.{step}": now}},
+            upsert=True, session=session,
+        )
+        return progress
+
+    return await schedules.run(save)
 
 
 @api.get("/onboarding/status")
-async def onboarding_status(user=Depends(get_current_user)):
-    return await _onboarding_status(user)
+async def onboarding_status(user=Depends(onboarding_guard)):
+    return onboarding_progress(user, await db.onboarding.find_one({"user_id": user["id"]}))
 
 
 @api.post("/onboarding/documents", status_code=201)
-async def onboarding_documents(body: OnboardingDocIn, user=Depends(get_current_user)):
+async def onboarding_documents(body: OnboardingDocIn, user=Depends(onboarding_guard)):
+    try:
+        if date.fromisoformat(body.expiry).isoformat() != body.expiry:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, "Expiry must be a valid date in YYYY-MM-DD format")
     attachment_url = body.attachment_url
     if attachment_url:
         attachment = await _validate_post_attachments([{"url": attachment_url}], user["id"])
         attachment_url = attachment[0]["url"]
     doc = {
-        "id": str(uuid.uuid4()),
-        "user_id": user["id"],
-        "type": body.type,
-        "name": body.name,
-        "number": body.number,
-        "expiry": body.expiry,
-        "status": _compliance_status(body.expiry),
-        "attachment_url": attachment_url,
-        "created_at": iso(now_utc()),
+        "id": str(uuid.uuid4()), "user_id": user["id"], "type": body.type, "name": body.name,
+        "number": body.number, "expiry": body.expiry, "status": _compliance_status(body.expiry),
+        "attachment_url": attachment_url, "created_at": iso(now_utc()),
     }
-    await db.wallet_documents.insert_one(doc)
-    await db.onboarding.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"documents_uploaded": True, "updated_at": iso(now_utc())}},
-        upsert=True,
-    )
-    return await _onboarding_status(user)
+    return await save_onboarding_step(user, "documents_uploaded", document=doc)
 
 
 @api.post("/onboarding/sin", status_code=201)
-async def onboarding_sin(body: OnboardingSINIn, user=Depends(get_current_user)):
-    normalized = re.sub(r"\D", "", body.sin)
-    if len(normalized) != 9:
+async def onboarding_sin(body: OnboardingSINIn, user=Depends(onboarding_guard)):
+    normalized = re.sub(r"[ -]", "", body.sin)
+    if not re.fullmatch(r"[0-9]{9}", normalized):
         raise HTTPException(400, "SIN must contain exactly 9 digits")
-    await db.users.update_one(
-        {"id": user["id"]},
-        {
-            "$set": {
-                "sin_encrypted": encrypt_private_value(normalized),
-                "sin_last4": normalized[-4:],
-            },
-            "$unset": {"sin": ""},
-        },
-    )
-    await db.onboarding.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"sin_submitted": True, "updated_at": iso(now_utc())}},
-        upsert=True,
-    )
-    return await _onboarding_status(user)
+    return await save_onboarding_step(user, "sin_submitted", fields={
+        "sin_encrypted": encrypt_private_value(normalized), "sin_last4": normalized[-4:],
+    }, unset="sin")
 
 
 @api.post("/onboarding/direct-deposit", status_code=201)
-async def onboarding_direct_deposit(body: OnboardingDirectDepositIn, user=Depends(get_current_user)):
-    bank_record = body.model_dump()
-    await db.users.update_one(
-        {"id": user["id"]},
-        {
-            "$set": {
-                "direct_deposit_encrypted": encrypt_private_value(json.dumps(bank_record, separators=(",", ":"))),
-                "direct_deposit_last4": body.account[-4:],
-            },
-            "$unset": {"direct_deposit": ""},
-        },
-    )
-    await db.onboarding.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"direct_deposit_submitted": True, "updated_at": iso(now_utc())}},
-        upsert=True,
-    )
-    return await _onboarding_status(user)
+async def onboarding_direct_deposit(body: OnboardingDirectDepositIn, user=Depends(onboarding_guard)):
+    if not (re.fullmatch(r"[0-9]{3}", body.institution) and re.fullmatch(r"[0-9]{5}", body.transit)
+            and re.fullmatch(r"[0-9]{1,20}", body.account)):
+        raise HTTPException(422, "Enter a 3-digit institution, 5-digit transit and numeric account number.")
+    return await save_onboarding_step(user, "direct_deposit_submitted", fields={
+        "direct_deposit_encrypted": encrypt_private_value(json.dumps(body.model_dump(), separators=(",", ":"))),
+        "direct_deposit_last4": body.account[-4:],
+    }, unset="direct_deposit")
 
 
 @api.post("/onboarding/emergency-contact", status_code=201)
-async def onboarding_emergency_contact(body: OnboardingEmergencyContactIn, user=Depends(get_current_user)):
-    contact = {"name": body.name, "phone": body.phone, "relation": body.relation}
-    await db.users.update_one({"id": user["id"]}, {"$set": {"emergency_contact": contact}})
-    await db.onboarding.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"emergency_contact_added": True, "updated_at": iso(now_utc())}},
-        upsert=True,
-    )
-    return await _onboarding_status(user)
+async def onboarding_emergency_contact(body: OnboardingEmergencyContactIn, user=Depends(onboarding_guard)):
+    return await save_onboarding_step(user, "emergency_contact_added", fields={"emergency_contact": body.model_dump()})
 
 
 @api.post("/onboarding/agreements", status_code=201)
-async def onboarding_agreements(body: OnboardingAgreementsIn, user=Depends(get_current_user)):
+async def onboarding_agreements(body: OnboardingAgreementsIn, user=Depends(onboarding_guard)):
     if not body.signed:
         raise HTTPException(400, "Agreements must be signed")
-    await db.onboarding.update_one(
-        {"user_id": user["id"]},
-        {"$set": {"agreements_signed": True, "updated_at": iso(now_utc())}},
-        upsert=True,
-    )
-    # If all steps are complete, flip the master flag.
-    status = await _onboarding_status(user)
-    if status["percent"] == 100:
-        await db.users.update_one({"id": user["id"]}, {"$set": {"onboarding_complete": True}})
-    return status
+    return await save_onboarding_step(user, "agreements_signed")
 
 
 # ============================================================
@@ -3294,7 +3307,8 @@ class AdminUpdateGuardIn(BaseModel):
     licence_expiry: Optional[str] = None
     certifications: Optional[List[str]] = None
     employment_status: Optional[str] = None
-    onboarding_complete: Optional[bool] = None
+    # Onboarding completion is derived exclusively from guard submissions.
+    model_config = {"extra": "forbid"}
 
 
 class AdminCreateSiteIn(BaseModel):
@@ -3545,8 +3559,13 @@ async def admin_get_guard(guard_id: str, admin=Depends(require_admin)):
         {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     ).sort("clock_in", -1).to_list(10)
     equipment = await db.equipment.find({"user_id": guard_id}, {"_id": 0}).to_list(20)
-    documents = await db.wallet_documents.find({"user_id": guard_id}, {"_id": 0}).sort("uploaded_at", -1).to_list(50)
+    documents = await db.wallet_documents.find({"user_id": guard_id}, {"_id": 0}).sort("created_at", -1).to_list(50)
     onboarding = await db.onboarding.find_one({"user_id": guard_id}, {"_id": 0})
+    if onboarding or guard.get("emergency_contact"):
+        onboarding = {**onboarding_progress(guard, onboarding)["status"],
+                      "submitted_at": {step: (onboarding or {}).get("submitted_at", {}).get(step)
+                                       for step in ONBOARDING_STEPS},
+                      "updated_at": (onboarding or {}).get("updated_at")}
     return {
         "guard": guard,
         "recent_shifts": recent_shifts,

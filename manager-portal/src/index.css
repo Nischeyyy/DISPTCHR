@@ -1,6 +1,13 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss" source(none);
+@import "./components/ui/portal-theme.css";
+@source "./";
+@source "../index.html";
+
+@utility flex-shrink-0 { flex-shrink: 0; }
+@layer base {
+  *, ::before, ::after { border-color: var(--color-gray-200); }
+  button:not(:disabled) { cursor: pointer; }
+}
 
 @layer base {
   body {
@@ -25,7 +32,7 @@
     @apply bg-white border border-gray-200 rounded-xl p-5 shadow-sm;
   }
   .input {
-    @apply w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent transition;
+    @apply w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent transition;
   }
   .label {
     @apply block text-sm font-medium text-gray-600 mb-1;

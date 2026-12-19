@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { lazy, Suspense, useEffect, useState, useCallback } from 'react';
 import { api } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import PageHeader from '../components/PageHeader.jsx';
@@ -6,7 +6,7 @@ import Modal from '../components/Modal.jsx';
 import Badge from '../components/Badge.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
-import { Users, Plus, Search, Edit2, Eye, FileText, CheckCircle, Clock, AlertCircle, ExternalLink, ShieldCheck } from 'lucide-react';
+import { Users, Plus, Search, Edit2, Eye, FileText, CheckCircle, Clock, AlertCircle, ExternalLink } from 'lucide-react';
 import { format } from 'date-fns';
 
 const EMPTY_FORM = {
@@ -17,6 +17,12 @@ const EMPTY_FORM = {
 
 const DOC_TYPE_LABELS = {
   security_licence: 'Security Licence',
+  driver_licence: "Driver's Licence",
+  photo_id: 'Government Photo ID',
+  cpr: 'CPR Certificate',
+  first_aid: 'First Aid Certificate',
+  whmis: 'WHMIS',
+  smart_serve: 'Smart Serve',
   drivers_licence: "Driver's Licence",
   passport: 'Passport',
   void_cheque: 'Void Cheque',
@@ -24,20 +30,14 @@ const DOC_TYPE_LABELS = {
   other: 'Other',
 };
 
-function OnboardingStep({ label, done }) {
-  return (
-    <div className="flex items-center gap-2 text-sm">
-      {done
-        ? <CheckCircle size={15} className="text-green-500 flex-shrink-0" />
-        : <Clock size={15} className="text-gray-300 flex-shrink-0" />}
-      <span className={done ? 'text-gray-700' : 'text-gray-400'}>{label}</span>
-    </div>
-  );
-}
+const GuardOnboarding = lazy(() => import('../components/GuardOnboarding.jsx'));
 
 function DocumentCard({ doc }) {
-  const label = DOC_TYPE_LABELS[doc.document_type] || doc.document_type || 'Document';
-  const url = doc.attachment_url;
+  const type = doc.type || doc.document_type;
+  const label = doc.name || (Object.hasOwn(DOC_TYPE_LABELS, type) && DOC_TYPE_LABELS[type]) || type || 'Document';
+  const uploaded = new Date(doc.created_at || doc.uploaded_at);
+  const filename = /^\/(?:api\/files|uploads)\/attachments\/([\w-][\w.-]*)$/.exec(doc.attachment_url)?.[1];
+  const url = filename && `/api/files/attachments/${filename}`;
   const isImage = url && /\.(jpg|jpeg|png|webp|gif)$/i.test(url);
 
   return (
@@ -65,9 +65,9 @@ function DocumentCard({ doc }) {
       <div className="px-3 py-2.5 flex items-center justify-between gap-2">
         <div>
           <p className="text-sm font-medium text-gray-900">{label}</p>
-          {doc.uploaded_at && (
+          {Number.isFinite(uploaded.getTime()) && (
             <p className="text-xs text-gray-400 mt-0.5">
-              {format(new Date(doc.uploaded_at), 'MMM d, yyyy')}
+              {format(uploaded, 'MMM d, yyyy')}
             </p>
           )}
         </div>
@@ -178,17 +178,6 @@ export default function Guards() {
     `${g.full_name} ${g.email} ${g.employee_number}`.toLowerCase().includes(search.toLowerCase())
   );
 
-  const ob = viewing?.onboarding;
-  const obSteps = ob ? [
-    { label: 'Personal info', done: ob.personal_info },
-    { label: 'Documents uploaded', done: ob.documents_uploaded },
-    { label: 'SIN provided', done: ob.sin_provided },
-    { label: 'Direct deposit', done: ob.direct_deposit },
-    { label: 'Emergency contact', done: ob.emergency_contact },
-    { label: 'Agreements signed', done: ob.agreements_signed },
-  ] : [];
-  const obComplete = obSteps.every(s => s.done);
-
   return (
     <div>
       <PageHeader
@@ -276,7 +265,7 @@ export default function Guards() {
           ) : viewing ? (
             <div>
               {/* Guard summary row */}
-              <div className="flex items-center gap-4 mb-6 pb-5 border-b border-gray-100">
+              <div className="flex flex-wrap items-center gap-4 mb-6 pb-5 border-b border-gray-100">
                 <div className="w-14 h-14 rounded-full bg-gray-100 flex items-center justify-center text-gray-700 font-bold text-xl flex-shrink-0">
                   {(viewing.guard?.full_name || '?')[0].toUpperCase()}
                 </div>
@@ -285,7 +274,7 @@ export default function Guards() {
                   <p className="text-gray-500 text-sm">{viewing.guard?.email}</p>
                   <p className="text-gray-400 text-xs mt-0.5 font-mono">{viewing.guard?.employee_number}</p>
                 </div>
-                <div className="flex flex-col items-end gap-1">
+                <div className="flex sm:flex-col items-center sm:items-end gap-1 w-full sm:w-auto">
                   <Badge status={viewing.guard?.employment_status || 'active'} />
                   {viewing.guard?.onboarding_complete
                     ? <span className="inline-flex items-center gap-1 text-xs text-green-700 bg-green-50 border border-green-200 rounded-full px-2 py-0.5"><CheckCircle size={10} /> Onboarding complete</span>
@@ -295,7 +284,7 @@ export default function Guards() {
               </div>
 
               {/* Tabs */}
-              <div className="flex gap-1 mb-5 border-b border-gray-100">
+              <div className="flex flex-wrap gap-1 mb-5 border-b border-gray-100">
                 {[
                   { id: 'documents', label: 'Documents', count: viewing.documents?.length },
                   { id: 'onboarding', label: 'Onboarding' },
@@ -304,7 +293,7 @@ export default function Guards() {
                   <button
                     key={tab.id}
                     onClick={() => setViewTab(tab.id)}
-                    className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5 -mb-px ${
+                    className={`px-1 sm:px-4 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5 -mb-px ${
                       viewTab === tab.id
                         ? 'border-gray-900 text-gray-900'
                         : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -339,31 +328,11 @@ export default function Guards() {
 
               {/* Onboarding tab */}
               {viewTab === 'onboarding' && (
-                <div>
-                  <div className={`rounded-xl px-4 py-3 mb-5 flex items-center gap-2 text-sm font-medium ${
-                    obComplete
-                      ? 'bg-green-50 border border-green-200 text-green-700'
-                      : 'bg-amber-50 border border-amber-200 text-amber-700'
-                  }`}>
-                    <ShieldCheck size={16} />
-                    {obComplete ? 'All onboarding steps completed' : 'Onboarding in progress'}
-                  </div>
-                  {ob ? (
-                    <div className="space-y-3">
-                      {obSteps.map(step => <OnboardingStep key={step.label} {...step} />)}
-                      {ob.updated_at && (
-                        <p className="text-xs text-gray-400 pt-2 border-t border-gray-100">
-                          Last updated {format(new Date(ob.updated_at), 'MMM d, yyyy h:mm a')}
-                        </p>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="text-gray-400 text-sm">No onboarding record found.</p>
-                  )}
-                </div>
+                <Suspense fallback={<p role="status">Loading onboarding…</p>}>
+                  <GuardOnboarding guard={viewing.guard} record={viewing.onboarding} />
+                </Suspense>
               )}
 
-              {/* Recent shifts tab */}
               {viewTab === 'shifts' && (
                 <div>
                   {!viewing.recent_shifts?.length ? (

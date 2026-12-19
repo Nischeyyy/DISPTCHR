@@ -1,5 +1,6 @@
+import { WorkspaceNames } from "@/components/ui/rotating-words";
 import { useEffect, useState, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useOutletContext } from 'react-router-dom';
 import { api } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import StatCard from '../components/StatCard.jsx';
@@ -14,6 +15,7 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const navigate = useNavigate();
+  const workspaces = useOutletContext();
 
   const load = useCallback(async () => {
     try {
@@ -30,15 +32,18 @@ export default function Dashboard() {
   useEffect(() => { load(); }, [load]);
   useAutoRefresh(load, 30_000);
 
-  if (loading) return <div className="text-gray-500 text-sm">Loading dashboard…</div>;
+  if (loading) return <div className="text-gray-600 text-sm">Loading dashboard…</div>;
   if (loadError || !data) return <LoadFailure message={loadError || 'Dashboard information could not be loaded.'} onRetry={() => { setLoading(true); load(); }} />;
 
   return (
     <div className="space-y-6">
-      <PageHeader
-        title="Dashboard Overview"
-        subtitle={`Today — ${format(new Date(), 'EEEE, d MMMM yyyy')}`}
-      />
+      <div className="portal-dashboard-title">
+        <PageHeader
+          title="Dashboard Overview"
+          subtitle={`Today — ${format(new Date(), 'EEEE, d MMMM yyyy')}`}
+        />
+        <WorkspaceNames names={workspaces} />
+      </div>
 
       {/* Stats grid */}
       <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
@@ -57,7 +62,7 @@ export default function Dashboard() {
               <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
               <h2 className="font-semibold text-gray-900">Currently Clocked In</h2>
             </div>
-            <span className="text-xs text-gray-500">{data.active_entries?.length || 0} guards active</span>
+            <span className="text-xs text-gray-500">{data.active_entries?.length || 0} {data.active_entries?.length === 1 ? "guard" : "guards"} active</span>
           </div>
           {!data.active_entries?.length ? (
             <p className="text-gray-500 text-sm py-6 text-center">No guards currently on duty</p>

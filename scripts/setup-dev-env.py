@@ -118,14 +118,13 @@ ENV_PATH.write_text("\n".join(contents), encoding="utf-8")
 ENV_PATH.chmod(0o600)
 
 if PANEL_ENV_PATH.parent.is_dir():
-    panel_values.setdefault("DISPTCHR_DEV_ACCESS", "1")
+    panel_values.pop("DISPTCHR_DEV_ACCESS", None)
     if not panel_values.get("PANEL_ENCRYPTION_KEY"):
         panel_values["PANEL_ENCRYPTION_KEY"] = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
     panel_values.setdefault("DISPTCHR_CONTROL_API_URL", "http://127.0.0.1:8000/api")
     panel_values["DISPTCHR_CONTROL_API_KEY"] = control_panel_key
     panel_values.setdefault("DISPTCHR_MANAGER_PORTAL_URL", "http://127.0.0.1:5050/manager/")
     panel_ordered_keys = [
-        "DISPTCHR_DEV_ACCESS",
         "PANEL_ENCRYPTION_KEY",
         "DISPTCHR_CONTROL_API_URL",
         "DISPTCHR_CONTROL_API_KEY",

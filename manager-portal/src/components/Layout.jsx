@@ -1,10 +1,7 @@
-import { Outlet, NavLink, useNavigate, useLocation } from 'react-router-dom';
-import {
-  LayoutDashboard, Users, MapPin, Calendar, Briefcase,
-  ArrowLeftRight, Clock, FileText, AlertTriangle, DollarSign,
-  Megaphone, ShieldCheck, Radio, LogOut, Menu, X, Bird,
-  ChevronDown, PhoneCall, QrCode
-} from 'lucide-react';
+import { Outlet, Link, useNavigate, useLocation } from 'react-router-dom';
+import { AlertTriangle, LogOut, X, PhoneCall } from 'lucide-react';
+import { NAV_GROUPS, workspaceNames } from './navigation.js';
+import { CollapsibleSidebar, MobileSidebar } from '@/components/ui/collapsible-sidebar';
 import { useState, useEffect, useRef } from 'react';
 import { hasNewSos, isActiveSos } from '../domain/sosAlerts.js';
 import { api } from '../api/client.js';
@@ -30,75 +27,9 @@ function playAlarm() {
   } catch (_) {}
 }
 
-const NAV_GROUPS = [
-  {
-    label: null,
-    items: [
-      { to: 'dashboard',   icon: LayoutDashboard, label: 'Dashboard', permission: MANAGER_PERMISSIONS.dashboard },
-      { to: 'sos',         icon: AlertTriangle,   label: 'SOS Alerts', isSos: true, permission: MANAGER_PERMISSIONS.sos },
-      { to: 'live',        icon: Radio,           label: 'Live Locations', permission: MANAGER_PERMISSIONS.live },
-    ]
-  },
-  {
-    label: 'Operations',
-    items: [
-      { to: 'guards',      icon: Users,           label: 'Guards', permission: MANAGER_PERMISSIONS.guards },
-      { to: 'badge-verify', icon: QrCode,          label: 'Verify Employee ID', permission: MANAGER_PERMISSIONS['badge-verify'] },
-      { to: 'sites',       icon: MapPin,          label: 'Sites', permission: MANAGER_PERMISSIONS.sites },
-      { to: 'shifts',      icon: Calendar,        label: 'Shifts', permission: MANAGER_PERMISSIONS.shifts },
-      { to: 'open-shifts', icon: Briefcase,       label: 'Open Shifts', permission: MANAGER_PERMISSIONS['open-shifts'] },
-      { to: 'swaps',       icon: ArrowLeftRight,  label: 'Shift Swaps', permission: MANAGER_PERMISSIONS.swaps },
-      { to: 'timeclock',   icon: Clock,           label: 'Timeclock', permission: MANAGER_PERMISSIONS.timeclock },
-    ]
-  },
-  {
-    label: 'Management',
-    items: [
-      { to: 'incidents',   icon: FileText,        label: 'Incidents', permission: MANAGER_PERMISSIONS.incidents },
-      { to: 'payroll',     icon: DollarSign,      label: 'Payroll', permission: MANAGER_PERMISSIONS.payroll },
-    ]
-  },
-  {
-    label: 'Admin',
-    items: [
-      { to: 'announcements', icon: Megaphone,     label: 'Announcements', permission: MANAGER_PERMISSIONS.announcements },
-      { to: 'compliance',  icon: ShieldCheck,     label: 'Compliance', permission: MANAGER_PERMISSIONS.compliance },
-    ]
-  }
-];
-
-function NavItem({ item, sosCount, onClick }) {
-  const Icon = item.icon;
-  const showBadge = item.isSos && sosCount > 0;
-  return (
-    <NavLink
-      to={item.to}
-      onClick={onClick}
-      className={({ isActive }) =>
-        `flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all ${
-          isActive
-            ? 'bg-gray-900 text-white'
-            : item.isSos && sosCount > 0
-              ? 'text-red-700 bg-red-50 hover:bg-red-100'
-              : 'text-gray-500 hover:text-gray-900 hover:bg-gray-100'
-        }`
-      }
-    >
-      <Icon size={18} className={showBadge ? 'animate-pulse' : ''} />
-      <span>{item.label}</span>
-      {showBadge && (
-        <span className="ml-auto min-w-[20px] h-5 px-1 rounded-full bg-red-600 text-white text-xs font-bold flex items-center justify-center animate-pulse">
-          {sosCount}
-        </span>
-      )}
-    </NavLink>
-  );
-}
-
-export default function Layout({ initialUser, company }) {
+export default function Layout({ initialUser, company, monogram }) {
   const navigate = useNavigate();
   const location = useLocation();
-  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sosAlerts, setSosAlerts] = useState([]);
   const [sosBannerDismissed, setSosBannerDismissed] = useState(false);
   const [user, setUser] = useState(initialUser);
@@ -195,79 +126,39 @@ export default function Layout({ initialUser, company }) {
   const onSosPage = location.pathname.includes('sos');
   const showBanner = canUseSos && sosCount > 0 && !sosBannerDismissed && !onSosPage;
 
-  const sidebar = (
-    <div className="flex flex-col h-full bg-white">
-      {/* Logo */}
-      <div className="flex items-center gap-3 px-4 py-5 border-b border-gray-100">
-        <div className="w-8 h-8 bg-gray-900 rounded-lg flex items-center justify-center">
-          <Bird size={18} className="text-white" />
-        </div>
-        <div className="flex-1 min-w-0">
-          <p className="font-bold text-gray-900 text-sm leading-tight break-words">{company}</p>
-          <p className="text-xs text-gray-400">Manager Portal</p>
-        </div>
-        <ChevronDown size={14} className="text-gray-300" />
-      </div>
-
-      {/* Nav */}
-      <nav className="flex-1 overflow-y-auto p-3 space-y-6">
-        {visibleNavGroups.map((group, i) => (
-          <div key={i} className="space-y-1">
-            {group.label && (
-              <p className="px-3 text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-2">
-                {group.label}
-              </p>
-            )}
-            {group.items.map(item => (
-              <NavItem
-                key={item.to}
-                item={item}
-                sosCount={sosCount}
-                onClick={() => setSidebarOpen(false)}
-              />
-            ))}
-          </div>
-        ))}
-      </nav>
-
-      {/* User */}
-      <div className="p-3 border-t border-gray-100">
-        <div className="flex items-center gap-3 px-3 py-2">
-          <div className="w-8 h-8 rounded-full bg-gray-900 flex items-center justify-center text-white font-bold text-sm flex-shrink-0">
-            {(user.full_name || 'A')[0].toUpperCase()}
-          </div>
-          <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium text-gray-900 truncate">{user.full_name || 'Admin'}</p>
-            <p className="text-xs text-gray-400 truncate">{user.email || ''}</p>
-          </div>
-          <button onClick={logout} title="Sign out" className="text-gray-300 hover:text-red-500 transition-colors">
-            <LogOut size={16} />
-          </button>
-        </div>
-      </div>
+  const wordmark = (
+    <div className="portal-brand min-w-0">
+      <span className="logoMark" aria-hidden>{monogram}</span>
+      <span className="truncate" title={company}>{company}</span>
     </div>
   );
+  const sidebar = {
+    brand: <strong className="portal-product">Manager Portal</strong>,
+    sections: visibleNavGroups.map(group => ({
+      title: group.label,
+      links: group.items.map(item => ({
+        label: item.label, icon: item.icon, to: '/' + item.to,
+        badge: item.isSos && sosCount ? String(sosCount) : undefined,
+        urgent: Boolean(item.isSos && sosCount),
+      })),
+    })),
+    linkComponent: Link,
+    active: canViewCurrentPage ? currentPageTitle : undefined,
+    footer: <>
+      <div className="portal-user px-2 pb-2">
+        <p className="truncate text-sm font-medium">{user.full_name || 'Manager'}</p>
+        <p className="truncate text-xs text-muted-foreground">{user.email || ''}</p>
+      </div>
+      <button onClick={logout} title="Sign out" aria-label="Sign out" className="portal-signout">
+        <LogOut size={18} /><span className="portal-user">Sign out</span>
+      </button>
+    </>,
+  };
+  const dashboard = canViewCurrentPage && currentRouteKey === 'dashboard';
 
   return (
-    <div className="flex h-screen overflow-hidden bg-white">
-      {/* Desktop sidebar */}
-      <aside className="hidden lg:flex flex-col w-[220px] flex-shrink-0 bg-white border-r border-gray-100 z-10">
-        {sidebar}
-      </aside>
-
-      {/* Mobile sidebar overlay */}
-      {sidebarOpen && (
-        <div className="lg:hidden fixed inset-0 z-40 flex">
-          <div className="fixed inset-0 bg-black/30 backdrop-blur-sm" onClick={() => setSidebarOpen(false)} />
-          <aside className="relative z-50 flex flex-col w-64 bg-white shadow-xl">
-            <button onClick={() => setSidebarOpen(false)} className="absolute top-4 right-4 text-gray-400 hover:text-gray-900">
-              <X size={20} />
-            </button>
-            {sidebar}
-          </aside>
-        </div>
-      )}
-
+    <div className="flex h-dvh overflow-hidden bg-white">
+      <CollapsibleSidebar {...sidebar} className="hidden lg:flex" />
       {/* Main */}
       <div className="flex-1 flex flex-col overflow-hidden bg-white">
         {logoutFailed && <div role="alert" className="bg-red-50 p-3 text-sm text-red-900">
@@ -309,17 +200,8 @@ export default function Layout({ initialUser, company }) {
 
         {/* Mobile top bar */}
         <header className="lg:hidden flex items-center justify-between px-4 py-3 bg-white border-b border-gray-100 flex-shrink-0">
-          <div className="flex items-center gap-3">
-            <button onClick={() => setSidebarOpen(true)} className="text-gray-500 hover:text-gray-900">
-              <Menu size={22} />
-            </button>
-            <div className="flex items-center gap-2">
-              <div className="w-6 h-6 bg-gray-900 rounded flex items-center justify-center">
-                <Bird size={14} className="text-white" />
-              </div>
-              <span className="font-semibold text-gray-900 text-sm">{company}</span>
-            </div>
-          </div>
+          <MobileSidebar {...sidebar} />
+          {wordmark}
           <div className="flex items-center gap-2">
             {sosCount > 0 && (
               <button
@@ -336,19 +218,24 @@ export default function Layout({ initialUser, company }) {
           </div>
         </header>
 
-        {/* Desktop top bar — breadcrumb only */}
-        <header className="hidden lg:flex items-center justify-between px-8 py-3 bg-white border-b border-gray-100 flex-shrink-0">
-          <div className="flex items-center gap-2 text-sm">
-            <span className="text-gray-400">{company}</span>
-            <span className="text-gray-200">/</span>
-            <span className="font-semibold text-gray-800">{currentPageTitle}</span>
-          </div>
-        </header>
+        {dashboard ? (
+          <header className="hidden lg:flex min-h-16 items-center justify-center border-b border-border px-8">
+            {wordmark}
+          </header>
+        ) : (
+          <header className="hidden lg:flex items-center justify-between px-8 py-3 bg-white border-b border-gray-100 flex-shrink-0">
+            <div className="flex items-center gap-2 text-sm">
+              <span className="text-gray-400">{company}</span>
+              <span className="text-gray-200">/</span>
+              <span className="font-semibold text-gray-800">{currentPageTitle}</span>
+            </div>
+          </header>
+        )}
 
         {/* Page content */}
-        <main className="flex-1 overflow-y-auto px-4 py-6 lg:px-8 lg:py-8 bg-white">
+        <main className={dashboard ? 'flex-1 overflow-y-auto portal-home' : 'flex-1 overflow-y-auto px-4 py-6 lg:px-8 lg:py-8 bg-(--portal-canvas)'}>
           {canViewCurrentPage ? (
-            <Outlet />
+            <Outlet context={workspaceNames(visibleNavGroups)} />
           ) : (
             <section className="max-w-2xl border border-amber-200 bg-amber-50 rounded-xl p-6">
               <h1 className="text-xl font-bold text-gray-900">Access not assigned</h1>

@@ -10,13 +10,18 @@ const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 });
 
-async function setup(fetch) {
+async function setup(fetch, platform = "ios") {
   const store = new Map();
   const client = {};
   vm.runInNewContext(outputText, {
-    exports: client, fetch, process: { env: {} }, AbortController, setTimeout, clearTimeout,
+    exports: client, fetch, process: { env: {} }, AbortController, setTimeout, clearTimeout, FormData,
+    localStorage: {
+      getItem: key => store.get(key) ?? null,
+      setItem: (key, value) => store.set(key, value),
+      removeItem: key => store.delete(key),
+    },
     require(name) {
-      if (name === "react-native") return { Platform: { OS: "ios" } };
+      if (name === "react-native") return { Platform: { OS: platform } };
       assert.equal(name, "expo-secure-store");
       return {
         getItemAsync: async key => store.get(key) ?? null,
@@ -28,6 +33,36 @@ async function setup(fetch) {
   await client.setSession("first", "refresh");
   return client;
 }
+
+test("web uploads send selected bytes and filename with authentication only on the API request", async () => {
+  const client = await setup(async (url, opts) => {
+    if (url.startsWith("data:")) {
+      assert.equal(opts, undefined);
+      return fetch(url);
+    }
+    assert.equal(url, "/api/uploads");
+    assert.equal(opts.headers.Authorization, "Bearer first");
+    const file = opts.body.get("file");
+    assert.equal(file.name, "card.png");
+    assert.equal(file.type, "image/png");
+    assert.deepEqual([...new Uint8Array(await file.arrayBuffer())], [137, 80, 78, 71]);
+    return Response.json({ url: "/api/files/attachments/example.png" });
+  }, "web");
+  const result = await client.apiUpload("/uploads", { uri: "data:image/png;base64,iVBORw==", name: "card.png" });
+  assert.equal(result.url, "/api/files/attachments/example.png");
+  await assert.rejects(client.apiUpload("/uploads", { uri: "https://example.org/x" }), /device/);
+});
+
+test("pending file reads cannot send a previous guard's file under a new account", async () => {
+  const reply = Promise.withResolvers();
+  let requests = 0;
+  const client = await setup(async () => { requests++; return reply.promise; }, "web");
+  const pending = client.apiUpload("/uploads", { uri: "blob:test" });
+  await client.setSession("second", "other");
+  reply.resolve(new Response("example"));
+  await assert.rejects(pending, /SESSION_CHANGED/);
+  assert.equal(requests, 1);
+});
 
 test("network failure never automatically repeats a mutation", async () => {
   let attempts = 0;

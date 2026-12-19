@@ -82,6 +82,10 @@ jobs:
         env:
           DISPTCHR_SCHEDULE_TESTS: "1"
         run: PATH="$RUNNER_TEMP:$PATH" python -m pytest tests/test_recovery_mongo.py -q
+      - name: Verify guard onboarding and account status
+        env:
+          DISPTCHR_SCHEDULE_TESTS: "1"
+        run: PATH="$RUNNER_TEMP:$PATH" python -m pytest tests/test_onboarding_mongo.py -q
       - name: Run complete API workflow
         env:
           DISPTCHR_CI_RESTORE: "1"
@@ -140,6 +144,7 @@ jobs:
         working-directory: dev-infra
         run: npm audit --package-lock-only --include=dev --audit-level=moderate
       - run: npm audit --include=dev --audit-level=moderate
+      - run: npm run typecheck
       - run: npm test
       - run: npm run build
 

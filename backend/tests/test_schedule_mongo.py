@@ -26,8 +26,9 @@ START, END = "2026-12-10T08:00:00-05:00", "2026-12-10T16:00:00-05:00"
 
 @pytest.fixture(scope="module")
 def replica(tmp_path_factory):
+    cache = Path(__file__).resolve().parents[2] / ".local/mongodb-binaries"
     binary = shutil.which("mongod") or next(
-        (Path(__file__).resolve().parents[2] / ".local/mongodb-binaries").glob("mongod-*"), None)
+        (p for p in cache.glob("mongod-*") if p.is_file() and os.access(p, os.X_OK)), None)
     if not binary:
         pytest.fail("A mongod executable is required for the replica-set tests")
     with socket.socket() as sock:

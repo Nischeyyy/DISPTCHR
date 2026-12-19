@@ -1,13 +1,14 @@
 import React, { useCallback, useState } from "react";
 import {
   View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, TextInput,
-  Modal, KeyboardAvoidingView, Platform, Alert, Switch, Image,
+  Modal, KeyboardAvoidingView, Platform, Switch, Image,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
 import { api, apiUpload } from "@/src/api/client";
+import FlightPathToc from "@/src/components/ui/flight-path-toc";
 import { Button } from "@/src/ui";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
@@ -24,11 +25,11 @@ const W = {
 };
 
 const STEPS = [
-  { key: "documents_uploaded", label: "Upload ID Documents", icon: "document-text-outline" },
-  { key: "sin_submitted", label: "Submit SIN", icon: "card-outline" },
-  { key: "direct_deposit_submitted", label: "Direct Deposit Info", icon: "cash-outline" },
-  { key: "emergency_contact_added", label: "Emergency Contact", icon: "people-outline" },
-  { key: "agreements_signed", label: "Sign Employment Agreements", icon: "create-outline" },
+  { key: "documents_uploaded", label: "Upload ID Documents" },
+  { key: "sin_submitted", label: "Submit SIN" },
+  { key: "direct_deposit_submitted", label: "Direct Deposit Info" },
+  { key: "emergency_contact_added", label: "Emergency Contact" },
+  { key: "agreements_signed", label: "Sign Employment Agreements" },
 ];
 
 const DOC_TYPES = [
@@ -47,6 +48,7 @@ export default function Onboarding() {
   const [loading, setLoading] = useState(true);
   const [activeStep, setActiveStep] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState("");
   const [loadError, setLoadError] = useState("");
 
   // Document form
@@ -89,6 +91,7 @@ export default function Onboarding() {
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
   const resetForms = () => {
+    setFormError("");
     setDocType("security_licence");
     setDocName("");
     setDocNumber("");
@@ -107,7 +110,7 @@ export default function Onboarding() {
   };
 
   const openStep = (key: string) => {
-    if (data?.status?.[key]) return;
+    if (data?.status?.[key] || submitting || uploading) return;
     resetForms();
     setActiveStep(key);
   };
@@ -118,53 +121,65 @@ export default function Onboarding() {
   };
 
   const submitStep = async (apiPath: string, body: any) => {
+    setFormError("");
     setSubmitting(true);
     try {
       const d = await api(apiPath, { method: "POST", body });
       setData(d);
       closeStep();
-    } catch (e: any) {
-      Alert.alert("Error", e.message || "Could not save");
+    } catch (e) {
+      setFormError(errorMessage(e, "Could not save. Try again."));
     }
     setSubmitting(false);
   };
 
   const pickDocumentPhoto = async (fromCamera: boolean) => {
-    let p: any;
-    if (fromCamera) {
-      const cam = await ImagePicker.requestCameraPermissionsAsync();
-      if (!cam.granted) return;
-      p = await ImagePicker.launchCameraAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.5 });
-    } else {
-      p = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!p.granted) return;
-      p = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.5 });
+    setFormError("");
+    try {
+      const permission = fromCamera
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permission.granted) {
+        setFormError(fromCamera ? "Allow camera access to take a photo." : "Allow photo access to select a document.");
+        return;
+      }
+      const pick = fromCamera ? ImagePicker.launchCameraAsync : ImagePicker.launchImageLibraryAsync;
+      const result = await pick({ mediaTypes: ["images"], quality: 0.5 });
+      if (result.canceled || !result.assets[0]) return;
+      const asset = result.assets[0];
+      setDocPhoto({ uri: asset.uri, name: asset.fileName || "document.jpg", type: asset.mimeType || "image/jpeg" });
+    } catch {
+      setFormError("Could not open the photo picker. Check device permissions and try again.");
     }
-    if (p.canceled || !p.assets[0]) return;
-    const asset = p.assets[0];
-    setDocPhoto({ uri: asset.uri, name: asset.fileName || (fromCamera ? "photo.jpg" : "document.jpg"), type: asset.mimeType || "image/jpeg" });
   };
 
   const uploadDocument = async (): Promise<string | undefined> => {
     if (!docPhoto) return undefined;
+    setFormError("");
     setUploading(true);
     try {
       const uploaded = await apiUpload<{ url: string; name: string; content_type: string; size: number; kind: string }>(
         "/uploads",
         docPhoto
       );
-      setUploading(false);
       return uploaded.url;
-    } catch (e: any) {
-      setUploading(false);
-      Alert.alert("Upload failed", e.message || "Could not upload photo");
+    } catch (e) {
+      setFormError(errorMessage(e, "Could not upload photo."));
       return undefined;
+    } finally {
+      setUploading(false);
     }
   };
 
   const submitDocument = async () => {
     if (!docName.trim() || !docNumber.trim() || !docExpiry.trim()) {
-      Alert.alert("Required", "Please fill in document name, number and expiry date.");
+      setFormError("Please fill in document name, number and expiry date.");
+      return;
+    }
+    const expiry = docExpiry.trim();
+    const parsed = new Date(expiry + "T00:00:00Z");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry) || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== expiry) {
+      setFormError("Enter a valid expiry date in YYYY-MM-DD format.");
       return;
     }
     let attachmentUrl: string | undefined;
@@ -182,17 +197,17 @@ export default function Onboarding() {
   };
 
   const submitSIN = async () => {
-    const clean = sin.replace(/\s/g, "");
-    if (clean.length < 9) {
-      Alert.alert("Invalid SIN", "Please enter a valid 9-digit SIN.");
+    const clean = sin.replace(/[ -]/g, "");
+    if (!/^\d{9}$/.test(clean)) {
+      setFormError("Enter a 9-digit SIN.");
       return;
     }
     await submitStep("/onboarding/sin", { sin: clean });
   };
 
   const submitDirectDeposit = async () => {
-    if (!ddInstitution.trim() || !ddTransit.trim() || !ddAccount.trim()) {
-      Alert.alert("Required", "Please fill in all direct deposit fields.");
+    if (!/^\d{3}$/.test(ddInstitution.trim()) || !/^\d{5}$/.test(ddTransit.trim()) || !/^\d{1,20}$/.test(ddAccount.trim())) {
+      setFormError("Enter a 3-digit institution number, a 5-digit transit number and an account number of up to 20 digits.");
       return;
     }
     await submitStep("/onboarding/direct-deposit", {
@@ -204,7 +219,7 @@ export default function Onboarding() {
 
   const submitEmergencyContact = async () => {
     if (!ecName.trim() || !ecPhone.trim() || !ecRelation.trim()) {
-      Alert.alert("Required", "Please fill in all emergency contact fields.");
+      setFormError("Please fill in all emergency contact fields.");
       return;
     }
     await submitStep("/onboarding/emergency-contact", {
@@ -216,7 +231,7 @@ export default function Onboarding() {
 
   const submitAgreements = async () => {
     if (!agreed) {
-      Alert.alert("Required", "You must agree to the terms to continue.");
+      setFormError("You must agree to the terms to continue.");
       return;
     }
     await submitStep("/onboarding/agreements", { signed: true });
@@ -230,7 +245,7 @@ export default function Onboarding() {
     );
   }
 
-  if (loadError && !data) {
+  if (loadError) {
     return <SafeAreaView style={styles.safe}><LoadError message={loadError} onRetry={load} /></SafeAreaView>;
   }
 
@@ -258,41 +273,19 @@ export default function Onboarding() {
           {complete && (
             <View style={styles.completeBanner}>
               <Ionicons name="checkmark-circle" size={18} color={W.verified} />
-              <Text style={styles.completeText}>Onboarding complete — you’re ready to work.</Text>
+              <Text style={styles.completeText}>All onboarding steps submitted.</Text>
             </View>
           )}
         </View>
 
-        <View style={styles.stepsList}>
-          {STEPS.map((s, i) => {
-            const done = status[s.key];
-            return (
-              <Pressable
-                key={s.key}
-                testID={`step-${s.key}`}
-                onPress={() => openStep(s.key)}
-                disabled={done}
-                style={[styles.stepRow, i < STEPS.length - 1 && styles.stepRowBorder, done && styles.stepRowDone]}
-              >
-                <View style={[styles.check, done && styles.checkDone]}>
-                  {done ? <Ionicons name="checkmark" size={13} color="#fff" /> : <Ionicons name={s.icon as any} size={13} color={W.textSecondary} />}
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.stepText, done && styles.stepTextDone]}>{s.label}</Text>
-                  {done && <Text style={styles.stepSub}>Completed</Text>}
-                </View>
-                {!done && <Ionicons name="chevron-forward" size={14} color={W.textTertiary} />}
-              </Pressable>
-            );
-          })}
-        </View>
+        <FlightPathToc steps={STEPS} status={status} activeStep={activeStep} onSelect={openStep} />
       </ScrollView>
 
-      <Modal visible={!!activeStep} animationType="slide" transparent onRequestClose={closeStep}>
+      <Modal visible={!!activeStep} animationType="slide" transparent onRequestClose={() => { if (!submitting && !uploading) closeStep(); }}>
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
           <SafeAreaView style={styles.modalSafe} edges={["top"]}>
             <View style={styles.modalHeader}>
-              <Pressable onPress={closeStep} hitSlop={12} style={styles.modalClose}>
+              <Pressable disabled={submitting || uploading} onPress={closeStep} hitSlop={12} style={styles.modalClose}>
                 <Ionicons name="close" size={26} color={W.text} />
               </Pressable>
               <Text style={styles.modalTitle} numberOfLines={1}>
@@ -301,6 +294,7 @@ export default function Onboarding() {
               <View style={styles.modalClose} />
             </View>
             <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+              {!!formError && <Text accessibilityRole="alert" style={{ color: W.danger, marginVertical: 12 }}>{formError}</Text>}
               {activeStep === "documents_uploaded" && (
                 <View>
                   <Text style={styles.label}>Document type</Text>
@@ -423,16 +417,6 @@ const styles = StyleSheet.create({
   progressFill: { height: "100%", backgroundColor: W.text },
   completeBanner: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 16, backgroundColor: "rgba(48,209,88,0.10)", borderRadius: 10, padding: 12 },
   completeText: { color: W.verified, fontSize: 14, fontWeight: "600" },
-  stepsList: { backgroundColor: W.card, borderRadius: 10, paddingHorizontal: 16, marginTop: 20 },
-  stepRow: { flexDirection: "row", alignItems: "center", paddingVertical: 14 },
-  stepRowDone: { opacity: 0.8 },
-  stepRowBorder: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: W.border },
-  check: { width: 24, height: 24, borderRadius: 12, borderWidth: 1.5, borderColor: W.border, alignItems: "center", justifyContent: "center", marginRight: 14 },
-  checkDone: { backgroundColor: W.text, borderColor: W.text },
-  stepText: { color: W.text, fontSize: 15 },
-  stepTextDone: { fontWeight: "500" },
-  stepSub: { color: W.textTertiary, fontSize: 12, marginTop: 2 },
-
   modalSafe: { flex: 1, backgroundColor: W.bg },
   modalHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 12, paddingTop: 8, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: W.border },
   modalClose: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },

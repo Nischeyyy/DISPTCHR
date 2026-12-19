@@ -20,7 +20,7 @@ const Compliance = lazy(() => import('./pages/Compliance.jsx'));
 const LiveLocations = lazy(() => import('./pages/LiveLocations.jsx'));
 
 // Pathless layout wrapper — only protects its children, doesn't compete with "/"
-function ProtectedLayout({ company }) {
+function ProtectedLayout({ company, monogram }) {
   const [user, setUser] = useState(undefined);
   useEffect(() => {
     let active = true;
@@ -35,11 +35,12 @@ function ProtectedLayout({ company }) {
   }, []);
   if (user === undefined) return <div className="min-h-screen grid place-items-center text-sm text-gray-500">Verifying your session…</div>;
   if (!user) return <Navigate to="/" replace />;
-  return <Layout initialUser={user} company={company} />;
+  return <Layout initialUser={user} company={company} monogram={monogram} />;
 }
 
 export default function App() {
   const [company, setCompany] = useState('Disptchr');
+  const [monogram, setMonogram] = useState('DS');
   useEffect(() => {
     const controller = new AbortController();
     fetch('/api/organization', { credentials: 'omit', cache: 'no-store', signal: controller.signal })
@@ -47,6 +48,7 @@ export default function App() {
       .then(data => {
         if (!controller.signal.aborted && typeof data?.display === 'string' && data.display.trim()) {
           setCompany(data.display);
+          setMonogram(data.monogram || data.display.slice(0, 2).toUpperCase());
           document.title = data.display + ' — Manager Portal';
         }
       })
@@ -58,10 +60,10 @@ export default function App() {
       <Suspense fallback={<div className="min-h-screen grid place-items-center text-sm text-gray-500">Loading Manager Portal…</div>}>
       <Routes>
         {/* Public */}
-        <Route path="/" element={<Login company={company} />} />
+        <Route path="/" element={<Login company={company} monogram={monogram} />} />
 
         {/* Protected — pathless layout route, children define their own paths */}
-        <Route element={<ProtectedLayout company={company} />}>
+        <Route element={<ProtectedLayout company={company} monogram={monogram} />}>
           <Route path="dashboard" element={<Dashboard />} />
           <Route path="guards" element={<Guards />} />
           <Route path="badge-verify" element={<BadgeVerify />} />
