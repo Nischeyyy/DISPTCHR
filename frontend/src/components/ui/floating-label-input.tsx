@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
-import { Animated, Pressable, StyleSheet, TextInput, type TextInputProps, View } from "react-native";
+import { Animated, Pressable, StyleSheet, TextInput, type TextInputInstance, type TextInputProps, View } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";
 import { Ionicons } from "@expo/vector-icons";
 
 export default function FloatingLabelInput({ label, dark, secureTextEntry, placeholder, style, ...props }:
-  TextInputProps & { label: string; dark?: boolean; value: string }) {
+  TextInputProps & { label: string; dark?: boolean; value: string; ref?: React.Ref<TextInputInstance> }) {
   const [focus, setFocus] = useState(false);
   const [show, setShow] = useState(false);
   const raised = focus || !!props.value;

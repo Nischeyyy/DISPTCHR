@@ -190,7 +190,7 @@ wait_for_http "api" "http://127.0.0.1:8000/api/health" || exit 1
 start_background_service "notification-worker" "[j]ob_worker.py" "$DISPTCHR_DIR/backend" "$DISPTCHR_DIR/.venv/bin/python" "$DISPTCHR_DIR/backend/job_worker.py"
 wait_for_process "notification-worker" "[j]ob_worker.py" || exit 1
 
-start_service "employee-app" 8080 "$DISPTCHR_DIR/frontend" env CI=1 corepack yarn web --port 8080
+start_service "employee-app" 8080 "$DISPTCHR_DIR/frontend" corepack yarn web --port 8080
 start_service "manager-portal" 8081 "$DISPTCHR_DIR/manager-portal" npm run dev
 start_service "control-panel" 3000 "$PANEL_DIR" npm run dev -- --hostname 127.0.0.1
 start_service "gateway" 5050 "$DISPTCHR_DIR" env DISPTCHR_PROXY_PORT=5050 node proxy.js

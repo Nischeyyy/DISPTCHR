@@ -1,5 +1,5 @@
 import FloatingLabelInput from "@/src/components/ui/floating-label-input";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   View,
   Text,
@@ -9,6 +9,7 @@ import {
   ScrollView,
   Pressable,
   Image,
+  type TextInputInstance,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "@/src/auth/AuthContext";
@@ -22,7 +23,7 @@ const W = {
   text: "#000000",
   textSecondary: "#6C6C70",
   textTertiary: "#AEAEB2",
-  danger: "#FF3B30",
+  danger: "#B42318",
 };
 
 export default function Login() {
@@ -34,6 +35,9 @@ export default function Login() {
   const [requestingCode, setRequestingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
+  const passwordInput = useRef<TextInputInstance>(null);
+  const busy = loading || requestingCode;
+  const canSignIn = !busy && !!email.trim() && !!password;
 
   const [company, setCompany] = useState("");
   useEffect(() => {
@@ -65,6 +69,7 @@ export default function Login() {
   };
 
   const submit = async () => {
+    if (!canSignIn) return;
     setError(null);
     clearSessionExpired();
     setLoading(true);
@@ -90,11 +95,12 @@ export default function Login() {
           {/* ── Brand ── */}
           <View style={styles.brandWrap}>
             <Image
+              accessible={false}
               source={require("../../assets/images/disptchr-hawk.png")}
               style={styles.logo}
               resizeMode="contain"
             />
-            <Text style={styles.wordmark}>{company || "disptchr"}</Text>
+            <Text accessibilityRole="header" style={styles.wordmark}>{company || "disptchr"}</Text>
           </View>
 
           {/* ── Context ── */}
@@ -105,7 +111,7 @@ export default function Login() {
           {/* ── Session expired ── */}
           {sessionExpired && (
             <View style={styles.sessionBanner}>
-              <Text style={styles.sessionText}>
+              <Text accessibilityRole="alert" style={styles.sessionText}>
                 Your session expired. Please sign in again.
               </Text>
             </View>
@@ -119,8 +125,12 @@ export default function Login() {
                 value={email}
                 onChangeText={setEmail}
                 autoCapitalize="none"
-                autoComplete="email"
+                autoCorrect={false}
+                autoComplete="username"
                 keyboardType="email-address"
+                returnKeyType="next"
+                onSubmitEditing={() => passwordInput.current?.focus()}
+                editable={!busy}
                 placeholder="you@example.com"
                 placeholderTextColor={W.textTertiary}
               />
@@ -128,44 +138,52 @@ export default function Login() {
 
             <View style={styles.fieldGroup}>
               <FloatingLabelInput label="Password"
+                ref={passwordInput}
                 testID="login-password-input"
                 value={password}
                 onChangeText={setPassword}
                 secureTextEntry
+                autoCapitalize="none"
+                autoComplete="current-password"
+                autoCorrect={false}
+                returnKeyType="go"
+                onSubmitEditing={submit}
+                editable={!busy}
                 placeholder="••••••••"
                 placeholderTextColor={W.textTertiary}
               />
               <View style={styles.resetActions}>
-                <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={() => router.push("/reset-password")} disabled={loading || requestingCode}>
+                <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={() => router.push("/reset-password")} disabled={busy}>
                   <Text style={styles.forgotText}>Enter reset code</Text>
                 </Pressable>
-                <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={requestPasswordReset} disabled={loading || requestingCode}>
+                <Pressable accessibilityRole="button" accessibilityState={{ busy: requestingCode }} style={styles.forgotWrap} onPress={requestPasswordReset} disabled={busy}>
                   <Text style={styles.forgotText}>{requestingCode ? "Requesting…" : "Forgot Password?"}</Text>
                 </Pressable>
               </View>
             </View>
 
-            {error && <Text style={styles.error}>{error}</Text>}
-            {resetMessage && <Text style={styles.resetMessage}>{resetMessage}</Text>}
+            {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
+            {resetMessage && <Text accessibilityLiveRegion="polite" role="status" style={styles.resetMessage}>{resetMessage}</Text>}
           </View>
 
           {/* ── Sign In button ── */}
           <Pressable
             testID="login-submit-button"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: !canSignIn, busy: loading }}
             onPress={submit}
-            disabled={loading || requestingCode || !email || !password}
+            disabled={!canSignIn}
             style={({ pressed }) => [
               styles.signInBtn,
-              (loading || requestingCode || !email || !password) && styles.signInBtnDisabled,
+              !canSignIn && styles.signInBtnDisabled,
               pressed && styles.signInBtnPressed,
             ]}
           >
-            <Text style={styles.signInLabel}>
+            <Text style={[styles.signInLabel, !canSignIn && styles.signInLabelDisabled]}>
               {loading ? "Signing in…" : "Sign In"}
             </Text>
           </Pressable>
 
-          {/* Accounts are provisioned by an authorized manager. */}
           <View style={styles.footer}>
             <View style={styles.divider} />
             <Text style={styles.footerLabel}>Need an account? Contact your manager.</Text>
@@ -217,7 +235,7 @@ const styles = StyleSheet.create({
   // Form
   form: { gap: 16, marginBottom: 28 },
   fieldGroup: { gap: 0 },
-  forgotWrap: { alignSelf: "flex-end", marginTop: 10 },
+  forgotWrap: { minHeight: 44, justifyContent: "center" },
   forgotText: { color: W.textSecondary, fontSize: 13 },
   error: {
     color: W.danger,
@@ -231,11 +249,12 @@ const styles = StyleSheet.create({
   signInBtn: {
     backgroundColor: "#000000",
     borderRadius: 14,
-    height: 56,
+    minHeight: 56,
     alignItems: "center",
     justifyContent: "center",
   },
   signInBtnDisabled: { backgroundColor: "#D1D1D6" },
+  signInLabelDisabled: { color: "#424246" },
   signInBtnPressed: { opacity: 0.88 },
   signInLabel: { color: "#FFFFFF", fontSize: 16, fontWeight: "600" },
 
@@ -247,6 +266,5 @@ const styles = StyleSheet.create({
     backgroundColor: W.border,
     marginBottom: 6,
   },
-  footerLabel: { color: W.textTertiary, fontSize: 13 },
-  footerLink: { color: W.text, fontSize: 14, fontWeight: "500" },
+  footerLabel: { color: W.textSecondary, fontSize: 13, textAlign: "center" },
 });

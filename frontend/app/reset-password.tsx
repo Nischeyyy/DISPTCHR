@@ -24,6 +24,7 @@ function ResetForm({ initial }: { initial: string }) {
   const [complete, setComplete] = useState(false);
 
   const submit = async () => {
+    if (busy || complete) return;
     setError(null);
     const token = resetCode(code);
     if (!token) return setError("Paste the full code from your latest reset email.");
@@ -53,24 +54,24 @@ function ResetForm({ initial }: { initial: string }) {
     <SafeAreaView style={styles.safe}>
       <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
       <View style={styles.card}>
-        <Text style={styles.title}>Reset Password</Text>
+        <Text accessibilityRole="header" style={styles.title}>Reset Password</Text>
         {complete ? (
           <>
-            <Text style={styles.body}>Your password has been changed. You can now sign in.</Text>
+            <Text role="status" accessibilityLiveRegion="polite" style={styles.body}>Your password has been changed. You can now sign in.</Text>
           </>
         ) : (
           <>
-            <Text style={styles.body}>Choose a new password for your guard account.</Text>
+            <Text style={styles.body}>Choose a password with 12 to 128 characters for your guard account.</Text>
             <FloatingLabelInput label="Reset code" accessibilityLabel="Reset code" secureTextEntry editable={!busy} value={code} onChangeText={setCode} placeholder="Paste the code from your email" autoCapitalize="none" autoCorrect={false} />
-            <FloatingLabelInput label="New password (12–128 characters)" accessibilityLabel="New password" secureTextEntry editable={!busy} value={password} onChangeText={setPassword} placeholder="New password" autoCapitalize="none" />
-            <FloatingLabelInput label="Confirm password" secureTextEntry editable={!busy} value={confirmation} onChangeText={setConfirmation} placeholder="Confirm password" autoCapitalize="none" />
+            <FloatingLabelInput label="New password" accessibilityHint="Use 12 to 128 characters." secureTextEntry editable={!busy} value={password} onChangeText={setPassword} autoComplete="new-password" autoCapitalize="none" autoCorrect={false} />
+            <FloatingLabelInput label="Confirm password" secureTextEntry editable={!busy} value={confirmation} onChangeText={setConfirmation} autoComplete="new-password" autoCapitalize="none" autoCorrect={false} returnKeyType="go" onSubmitEditing={submit} />
             {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
-            <Pressable style={[styles.button, busy && styles.disabled]} disabled={busy} onPress={submit}>
+            <Pressable accessibilityRole="button" accessibilityState={{ disabled: busy, busy }} style={[styles.button, busy && styles.disabled]} disabled={busy} onPress={submit}>
               <Text style={styles.buttonText}>{busy ? "Updating…" : "Update Password"}</Text>
             </Pressable>
           </>
         )}
-        <Pressable accessibilityRole="button" disabled={busy} onPress={() => router.replace(user ? "/(tabs)" : "/(auth)/login")}>
+        <Pressable accessibilityRole="button" style={styles.returnButton} disabled={busy} onPress={() => router.replace(user ? "/(tabs)" : "/(auth)/login")}>
           <Text style={styles.back}>{user ? "Return to app" : "Return to Sign In"}</Text>
         </Pressable>
       </View>
@@ -81,6 +82,7 @@ function ResetForm({ initial }: { initial: string }) {
 
 const styles = StyleSheet.create({
   scroll: { flexGrow: 1, justifyContent: "center" },
+  returnButton: { minHeight: 44, justifyContent: "center" },
   back: { color: "#135FAE", fontWeight: "600", textAlign: "center", padding: 10 },
   safe: { flex: 1, backgroundColor: "#F2F2F7", justifyContent: "center", padding: 24 },
   card: { backgroundColor: "white", borderRadius: 18, padding: 24, gap: 14 },
