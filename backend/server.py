@@ -60,7 +60,7 @@ from production_settings import auth_errors, environment_name
 from worker_status import heartbeat_age
 from object_storage import ObjectStorage
 from malware_scanner import MalwareDetectedError, MalwareScanner, MalwareScannerUnavailableError
-from jobs import backfill_reminders, enqueue as enqueue_job, schedule_reminder
+from jobs import backfill_reminders, enqueue as enqueue_job, job_document, schedule_reminder
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -409,7 +409,7 @@ def enforce_manager_permission(user: dict, permission: str | tuple[str, ...]) ->
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This manager access level is disabled")
 
 
-async def active_managers_with_permission(permission: str, projection: dict) -> list[dict]:
+async def active_managers_with_permission(permission: str, projection: dict, *, session=None) -> list[dict]:
     if permission not in MANAGER_PERMISSION_KEYS:
         return []
     return await db.users.find(
@@ -418,7 +418,7 @@ async def active_managers_with_permission(permission: str, projection: dict) -> 
             "access_status": "active",
             "manager_permissions": permission,
         },
-        projection,
+        projection, session=session,
     ).to_list(None)
 
 
@@ -427,8 +427,9 @@ async def managers_with_permission_for_assignment(
     projection: dict,
     site_id: Optional[str] = None,
     project_id: Optional[str] = None,
+    *, session=None,
 ) -> list[dict]:
-    managers = await active_managers_with_permission(permission, projection)
+    managers = await active_managers_with_permission(permission, projection, session=session)
     # Operational alerts follow the project. Scheduling actions on a record
     # that explicitly links both locations require both assignments.
     locations = []
@@ -438,7 +439,7 @@ async def managers_with_permission_for_assignment(
         locations.append((db.sites, site_id))
     for collection, location_id in locations:
         assignment = await collection.find_one(
-            {"id": location_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1},
+            {"id": location_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1}, session=session,
         )
         if not assignment:
             return []
@@ -585,19 +586,19 @@ async def require_manager_record_access(
     site_id: Optional[str],
     project_id: Optional[str],
     *,
-    allow_unassigned: bool = False,
+    allow_unassigned: bool = False, session=None,
 ) -> None:
     """A site assignment cannot override a restricted or missing project."""
     if project_id:
         project = await db.projects.find_one({
             "$and": [{"id": project_id}, manager_assignment_filter(manager["id"])],
-        }, {"_id": 1})
+        }, {"_id": 1}, session=session)
         if project:
             return
     elif site_id:
         site = await db.sites.find_one({
             "$and": [{"id": site_id}, manager_assignment_filter(manager["id"])],
-        }, {"_id": 1})
+        }, {"_id": 1}, session=session)
         if site:
             return
     if not site_id and not project_id and allow_unassigned:
@@ -820,6 +821,7 @@ class SiteAckIn(BaseModel):
 
 
 class SOSIn(BaseModel):
+    request_id: Optional[uuid.UUID] = None
     latitude: Optional[float] = Field(default=None, ge=-90, le=90)
     longitude: Optional[float] = Field(default=None, ge=-180, le=180)
     message: Optional[str] = Field(default=None, max_length=500)
@@ -1164,6 +1166,11 @@ async def ensure_indexes():
     await db.manager_sessions.create_index("expires_at", expireAfterSeconds=0)
     await db.manager_sessions.create_index([("user_id", 1), ("created_at", -1)])
     await db.sos_alerts.create_index("id", unique=True)
+    # Older app versions have no retry key and may create multiple distinct alerts.
+    await db.sos_alerts.create_index(
+        [("user_id", 1), ("request_id", 1)], unique=True,
+        partialFilterExpression={"request_id": {"$type": "string"}},
+    )
     await db.sos_alerts.create_index([("status", 1), ("created_at", -1)])
     await db.shift_swaps.create_index("id", unique=True)
     await db.shift_swaps.create_index([("status", 1), ("start", 1)])
@@ -4650,6 +4657,41 @@ async def admin_get_timeclock_selfie(
 async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
     if (body.latitude is None) != (body.longitude is None):
         raise HTTPException(422, "latitude and longitude must be supplied together")
+    request_id = str(body.request_id or uuid.uuid4())
+    scope = {"user_id": user["id"], "request_id": request_id}
+
+    async def previous(session=None):
+        existing = await db.sos_alerts.find_one(
+            scope, {"_id": 0, "request_id": 0, "acknowledged_by": 0, "resolved_by": 0}, session=session,
+        )
+        if existing and any(existing.get(key) != getattr(body, key) for key in ("latitude", "longitude", "message")):
+            raise HTTPException(409, "This SOS request already has different details.")
+        return existing
+
+    async def record(session):
+        existing = await previous(session)
+        if existing:
+            return existing
+        return await record_sos(body, user, request_id, session)
+
+    try:
+        alert = await schedules.run(record)
+        if alert.get("dispatch") != "queued":
+            logger.error("SOS %s external notification unavailable (%s)", alert["id"], alert.get("dispatch"))
+        else:
+            logger.warning("SOS alert recorded: %s", alert["id"])
+        alert.pop("acknowledged_by", None)
+        return alert
+    except DuplicateKeyError:
+        # A concurrent retry can lose the unique-index race. Only return the
+        # committed record owned by this caller, never another guard's alert.
+        existing = await previous()
+        if existing:
+            return existing
+        raise
+
+
+async def record_sos(body, user, request_id, session):
     alert_id = str(uuid.uuid4())
     now = now_utc()
     location_available = body.latitude is not None and body.longitude is not None
@@ -4659,7 +4701,7 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
     )
     active_timeclock = await db.timeclock.find_one(
         {"user_id": user["id"], "clock_out": None},
-        {"_id": 0, "site_id": 1, "project_id": 1},
+        {"_id": 0, "site_id": 1, "project_id": 1}, session=session,
     )
     site_id = (active_timeclock or {}).get("site_id")
     project_id = (active_timeclock or {}).get("project_id")
@@ -4679,8 +4721,6 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
         "acknowledged_by": None,
         "acknowledged_at": None,
     }
-    await db.sos_alerts.insert_one(alert)
-    alert.pop("_id", None)
     incident = {
         "id": str(uuid.uuid4()),
         "user_id": user["id"],
@@ -4705,10 +4745,9 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
         "created_at": iso(now),
         "audit_trail": [],
     }
-    await db.incidents.insert_one(incident)
     admins = await managers_with_permission_for_assignment(
         "sos.manage", {"id": 1, "email": 1, "phone": 1, "_id": 0},
-        site_id=site_id, project_id=project_id,
+        site_id=site_id, project_id=project_id, session=session,
     )
     admin_ids = [a["id"] for a in admins]
     # SOS is critical, but only active managers explicitly assigned SOS access
@@ -4728,24 +4767,27 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
         f"GPS: {location_text}. "
         f"{body.message or 'Immediate assistance required.'}"
     )
-    queued = await asyncio.gather(
-        *[queue_email(a["email"], f"🆘 SOS ALERT — {user['full_name']}", sos_html, "",
-            f"sos:{alert['id']}:email:{a['id']}") for a in admins if a.get("email")],
-        *[queue_sms(a["phone"], sms_body, f"sos:{alert['id']}:sms:{a['id']}") for a in admins if a.get("phone")],
-        return_exceptions=True,
-    )
-    dispatch = "queued" if any(result is None for result in queued) else "portal_only" if admins else "unassigned"
-    if dispatch != "queued" or any(isinstance(result, BaseException) for result in queued):
-        logger.error("SOS %s external notification incomplete (%s)", alert_id, dispatch)
-    alert["dispatch"] = dispatch
-    await db.sos_alerts.update_one({"id": alert_id}, {"$set": {"dispatch": dispatch}})
-    await asyncio.gather(
-        notif.save_inapp(db, admin_ids, "SOS recorded", "Review active alerts in the Manager Portal.", category="sos"),
-        notif.save_inapp(db, [user["id"]], "SOS recorded",
-                         "No authorized supervisor is assigned." if not admins else "Supervisor acknowledgement pending.",
-                         category="sos"),
-    )
-    logger.warning("SOS alert recorded: %s", alert["id"])
+    # One bulk insert keeps the number of database round trips independent
+    # of team size. Provider calls happen only in the worker after commit.
+    jobs = []
+    for admin in admins:
+        if admin.get("email"):
+            jobs.append(job_document("email", {
+                "to": admin["email"], "subject": f"🆘 SOS ALERT — {user['full_name']}", "html": sos_html, "text": "",
+            }, f"sos:{alert_id}:email:{admin['id']}"))
+        if admin.get("phone"):
+            jobs.append(job_document("sms", {"to": admin["phone"], "body": sms_body},
+                                     f"sos:{alert_id}:sms:{admin['id']}"))
+    alert["dispatch"] = "queued" if jobs else "portal_only" if admins else "unassigned"
+    await db.sos_alerts.insert_one({**alert, "request_id": request_id}, session=session)
+    await db.incidents.insert_one(incident, session=session)
+    if jobs:
+        await db.notification_jobs.insert_many(jobs, session=session)
+    await notif.save_inapp(db, admin_ids, "SOS recorded", "Review active alerts in the Manager Portal.",
+                           category="sos", session=session, required=True)
+    await notif.save_inapp(db, [user["id"]], "SOS recorded",
+                           "No authorized supervisor is assigned." if not admins else "Supervisor acknowledgement pending.",
+                           category="sos", session=session, required=True, sos_alert_id=alert_id)
     return alert
 
 
@@ -4753,7 +4795,8 @@ async def trigger_sos(body: SOSIn, user=Depends(get_current_user)):
 async def own_sos_status(alert_id: str, user=Depends(get_current_user)):
     alert = await db.sos_alerts.find_one(
         {"id": alert_id, "user_id": user["id"]},
-        {"_id": 0, "status": 1, "acknowledged_at": 1, "resolved_at": 1, "dispatch": 1},
+        {"_id": 0, "status": 1, "acknowledged_at": 1, "resolved_at": 1, "dispatch": 1,
+         "created_at": 1, "location_available": 1},
     )
     if not alert:
         raise HTTPException(404, "Alert not found")
@@ -4766,7 +4809,7 @@ async def list_sos_active(admin=Depends(require_admin)):
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
     access_filter = manager_record_filter(allowed_site_ids, allowed_project_ids, allow_unassigned=True)
     alerts = await db.sos_alerts.find(
-        {"$and": [access_filter, {"status": {"$in": ["active", "acknowledged"]}}]}, {"_id": 0}
+        {"$and": [access_filter, {"status": {"$in": ["active", "acknowledged"]}}]}, {"_id": 0, "request_id": 0}
     ).sort("created_at", -1).to_list(None)
     uids = list({a["user_id"] for a in alerts})
     if uids:
@@ -4783,46 +4826,49 @@ async def sos_history(admin=Depends(require_admin)):
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
     access = manager_record_filter(allowed_site_ids, allowed_project_ids, allow_unassigned=True)
-    alerts = await db.sos_alerts.find({**access, "status": "resolved"}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    alerts = await db.sos_alerts.find({**access, "status": "resolved"}, {"_id": 0, "request_id": 0}).sort("created_at", -1).to_list(100)
     return {"alerts": alerts}
+
+
+async def update_sos(alert_id, admin, *, resolve):
+    async def record(session):
+        alert = await db.sos_alerts.find_one({"id": alert_id}, {"_id": 0}, session=session)
+        if not alert:
+            raise HTTPException(404, "Alert not found")
+        await require_manager_record_access(
+            admin, alert.get("site_id"), alert.get("project_id"), allow_unassigned=True, session=session,
+        )
+        state = "resolved" if resolve else "acknowledged"
+        if alert["status"] == state and alert.get(state + "_by") == admin["id"]:
+            return {state: True}
+        allowed = ["active", "acknowledged"] if resolve else ["active"]
+        result = await db.sos_alerts.update_one(
+            {"id": alert_id, "status": {"$in": allowed}},
+            {"$set": {"status": state, state + "_by": admin["id"], state + "_at": iso(now_utc())}},
+            session=session,
+        )
+        if not result.matched_count:
+            raise HTTPException(409, "The alert status changed. Refresh to see the latest response.")
+        recipients = [alert["user_id"]]
+        await notif.save_inapp(
+            db, recipients, "SOS closed" if resolve else "SOS acknowledged",
+            "A supervisor closed your alert." if resolve else "A supervisor acknowledged your SOS.",
+            category="sos", session=session, required=True, sos_alert_id=alert_id,
+        )
+        await enqueue_job(db, "push", {"recipients": recipients}, f"alert-status:{alert_id}:{state}", session=session)
+        return {state: True}
+
+    return await schedules.run(record)
 
 
 @api.post("/sos/{alert_id}/acknowledge")
 async def acknowledge_sos(alert_id: str, admin=Depends(require_admin)):
-    alert = await db.sos_alerts.find_one({"id": alert_id}, {"_id": 0})
-    if not alert:
-        raise HTTPException(404, "Alert not found")
-    await require_manager_record_access(
-        admin, alert.get("site_id"), alert.get("project_id"), allow_unassigned=True,
-    )
-    r = await db.sos_alerts.update_one(
-        {"id": alert_id, "status": "active"},
-        {"$set": {"status": "acknowledged", "acknowledged_by": admin["id"], "acknowledged_at": iso(now_utc())}},
-    )
-    if r.matched_count == 0:
-        raise HTTPException(404, "Alert not found or already acknowledged")
-    message = "A supervisor acknowledged your SOS."
-    await notif.save_inapp(db, [alert["user_id"]], "SOS acknowledged", message, category="sos")
-    await send_push([alert["user_id"]])
-    return {"acknowledged": True}
+    return await update_sos(alert_id, admin, resolve=False)
 
 
 @api.post("/sos/{alert_id}/resolve")
 async def resolve_sos(alert_id: str, admin=Depends(require_admin)):
-    alert = await db.sos_alerts.find_one({"id": alert_id}, {"_id": 0})
-    if not alert:
-        raise HTTPException(404, "Alert not found")
-    await require_manager_record_access(
-        admin, alert.get("site_id"), alert.get("project_id"), allow_unassigned=True,
-    )
-    r = await db.sos_alerts.update_one(
-        {"id": alert_id, "status": {"$in": ["active", "acknowledged"]}},
-        {"$set": {"status": "resolved", "resolved_at": iso(now_utc()), "resolved_by": admin["id"]}},
-    )
-    if r.matched_count == 0:
-        raise HTTPException(404, "Alert not found or already resolved")
-    await notif.save_inapp(db, [alert["user_id"]], "SOS closed", "A supervisor closed your alert.", category="sos")
-    return {"resolved": True}
+    return await update_sos(alert_id, admin, resolve=True)
 
 
 # ============================================================

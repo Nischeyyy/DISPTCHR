@@ -40,3 +40,14 @@ test("read actions send a POST and propagate failures for the screen to handle",
   await assert.rejects(client.markAllNotificationsRead(), /Offline/);
   assert.deepEqual(calls, [["/notifications/one/read", "POST"], ["/notifications/read-all", "POST"]]);
 });
+
+test("guard SOS receipts open only the matching status screen", () => {
+  const { notificationTarget } = loadNotifications();
+  const id = "286c4672-5b17-43c4-b61e-f2ec783b3151";
+  const receipt = { category: "sos", sos_alert_id: id };
+  assert.equal(notificationTarget(receipt).pathname, "/sos");
+  assert.equal(notificationTarget(receipt).params.alertId, id);
+  assert.equal(notificationTarget({ ...receipt, category: "general" }), null);
+  assert.equal(notificationTarget({ ...receipt, sos_alert_id: "../../other" }), null);
+  assert.equal(notificationTarget({ category: "sos" }), null);
+});

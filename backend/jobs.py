@@ -69,10 +69,9 @@ def utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-async def enqueue(db, kind: str, payload: dict, idempotency_key: Optional[str] = None, *, session=None) -> str:
-    job_id = str(uuid.uuid4())
+def job_document(kind: str, payload: dict, idempotency_key: Optional[str] = None) -> dict:
     document = {
-        "id": job_id,
+        "id": str(uuid.uuid4()),
         "kind": kind,
         "payload": payload,
         "status": "queued",
@@ -83,6 +82,12 @@ async def enqueue(db, kind: str, payload: dict, idempotency_key: Optional[str] =
     }
     if idempotency_key:
         document["idempotency_key"] = idempotency_key
+    return document
+
+
+async def enqueue(db, kind: str, payload: dict, idempotency_key: Optional[str] = None, *, session=None) -> str:
+    document = job_document(kind, payload, idempotency_key)
+    job_id = document["id"]
     try:
         await db.notification_jobs.insert_one(document, **({"session": session} if session is not None else {}))
     except DuplicateKeyError:

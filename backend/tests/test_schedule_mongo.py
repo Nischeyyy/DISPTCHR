@@ -57,7 +57,7 @@ def replica(tmp_path_factory):
                 process.kill()
 
 
-def exercise(replica, monkeypatch, scenario):
+def exercise(replica, monkeypatch, scenario, *, real_inbox=False):
     # These fixed December fixtures must exercise the claim path before the shift ends.
     monkeypatch.setattr(scheduling, "claim_time", lambda: datetime(2026, 12, 10, 12, tzinfo=timezone.utc))
     async def run():
@@ -69,7 +69,8 @@ def exercise(replica, monkeypatch, scenario):
             monkeypatch.setattr(server, "db", db)
             monkeypatch.setattr(server, "schedules", schedules)
             monkeypatch.setattr(server, "send_push", AsyncMock())
-            monkeypatch.setattr(server.notif, "save_inapp", AsyncMock())
+            if not real_inbox:
+                monkeypatch.setattr(server.notif, "save_inapp", AsyncMock())
             await server.ensure_indexes()
             await db.sites.insert_one({"id": "site", "name": "Site", "assignment_scope": "all"})
             await db.users.insert_many([{"id": uid, "email": uid + "@example.com", "full_name": uid,
@@ -746,3 +747,76 @@ def test_shared_site_does_not_grant_access_to_private_project(replica, monkeypat
         assert [row["id"] for row in (await server.admin_get_guard("a", event_manager))["recent_clock"]] == ["shared"]
 
     exercise(replica, monkeypatch, scenario)
+
+
+def test_sos_concurrent_retry_ownership_and_response(replica, monkeypatch):
+    async def scenario(db):
+        manager = {"id": "manager", "email": "manager@example.invalid", "phone": "+12025550123",
+                   "role": "admin", "access_status": "active", "manager_permissions": ["sos.manage"]}
+        await db.users.insert_many([manager, {**manager, "id": "other", "email": "other@example.invalid"}])
+        await db.sites.update_one({"id": "site"}, {"$set": {"assignment_scope": "selected", "manager_ids": ["manager"]}})
+        await db.timeclock.insert_one({"user_id": "a", "site_id": "site", "clock_out": None})
+        guard = {"id": "a", "full_name": "A"}
+        other = {"id": "b", "full_name": "B"}
+        body = server.SOSIn(request_id=uuid.uuid4(), latitude=0, longitude=-79, message="Test alert")
+        responses = await asyncio.gather(*(server.trigger_sos(body, guard) for _ in range(5)))
+        alert = responses[0]
+        assert all(response == alert for response in responses)
+        assert alert["location_available"] and alert["dispatch"] == "queued"
+        assert "request_id" not in alert and "_id" not in alert
+        alert_id = alert["id"]
+        assert await db.sos_alerts.count_documents({}) == await db.incidents.count_documents({}) == 1
+        assert await db.notification_jobs.count_documents({}) == 2
+        assert set(await db.notification_jobs.distinct("idempotency_key")) == {
+            f"sos:{alert_id}:email:manager", f"sos:{alert_id}:sms:manager"}
+        assert await db.notifications.count_documents({}) == 2
+        assert not await db.notifications.find_one({"user_id": "other"})
+        with pytest.raises(HTTPException) as conflict:
+            await server.trigger_sos(body.model_copy(update={"message": "other"}), guard)
+        assert conflict.value.status_code == 409
+        with pytest.raises(HTTPException) as denied:
+            await server.own_sos_status(alert_id, other)
+        assert denied.value.status_code == 404
+        assert (await server.trigger_sos(body, other))["id"] != alert_id
+        assert await server.acknowledge_sos(alert_id, manager) == {"acknowledged": True}
+        assert await server.acknowledge_sos(alert_id, manager) == {"acknowledged": True}
+        assert (await server.trigger_sos(body, guard))["status"] == "acknowledged"
+        assert await server.resolve_sos(alert_id, manager) == {"resolved": True}
+        assert await server.resolve_sos(alert_id, manager) == {"resolved": True}
+        assert (await server.trigger_sos(body, guard))["status"] == "resolved"
+        assert await db.notifications.count_documents({"sos_alert_id": alert_id, "user_id": "a"}) == 3
+        assert await db.notification_jobs.count_documents({"kind": "push"}) == 2
+        status = await server.own_sos_status(alert_id, guard)
+        assert status["location_available"] and status["status"] == "resolved"
+        assert set(status).isdisjoint({"message", "latitude", "longitude", "request_id", "user_name"})
+        assert all("request_id" not in row for row in (await server.sos_history(manager))["alerts"])
+
+    exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_sos_failed_commit_leaves_no_partial_delivery(replica, monkeypatch):
+    async def scenario(db):
+        await db.users.insert_one({"id": "manager", "email": "manager@example.invalid", "role": "admin",
+                                   "access_status": "active", "manager_permissions": ["sos.manage"]})
+        guard = {"id": "a", "full_name": "A"}
+        body = server.SOSIn(request_id=uuid.uuid4())
+        with monkeypatch.context() as patch:
+            patch.setattr(server.notif, "save_inapp", AsyncMock(side_effect=RuntimeError("inbox failure")))
+            with pytest.raises(RuntimeError, match="inbox failure"):
+                await server.trigger_sos(body, guard)
+        for collection in [db.sos_alerts, db.incidents, db.notification_jobs, db.notifications]:
+            assert await collection.count_documents({}) == 0
+        alert = await server.trigger_sos(body, guard)
+        assert not alert["location_available"] and alert["dispatch"] == "queued"
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "enqueue_job", AsyncMock(side_effect=RuntimeError("queue failure")))
+            with pytest.raises(RuntimeError, match="queue failure"):
+                await server.acknowledge_sos(alert["id"], ADMIN)
+        assert (await server.own_sos_status(alert["id"], guard))["status"] == "active"
+        assert await db.notifications.count_documents({"user_id": "a"}) == 1
+        await db.users.update_one({"id": "manager"}, {"$unset": {"email": ""}})
+        assert (await server.trigger_sos(server.SOSIn(), guard))["dispatch"] == "portal_only"
+        await db.users.update_one({"id": "manager"}, {"$set": {"manager_permissions": []}})
+        assert (await server.trigger_sos(server.SOSIn(), guard))["dispatch"] == "unassigned"
+
+    exercise(replica, monkeypatch, scenario, real_inbox=True)

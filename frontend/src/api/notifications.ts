@@ -5,6 +5,7 @@ export type AppNotification = {
   title: string;
   body: string;
   category: 'sos' | 'shift' | 'payroll' | 'announcement' | 'swap' | 'incident' | 'general' | 'community';
+  sos_alert_id?: string;
   shift_id?: string;
   shift_start?: string;
   post_id?: string;
@@ -15,6 +16,10 @@ export type AppNotification = {
 
 // Only route to known app screens, never a URL from a message.
 export function notificationTarget(item: AppNotification) {
+  if (item.category === 'sos' && item.sos_alert_id &&
+      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.sos_alert_id)) {
+    return { pathname: '/sos', params: { alertId: item.sos_alert_id } } as const;
+  }
   if (item.category === 'shift' && item.shift_id) {
     return { pathname: '/shift/[id]', params: { id: item.shift_id } } as const;
   }

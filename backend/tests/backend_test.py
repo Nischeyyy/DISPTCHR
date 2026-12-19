@@ -680,11 +680,15 @@ class TestSos:
         )
         assert partial_location.status_code == 422
 
-        created = expect(session.post(
-            f"{BASE_URL}/api/sos",
-            headers=guard_headers,
-            json={"message": "Disposable end-to-end emergency alert."},
-        ), 201)
+        request = {"message": "Disposable end-to-end emergency alert.", "request_id": str(uuid.uuid4())}
+        created = expect(session.post(f"{BASE_URL}/api/sos", headers=guard_headers, json=request), 201)
+        assert "request_id" not in created
+        retried = expect(session.post(f"{BASE_URL}/api/sos", headers=guard_headers, json=request), 201)
+        assert retried == created
+        assert session.post(f"{BASE_URL}/api/sos", headers=guard_headers,
+                            json={**request, "message": "Different alert."}).status_code == 409
+        inbox = expect(session.get(f"{BASE_URL}/api/notifications", headers=guard_headers), 200)
+        assert sum(item.get("sos_alert_id") == created["id"] for item in inbox["notifications"]) == 1
         assert created["status"] == "active"
         assert created["location_available"] is False
         assert created["latitude"] is None

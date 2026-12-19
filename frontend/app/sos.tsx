@@ -1,33 +1,99 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   View, Text, StyleSheet, Pressable, TextInput,
   Animated, Vibration, Platform, ScrollView, ActivityIndicator,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Location from "expo-location";
 import { Ionicons } from "@expo/vector-icons";
 import { theme } from "@/src/theme";
-import { api } from "@/src/api/client";
+import { createSosAttempt, readSosStatus, type AlertStatus } from "@/src/api/sos";
+import { formatDateTime } from "@/src/utils/format";
 
-type Phase = "standby" | "confirm" | "sending" | "sent";
-type AlertStatus = {
-  status: "active" | "acknowledged" | "resolved";
-  dispatch?: "queued" | "portal_only" | "unassigned";
-};
+type Phase = "standby" | "confirm" | "sending";
 
 export default function SOSScreen() {
+  const { alertId } = useLocalSearchParams<{ alertId?: string }>();
+  if (alertId) return <SosStatus key={alertId} id={alertId} />;
+  return <NewSos />;
+}
+
+function SosStatus({ id, initial }: { id: string; initial?: AlertStatus }) {
+  const router = useRouter();
+  const [alert, setAlert] = useState(initial);
+  const [stale, setStale] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    if (initial?.status === "resolved") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const current = await readSosStatus(id);
+        if (cancelled) return;
+        setStale(false);
+        setAlert(current);
+        if (current.status === "resolved") return;
+      } catch {
+        if (!cancelled) setStale(true);
+      }
+      if (!cancelled) timer = setTimeout(poll, 5000);
+    };
+    void poll();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [id, initial, refresh]);
+
+  const active = alert?.status === "active";
+  return (
+    <SafeAreaView style={styles.safe} edges={["top", "bottom"]}>
+      <ScrollView contentContainerStyle={styles.sentContainer}>
+        {alert ? (
+          <>
+            <Ionicons name={active ? "warning" : "checkmark-circle"} size={72} color={active ? theme.colors.danger : theme.colors.verified} />
+            <Text style={styles.sentTitle} accessibilityLiveRegion="polite">
+              {alert.status === "resolved" ? "SOS closed" : alert.status === "acknowledged" ? "SOS acknowledged" : "SOS recorded"}
+            </Text>
+            <Text style={styles.sentSub}>Recorded {formatDateTime(alert.created_at)}</Text>
+            <Text style={styles.sentSub}>
+              {alert.status === "resolved" ? "A supervisor closed your alert."
+                : alert.status === "acknowledged" ? "A supervisor acknowledged your alert."
+                : alert.dispatch === "unassigned" ? "No authorized supervisor is assigned. Contact dispatch directly."
+                : alert.dispatch === "portal_only" ? "Alert recorded in the portal only. Contact your supervisor directly."
+                : "Waiting for a supervisor to acknowledge your alert."}
+            </Text>
+            {alert.location_available !== undefined && <Text style={styles.sentSub}>
+              {alert.location_available ? "GPS coordinates included." : "GPS unavailable."}
+            </Text>}
+          </>
+        ) : !stale && <ActivityIndicator accessibilityLabel="Checking SOS status" size="large" />}
+        {stale && <>
+          <Text accessibilityRole="alert" style={styles.error}>Unable to refresh the alert status. Contact your supervisor directly.</Text>
+          <Pressable onPress={() => setRefresh(value => value + 1)} accessibilityRole="button" style={styles.doneBtn}>
+            <Text style={styles.doneBtnText}>Check again</Text>
+          </Pressable>
+        </>}
+        <Text style={styles.sentSub}>In immediate danger, call emergency services.</Text>
+        <Pressable style={styles.doneBtn} onPress={() => router.canGoBack() ? router.back() : router.replace("/(tabs)")} accessibilityRole="button">
+          <Text style={styles.doneBtnText}>Back to App</Text>
+        </Pressable>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+function NewSos() {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>("standby");
   const [message, setMessage] = useState("");
-  const [alertId, setAlertId] = useState("");
-  const [alert, setAlert] = useState<AlertStatus>();
-  const [stale, setStale] = useState(false);
+  const [recorded, setRecorded] = useState<AlertStatus & { id: string }>();
   const [error, setError] = useState<string | null>(null);
-  const [locationShared, setLocationShared] = useState<boolean | null>(null);
+  const attempt = useRef<ReturnType<typeof createSosAttempt> | null>(null);
+  const busy = useRef(false);
   const [pulseAnim] = useState(() => new Animated.Value(1));
 
   useEffect(() => {
+    if (phase !== "standby") return;
     const pulse = Animated.loop(
       Animated.sequence([
         Animated.timing(pulseAnim, { toValue: 1.18, duration: 800, useNativeDriver: true }),
@@ -36,26 +102,7 @@ export default function SOSScreen() {
     );
     pulse.start();
     return () => pulse.stop();
-  }, [pulseAnim]);
-
-  useEffect(() => {
-    if (!alertId || alert?.status === "resolved") return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const current = await api<AlertStatus>(`/sos/${alertId}/status`, { timeoutMs: 8000 });
-        if (cancelled) return;
-        setStale(false);
-        setAlert(current);
-      } catch {
-        if (!cancelled) setStale(true);
-      }
-      if (!cancelled) timer = setTimeout(poll, 5000);
-    };
-    timer = setTimeout(poll, 3000);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [alertId, alert?.status]);
+  }, [pulseAnim, phase]);
 
   const getLocation = async () => {
     try {
@@ -79,56 +126,29 @@ export default function SOSScreen() {
     setPhase("standby");
     setMessage("");
     setError(null);
-    setLocationShared(null);
+    attempt.current = null;
   };
 
   const sendSOS = async () => {
+    if (busy.current) return;
+    busy.current = true;
     setPhase("sending");
     setError(null);
     try {
-      const coords = await Promise.race([getLocation(), new Promise<null>(resolve => setTimeout(() => resolve(null), 4000))]);
-      const created = await api<AlertStatus & { id: string }>("/sos", {
-        timeoutMs: 15000,
-        method: "POST",
-        body: {
-          latitude: coords?.latitude ?? null,
-          longitude: coords?.longitude ?? null,
-          message: message.trim() || undefined,
-        },
-      });
-      setAlertId(created.id);
-      setAlert(created);
-      setLocationShared(Boolean(coords));
+      attempt.current ??= createSosAttempt(message, getLocation);
+      const created = await attempt.current();
+      attempt.current = null;
+      setRecorded(created);
       if (Platform.OS !== "web") Vibration.vibrate([0, 100, 100, 100]);
-      setPhase("sent");
     } catch {
-      setError("Could not confirm that the SOS was recorded. Contact your supervisor directly. In immediate danger, call emergency services.");
+      setError("Could not confirm the SOS. Retry with the same details or check your inbox. Contact your supervisor directly. In immediate danger, call emergency services.");
       setPhase("confirm");
+    } finally {
+      busy.current = false;
     }
   };
 
-  if (phase === "sent") {
-    return (
-      <SafeAreaView style={styles.safe} edges={["top", "bottom"]}>
-        <View style={styles.sentContainer}>
-          <Ionicons name={alert?.status === "active" ? "warning" : "checkmark-circle"} size={80} color={alert?.status === "active" ? theme.colors.danger : theme.colors.verified} />
-          <Text style={styles.sentTitle}>{alert?.status === "resolved" ? "SOS closed" : alert?.status === "acknowledged" ? "SOS acknowledged" : "SOS recorded"}</Text>
-          <Text style={styles.sentSub}>
-            {alert?.status === "resolved" ? "A supervisor closed your alert."
-              : alert?.status === "acknowledged" ? "A supervisor acknowledged your alert."
-              : alert?.dispatch === "unassigned" ? "No authorized supervisor is assigned. Contact dispatch directly."
-              : alert?.dispatch === "portal_only" ? "Alert recorded in the portal only. Contact your supervisor directly."
-              : "Waiting for a supervisor to acknowledge your alert."}
-          </Text>
-          {stale && <Text style={styles.error}>Unable to refresh the alert status.</Text>}
-          <Text style={styles.sentSub}>{locationShared ? "GPS coordinates included." : "GPS unavailable."} In immediate danger, call emergency services.</Text>
-          <Pressable style={styles.doneBtn} onPress={() => router.back()} accessibilityLabel="Back to App" accessibilityRole="button">
-            <Text style={styles.doneBtnText}>Back to App</Text>
-          </Pressable>
-        </View>
-      </SafeAreaView>
-    );
-  }
+  if (recorded) return <SosStatus id={recorded.id} initial={recorded} />;
 
   return (
     <SafeAreaView style={styles.safe} edges={["top", "bottom"]}>
@@ -184,7 +204,8 @@ export default function SOSScreen() {
               placeholderTextColor={theme.colors.textTertiary}
               multiline
               numberOfLines={3}
-              editable={phase !== "sending"}
+              maxLength={500}
+              editable={phase !== "sending" && !error}
             />
 
             {error && <Text style={styles.error}>{error}</Text>}
@@ -197,12 +218,12 @@ export default function SOSScreen() {
                 </View>
               ) : (
                 <>
-                  <Pressable style={styles.sendBtn} onPress={sendSOS} accessibilityLabel="Send SOS Now" accessibilityRole="button">
+                  <Pressable style={styles.sendBtn} onPress={sendSOS} accessibilityLabel={error ? "Retry SOS" : "Send SOS Now"} accessibilityRole="button">
                     <Ionicons name="alert-circle" size={20} color="#fff" />
-                    <Text style={styles.sendBtnText}>Send SOS Now</Text>
+                    <Text style={styles.sendBtnText}>{error ? "Retry SOS" : "Send SOS Now"}</Text>
                   </Pressable>
-                  <Pressable style={styles.cancelBtn} onPress={cancelSOS} accessibilityLabel="Cancel SOS" accessibilityRole="button">
-                    <Text style={styles.cancelBtnText}>Cancel</Text>
+                  <Pressable style={styles.cancelBtn} onPress={cancelSOS} accessibilityLabel={error ? "Back to standby" : "Cancel SOS"} accessibilityRole="button">
+                    <Text style={styles.cancelBtnText}>{error ? "Back to standby" : "Cancel"}</Text>
                   </Pressable>
                 </>
               )}
@@ -280,7 +301,7 @@ const styles = StyleSheet.create({
   sendBtnText: { color: "#fff", fontSize: 17, fontWeight: "700" },
   cancelBtn: { paddingVertical: 14, alignItems: "center" },
   cancelBtnText: { color: theme.colors.textSecondary, fontSize: 16 },
-  sentContainer: { flex: 1, alignItems: "center", justifyContent: "center", padding: 36, gap: 16 },
+  sentContainer: { flexGrow: 1, alignItems: "center", justifyContent: "center", padding: 36, gap: 16 },
   sentTitle: { color: theme.colors.text, fontSize: 32, fontWeight: "700" },
   sentSub: {
     color: theme.colors.textSecondary, fontSize: 16,

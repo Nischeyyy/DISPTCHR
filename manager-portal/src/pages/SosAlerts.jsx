@@ -13,7 +13,8 @@ export default function SosAlerts() {
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState('active');
-  const [acting, setActing] = useState(null);
+  const [acting, setActing] = useState(new Set());
+  const [actionError, setActionError] = useState('');
   const [loadError, setLoadError] = useState('');
 
   const sequence = useRef(0);
@@ -44,14 +45,21 @@ export default function SosAlerts() {
     return () => { cancelled = true; sequence.current++; clearTimeout(timer); };
   }, [load, tab]);
 
-  async function ack(id) {
-    setActing(id);
-    try { await api.sosAck(id); await load(); } catch (err) { alert(err.message); } finally { setActing(null); }
-  }
-
-  async function resolve(id) {
-    setActing(id);
-    try { await api.sosResolve(id); await load(); } catch (err) { alert(err.message); } finally { setActing(null); }
+  async function respond(id, action) {
+    setActing(ids => new Set(ids).add(id));
+    setActionError('');
+    try {
+      await action(id);
+    } catch {
+      setActionError('Could not confirm your response. Check the latest alert status before trying again.');
+    } finally {
+      await load();
+      setActing(ids => {
+        const next = new Set(ids);
+        next.delete(id);
+        return next;
+      });
+    }
   }
 
   const list = tab === 'active' ? active : history;
@@ -77,13 +85,14 @@ export default function SosAlerts() {
 
       <div className="flex gap-2 mb-6">
         {['active', 'history'].map(t => (
-          <button key={t} disabled={!!acting} onClick={() => setTab(t)}
+          <button key={t} disabled={acting.size > 0} onClick={() => { setActionError(''); setTab(t); }}
             className={`px-5 py-2 rounded-full text-sm font-medium transition-colors ${tab === t ? 'bg-gray-900 text-white shadow-sm' : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'}`}>
             {t === 'active' ? `Active Alerts (${active.length})` : 'Resolved History'}
           </button>
         ))}
       </div>
 
+      {actionError && <p role="alert" className="mb-4 text-sm text-red-700">{actionError}</p>}
       {loading ? <div className="text-gray-400 text-sm">Loading…</div> : (
         loadError ? <LoadFailure message={loadError} onRetry={load} /> : !list.length ? (
           <EmptyState
@@ -107,6 +116,12 @@ export default function SosAlerts() {
                         <p className="font-bold text-gray-900 text-lg">{alert.user?.full_name || alert.user_name || 'Unknown Guard'}</p>
                         <Badge status={alert.status} className={isActiveSos(alert) ? 'text-red-600 animate-pulse' : ''} />
                       </div>
+                      {isActiveSos(alert) && <p className="mb-2 text-sm text-gray-700">
+                        {alert.dispatch === 'queued' ? 'Notifications queued at the time of the alert. Delivery is unconfirmed.'
+                          : alert.dispatch === 'portal_only' ? 'Portal only. No email or SMS was queued.'
+                          : alert.dispatch === 'unassigned' ? 'No supervisor was assigned when this alert was sent.'
+                          : 'External notification status unavailable.'}
+                      </p>}
                       {alert.message && <p className="text-gray-700 text-sm mb-3 bg-white/50 inline-block px-3 py-1.5 rounded-lg border border-gray-100 font-medium">"{alert.message}"</p>}
                       <div className="flex flex-wrap gap-x-4 gap-y-2 text-xs text-gray-500 font-mono">
                         <span>Triggered: <strong className="text-gray-700">{sosCreatedAt(alert) ? format(parseISO(sosCreatedAt(alert)), 'MMM d, HH:mm:ss') : '—'}</strong></span>
@@ -125,13 +140,13 @@ export default function SosAlerts() {
                   {tab === 'active' && (
                     <div className="flex gap-2 flex-shrink-0 w-full sm:w-auto mt-2 sm:mt-0 pt-3 sm:pt-0 border-t border-gray-100 sm:border-0">
                       {isActiveSos(alert) && (
-                        <button onClick={() => ack(alert.id)} disabled={acting === alert.id}
+                        <button onClick={() => respond(alert.id, api.sosAck)} disabled={acting.has(alert.id)}
                           className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm bg-blue-50 text-blue-700 hover:bg-blue-100 transition-colors font-medium border border-blue-200">
                           <Check size={16} /> Acknowledge
                         </button>
                       )}
                       {canResolveSos(alert) && (
-                        <button onClick={() => resolve(alert.id)} disabled={acting === alert.id}
+                        <button onClick={() => respond(alert.id, api.sosResolve)} disabled={acting.has(alert.id)}
                           className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm bg-green-50 text-green-700 hover:bg-green-100 transition-colors font-medium border border-green-200">
                           <CheckCheck size={16} /> Mark Resolved
                         </button>

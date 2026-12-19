@@ -5,7 +5,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 type LiquidTabBarProps = {
   state: { index: number; routes: { key: string; name: string }[] };
-  descriptors: Record<string, { options: { tabBarIcon?: (props: { focused: boolean; color: string; size: number }) => React.ReactNode } }>;
+  descriptors: Record<string, { options: { title?: string; tabBarIcon?: (props: { focused: boolean; color: string; size: number }) => React.ReactNode } }>;
   navigateToTab: (routeKey: string) => void;
 };
 
@@ -27,7 +27,7 @@ export function LiquidTabBar({ state, descriptors, navigateToTab }: LiquidTabBar
   return (
     <View pointerEvents="box-none" style={[styles.wrap, { bottom: Math.max(insets.bottom, 14) }]}>
       <View style={styles.bar}>
-        <View style={styles.row}>
+        <View style={styles.row} accessibilityRole="tablist">
           {state.routes.map((route, index) => {
             const { options } = descriptors[route.key];
             const focused = state.index === index;
@@ -46,7 +46,15 @@ export function LiquidTabBar({ state, descriptors, navigateToTab }: LiquidTabBar
               : null;
 
             return (
-              <Pressable key={route.key} onPress={onPress} style={styles.item} hitSlop={0}>
+              <Pressable
+                key={route.key}
+                accessibilityRole="tab"
+                accessibilityLabel={options.title || route.name}
+                accessibilityState={{ selected: focused }}
+                onPress={onPress}
+                style={styles.item}
+                hitSlop={0}
+              >
                 <View style={styles.iconWrap}>{icon}</View>
               </Pressable>
             );

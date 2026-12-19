@@ -138,6 +138,32 @@ without copying the email, password or code into the release record.
 This flow is for active guards. A director resets manager credentials and
 authenticator enrollment through Ds Panel **Access & Roles**.
 
+### SOS rollout
+
+Deploy the API before enabling retries in the new guard app. At startup the API
+adds a unique index on the guard and request ID for alerts that have a request
+ID. No backfill is needed. Older apps still submit distinct requests. Deploy
+the Manager Portal with the updated API.
+
+Each new confirmation gets its own request ID. A retry on the same confirmation
+uses the original message and GPS snapshot. Going back to standby starts a new
+request and does not recall an alert already recorded. A guard who leaves the
+screen can reopen new receipts from Alerts to check the latest status. Past
+receipts without an alert ID remain readable. The snapshot stays in memory and
+does not survive app termination.
+
+Production commits the alert, incident, inbox records and outbound jobs together
+on a MongoDB replica set. Acknowledgement and closure each commit the change,
+guard receipt and push job together. The standalone local development database
+does not provide transactional rollback. Queued jobs do not confirm delivery.
+An interrupted provider response can still require operator review.
+
+On a private test deployment use only a designated test team and isolated
+delivery channels. Verify one recorded incident and one alert after retry,
+manager access by assignment, status after a phone restart, and acknowledgement
+and closure from the manager account. Confirm an unrelated guard cannot read the
+alert. Check push receipts on signed iOS and Android builds before launch.
+
 ### Worker rollout
 
 The API and worker containers default to production. Each worker validates the
