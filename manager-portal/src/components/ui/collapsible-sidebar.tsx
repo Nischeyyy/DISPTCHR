@@ -51,26 +51,38 @@ export function CollapsibleSidebar({
     const panel = rail.current;
     const from = previousWidth.current;
     previousWidth.current = 0;
-    if (!stage || !panel || !from || !stage.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (!stage || !panel || !from || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 
     // Resize the workspace once. During the slide, only composite transforms.
     const to = stage.getBoundingClientRect().width;
     const delta = to - from;
     if (!to || Math.abs(delta) < 1) return;
-    const timing = { duration: 200, easing: "cubic-bezier(.22,.75,.25,1)" };
-    const slide = (element: Element, distance: number) => element.animate(
-      [{ translate: `${distance}px 0` }, { translate: "0px 0" }], timing,
-    );
-    const animations = [
-      stage.animate([
-        { transformOrigin: "right center", transform: `scaleX(${from / to})` },
-        { transformOrigin: "right center", transform: "scaleX(1)" },
-      ], timing),
-      slide(panel, delta),
-      // Keep the icons anchored while the edge and toggle travel together.
-      ...Array.from(panel.querySelectorAll("[data-pinned]"), element => slide(element, -delta)),
-    ];
-    return () => animations.forEach(animation => animation.cancel());
+    // Drive both edges from one frame callback. Independent animations can
+    // finish a frame apart in Safari, leaving a visible seam on reversal.
+    const pinned = panel.querySelectorAll<HTMLElement>("[data-pinned]");
+    const start = performance.now();
+    let frame: number;
+    stage.style.transformOrigin = "right center";
+    const reset = () => {
+      stage.style.transformOrigin = "";
+      stage.style.transform = "";
+      panel.style.translate = "";
+      pinned.forEach(element => { element.style.translate = ""; });
+    };
+    const draw = (now: number) => {
+      const elapsed = Math.max(0, now - start);
+      if (elapsed >= 200) return reset();
+      const offset = delta * (1 - elapsed / 200) ** 3;
+      stage.style.transform = `scale3d(${1 - offset / to}, 1, 1)`;
+      panel.style.translate = `${offset}px 0`;
+      pinned.forEach(element => { element.style.translate = `${-offset}px 0`; });
+      frame = requestAnimationFrame(draw);
+    };
+    draw(start);
+    return () => {
+      cancelAnimationFrame(frame);
+      reset();
+    };
   }, [collapsed, stageRef]);
 
   return (
