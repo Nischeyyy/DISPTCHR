@@ -15,6 +15,7 @@ export const NAV_GROUPS = [
     ]
   },
   {
+    id: 'operations',
     label: 'Operations',
     items: [
       { to: 'guards',      icon: Users,           label: 'Guards', permission: MANAGER_PERMISSIONS.guards },
@@ -27,6 +28,7 @@ export const NAV_GROUPS = [
     ]
   },
   {
+    id: 'management',
     label: 'Management',
     items: [
       { to: 'incidents',   icon: FileText,        label: 'Incidents', permission: MANAGER_PERMISSIONS.incidents },
@@ -34,6 +36,7 @@ export const NAV_GROUPS = [
     ]
   },
   {
+    id: 'admin',
     label: 'Admin',
     items: [
       { to: 'announcements', icon: Megaphone,     label: 'Announcements', permission: MANAGER_PERMISSIONS.announcements },

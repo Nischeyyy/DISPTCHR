@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { WorkspaceDirectory } from './components/WorkspaceBreadcrumb.jsx';
 import Layout from './components/Layout.jsx';
 import { api } from './api/client.js';
 
@@ -64,6 +65,7 @@ export default function App() {
 
         {/* Protected — pathless layout route, children define their own paths */}
         <Route element={<ProtectedLayout company={company} monogram={monogram} />}>
+          <Route path="workspaces/:groupId?" element={<WorkspaceDirectory />} />
           <Route path="dashboard" element={<Dashboard />} />
           <Route path="guards" element={<Guards />} />
           <Route path="badge-verify" element={<BadgeVerify />} />

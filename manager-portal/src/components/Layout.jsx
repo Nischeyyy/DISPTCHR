@@ -1,3 +1,4 @@
+import { WorkspaceBreadcrumb } from './WorkspaceBreadcrumb.jsx';
 import { Outlet, Link, useNavigate, useLocation } from 'react-router-dom';
 import { AlertTriangle, LogOut, X, PhoneCall } from 'lucide-react';
 import { NAV_GROUPS, workspaceNames } from './navigation.js';
@@ -40,7 +41,7 @@ export default function Layout({ initialUser, company, monogram }) {
   const visibleNavGroups = NAV_GROUPS
     .map(group => ({ ...group, items: group.items.filter(item => hasManagerPermission(user, item.permission)) }))
     .filter(group => group.items.length > 0);
-  const currentRouteKey = location.pathname.split('/').filter(Boolean)[0] || 'dashboard';
+  const [currentRouteKey = 'dashboard', groupId] = location.pathname.split('/').filter(Boolean);
   const currentPermission = MANAGER_PERMISSIONS[currentRouteKey];
   const canViewCurrentPage = !currentPermission || hasManagerPermission(user, currentPermission);
 
@@ -117,7 +118,7 @@ export default function Layout({ initialUser, company, monogram }) {
     }
   }
 
-  let currentPageTitle = 'Dashboard';
+  let currentPageTitle;
   for (const group of visibleNavGroups) {
     const found = group.items.find(item => item.to === currentRouteKey);
     if (found) { currentPageTitle = found.label; break; }
@@ -219,24 +220,14 @@ export default function Layout({ initialUser, company, monogram }) {
           </div>
         </header>
 
-        {dashboard ? (
-          <header className="hidden lg:flex min-h-16 items-center justify-center border-b border-border px-8">
-            {wordmark}
-          </header>
-        ) : (
-          <header className="hidden lg:flex items-center justify-between px-8 py-3 bg-white border-b border-gray-100 flex-shrink-0">
-            <div className="flex items-center gap-2 text-sm">
-              <span className="text-gray-400">{company}</span>
-              <span className="text-gray-200">/</span>
-              <span className="font-semibold text-gray-800">{currentPageTitle}</span>
-            </div>
-          </header>
-        )}
+        <header className="hidden lg:flex min-h-16 items-center justify-center border-b border-border px-8">
+          {wordmark}
+        </header>
 
         {/* Page content */}
-        <main className={dashboard ? 'flex-1 overflow-y-auto portal-home' : 'flex-1 overflow-y-auto px-4 py-6 lg:px-8 lg:py-8 bg-(--portal-canvas)'}>
+        <main key={location.pathname} className={dashboard ? 'flex-1 overflow-y-auto portal-home' : 'flex-1 overflow-y-auto px-4 py-6 lg:px-8 lg:py-8 bg-(--portal-canvas)'}>
           {canViewCurrentPage ? (
-            <Outlet context={{ workspaces: workspaceNames(visibleNavGroups), user }} />
+            <Outlet context={{ workspaces: workspaceNames(visibleNavGroups), groups: visibleNavGroups, user }} />
           ) : (
             <section className="max-w-2xl border border-amber-200 bg-amber-50 rounded-xl p-6">
               <h1 className="text-xl font-bold text-gray-900">Access not assigned</h1>
@@ -247,6 +238,7 @@ export default function Layout({ initialUser, company, monogram }) {
             </section>
           )}
         </main>
+        <WorkspaceBreadcrumb groups={visibleNavGroups} route={currentRouteKey} groupId={groupId} />
       </div>
     </div>
   );
