@@ -401,10 +401,11 @@ def normalize_manager_permissions(values: Optional[List[str]]) -> list[str]:
     return sorted({value for value in values if value in MANAGER_PERMISSION_KEYS})
 
 
-def enforce_manager_permission(user: dict, permission: str) -> None:
+def enforce_manager_permission(user: dict, permission: str | tuple[str, ...]) -> None:
     if user.get("role") != "admin":
         return
-    if permission not in normalize_manager_permissions(user.get("manager_permissions")):
+    choices = (permission,) if isinstance(permission, str) else permission
+    if set(choices).isdisjoint(normalize_manager_permissions(user.get("manager_permissions"))):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This manager access level is disabled")
 
 
@@ -428,21 +429,57 @@ async def managers_with_permission_for_assignment(
     project_id: Optional[str] = None,
 ) -> list[dict]:
     managers = await active_managers_with_permission(permission, projection)
-    assignment = None
+    # Operational alerts follow the project. Scheduling actions on a record
+    # that explicitly links both locations require both assignments.
+    locations = []
     if project_id:
-        assignment = await db.projects.find_one(
-            {"id": project_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1},
+        locations.append((db.projects, project_id))
+    if site_id and (not project_id or permission == "scheduling.manage"):
+        locations.append((db.sites, site_id))
+    for collection, location_id in locations:
+        assignment = await collection.find_one(
+            {"id": location_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1},
         )
-    elif site_id:
-        assignment = await db.sites.find_one(
-            {"id": site_id}, {"_id": 0, "assignment_scope": 1, "manager_ids": 1},
-        )
-    if (site_id or project_id) and not assignment:
-        return []
-    if not assignment or assignment.get("assignment_scope", "all") == "all":
-        return managers
-    allowed = set(assignment.get("manager_ids") or [])
-    return [manager for manager in managers if manager["id"] in allowed]
+        if not assignment:
+            return []
+        if assignment.get("assignment_scope", "all") != "all":
+            allowed = set(assignment.get("manager_ids") or [])
+            managers = [manager for manager in managers if manager["id"] in allowed]
+    return managers
+
+
+def manager_record_filter(site_ids, project_ids, *, allow_unassigned=False, scheduling=False):
+    """Match operational records by project first and site-only records by site."""
+    project = {"project_id": {"$in": project_ids}}
+    if scheduling:
+        # Match require_manager_assignment_access for explicitly linked shifts.
+        project["site_id"] = {"$in": [None, *site_ids]}
+    branches = [{"site_id": {"$in": site_ids}, "project_id": None}, project]
+    if allow_unassigned:
+        # MongoDB equality with null also includes absent legacy fields.
+        branches.append({"site_id": None, "project_id": None})
+    return {"$or": branches}
+
+
+async def attach_assignment_names(records, site_ids, *, include_guard=False):
+    """Attach display names without disclosing assignment or employee details."""
+    if not records:
+        return
+    visible_sites = set(site_ids)
+    targets = [("site", db.sites, "name"), ("project", db.projects, "name")]
+    if include_guard:
+        targets.append(("user", db.users, "full_name"))
+    for key, collection, field in targets:
+        id_key = key + "_id"
+        ids = {row[id_key] for row in records if row.get(id_key)}
+        if key == "site":
+            ids.intersection_update(visible_sites)
+        names = {}
+        if ids:
+            rows = await collection.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, field: 1}).to_list(len(ids))
+            names = {row["id"]: row for row in rows}
+        for row in records:
+            row[key] = names.get(row.get(id_key))
 
 
 def manager_assignment_filter(manager_id: str) -> dict:
@@ -550,14 +587,14 @@ async def require_manager_record_access(
     *,
     allow_unassigned: bool = False,
 ) -> None:
-    """Allow records attached to any site or project assigned to this manager."""
+    """A site assignment cannot override a restricted or missing project."""
     if project_id:
         project = await db.projects.find_one({
             "$and": [{"id": project_id}, manager_assignment_filter(manager["id"])],
         }, {"_id": 1})
         if project:
             return
-    if site_id:
+    elif site_id:
         site = await db.sites.find_one({
             "$and": [{"id": site_id}, manager_assignment_filter(manager["id"])],
         }, {"_id": 1})
@@ -594,13 +631,14 @@ async def scan_upload_or_reject(file_name: str, contents: bytes) -> None:
         raise HTTPException(503, "The upload could not be safety-checked. Try again later.") from exc
 
 
-def required_manager_permission(path: str) -> Optional[str]:
+def required_manager_permission(path: str) -> str | tuple[str, ...] | None:
     normalized = path.removeprefix("/api")
     permission_routes = (
         ("/admin/dashboard", "dashboard.view"),
         ("/admin/employee-badge", "guards.manage"),
         ("/admin/guards", "guards.manage"),
         ("/admin/sites", "sites.manage"),
+        ("/admin/site-attachments/", ("sites.manage", "scheduling.manage")),
         ("/admin/scheduling", "scheduling.manage"),
         ("/admin/shifts", "scheduling.manage"),
         ("/admin/open-shifts", "scheduling.manage"),
@@ -3593,15 +3631,8 @@ async def admin_dashboard(admin=Depends(require_admin), time_zone: str = "UTC"):
     permissions = normalize_manager_permissions(admin.get("manager_permissions"))
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
-    assignment_filter = {"$or": [
-        {"site_id": {"$in": allowed_site_ids}, "project_id": None},
-        {"project_id": {"$in": allowed_project_ids}},
-    ]}
-    unassigned_incident_filter = {"$or": [
-        *assignment_filter["$or"],
-        {"site_id": None, "project_id": None},
-        {"site_id": {"$exists": False}, "project_id": {"$exists": False}},
-    ]}
+    assignment_filter = manager_record_filter(allowed_site_ids, allowed_project_ids)
+    unassigned_incident_filter = manager_record_filter(allowed_site_ids, allowed_project_ids, allow_unassigned=True)
     assigned_guard_ids = await db.shifts.distinct("user_id", assignment_filter)
     total_guards = await db.users.count_documents({"role": "employee", "id": {"$in": assigned_guard_ids}})
     # Group by local calendar day, including across DST transitions. Only
@@ -3701,14 +3732,21 @@ async def admin_get_guard(guard_id: str, admin=Depends(require_admin)):
     )
     if not guard:
         raise HTTPException(404, "Guard not found")
-    recent_shifts = await db.shifts.find({"user_id": guard_id}, {"_id": 0}).sort("start", -1).to_list(10)
-    for s in recent_shifts:
-        s["site"] = await db.sites.find_one({"id": s.get("site_id")}, {"_id": 0}) if s.get("site_id") else None
-        s["project"] = await db.projects.find_one({"id": s.get("project_id")}, {"_id": 0}) if s.get("project_id") else None
-    recent_clock = await db.timeclock.find(
-        {"user_id": guard_id},
-        {**NO_DUTY_PINGS, "_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
-    ).sort("clock_in", -1).to_list(10)
+    permissions = normalize_manager_permissions(admin.get("manager_permissions"))
+    recent_shifts = recent_clock = None
+    if "scheduling.manage" in permissions or "timeclock.manage" in permissions:
+        sites = await assigned_site_ids(admin, include_inactive=True)
+        projects = await assigned_project_ids(admin, include_inactive=True)
+        if "scheduling.manage" in permissions:
+            recent_shifts = await db.shifts.find(
+                {"user_id": guard_id, **manager_record_filter(sites, projects, scheduling=True)}, {"_id": 0},
+            ).sort("start", -1).to_list(10)
+            await attach_assignment_names(recent_shifts, sites)
+        if "timeclock.manage" in permissions:
+            recent_clock = await db.timeclock.find(
+                {"user_id": guard_id, **manager_record_filter(sites, projects)},
+                {**NO_DUTY_PINGS, "_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+            ).sort("clock_in", -1).to_list(10)
     equipment = await db.equipment.find({"user_id": guard_id}, {"_id": 0}).to_list(20)
     documents = await db.wallet_documents.find({"user_id": guard_id}, {"_id": 0}).sort("created_at", -1).to_list(50)
     onboarding = await db.onboarding.find_one({"user_id": guard_id}, {"_id": 0})
@@ -3770,16 +3808,15 @@ async def admin_list_sites(admin=Depends(require_admin)):
 
 @api.get("/admin/site-attachments/{attachment_id}")
 async def admin_download_assignment_attachment(attachment_id: str, admin=Depends(require_admin)):
-    permissions = set(normalize_manager_permissions(admin.get("permissions")))
-    if not permissions.intersection({"sites.manage", "scheduling.manage"}):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Site or scheduling access is required")
     attachment = await db.site_project_attachments.find_one({"id": attachment_id}, {"_id": 0})
     if not attachment:
         raise HTTPException(404, "Attachment not found")
     if attachment["owner_type"] == "site":
         await require_assigned_site(admin, attachment["owner_id"])
-    else:
+    elif attachment["owner_type"] == "project":
         await require_assigned_project(admin, attachment["owner_id"], include_inactive=True)
+    else:
+        raise HTTPException(404, "Attachment not found")
     contents, _ = await storage.get(attachment["storage_key"])
     verify_file_bytes(contents, attachment)
     return Response(content=contents, media_type=attachment["content_type"], headers={
@@ -3825,9 +3862,7 @@ async def admin_list_shifts(
     allowed_project_ids = await assigned_project_ids(admin)
     if site_id and site_id not in allowed_site_ids:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This site is not assigned to your manager account")
-    access_query = {"$or": [
-        {"site_id": {"$in": allowed_site_ids}}, {"project_id": {"$in": allowed_project_ids}},
-    ]}
+    access_query = manager_record_filter(allowed_site_ids, allowed_project_ids, scheduling=True)
     q: dict = {"$and": [access_query, {"site_id": site_id}]} if site_id else access_query
     if user_id: q["user_id"] = user_id
     if shift_status: q["status"] = shift_status
@@ -3836,15 +3871,7 @@ async def admin_list_shifts(
         if from_date: q["start"]["$gte"] = from_date
         if to_date: q["start"]["$lte"] = to_date
     shifts = await db.shifts.find(q, {"_id": 0}).sort("start", -1).to_list(500)
-    if shifts:
-        sids = list({s.get("site_id") for s in shifts if s.get("site_id")})
-        uids = list({s["user_id"] for s in shifts})
-        sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(200)}
-        pids = list({s.get("project_id") for s in shifts if s.get("project_id")})
-        pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(500)}
-        um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(500)}
-        for s in shifts:
-            s["site"] = sm.get(s.get("site_id")); s["project"] = pm.get(s.get("project_id")); s["user"] = um.get(s["user_id"])
+    await attach_assignment_names(shifts, allowed_site_ids, include_guard=True)
     return {"shifts": shifts}
 
 
@@ -3963,16 +3990,11 @@ async def admin_delete_shift(shift_id: str, admin=Depends(require_admin)):
 async def admin_list_open_shifts(admin=Depends(require_admin)):
     allowed_site_ids = await assigned_site_ids(admin)
     allowed_project_ids = await assigned_project_ids(admin)
-    shifts = await db.open_shifts.find({"$or": [
-        {"site_id": {"$in": allowed_site_ids}}, {"project_id": {"$in": allowed_project_ids}},
-    ]}, {"_id": 0}).sort("start", 1).to_list(200)
-    if shifts:
-        sids = list({s.get("site_id") for s in shifts if s.get("site_id")})
-        sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(50)}
-        pids = list({s.get("project_id") for s in shifts if s.get("project_id")})
-        pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(200)}
-        for s in shifts:
-            s["site"] = sm.get(s.get("site_id")); s["project"] = pm.get(s.get("project_id")); s["claimed_count"] = len(s.get("claimed_by") or [])
+    access = manager_record_filter(allowed_site_ids, allowed_project_ids, scheduling=True)
+    shifts = await db.open_shifts.find(access, {"_id": 0}).sort("start", 1).to_list(200)
+    await attach_assignment_names(shifts, allowed_site_ids)
+    for shift in shifts:
+        shift["claimed_count"] = len(shift.get("claimed_by") or [])
     return {"shifts": shifts}
 
 
@@ -4086,30 +4108,14 @@ async def admin_list_incidents(
 ):
     assigned_sites = await assigned_site_ids(admin, include_inactive=True)
     assigned_projects = await assigned_project_ids(admin, include_inactive=True)
-    q: dict = {"$or": [
-        {"site_id": {"$in": assigned_sites}},
-        {"project_id": {"$in": assigned_projects}},
-        {"site_id": None, "project_id": None},
-        {"site_id": {"$exists": False}, "project_id": {"$exists": False}},
-    ]}
+    q = manager_record_filter(assigned_sites, assigned_projects, allow_unassigned=True)
     if inc_status: q["status"] = inc_status
     items = await db.incidents.find(
         q, {"_id": 0, "photos": 0, "signature_base64": 0},
     ).sort("created_at", -1).to_list(200)
     for inc in items:
         inc["photo_ids"] = [m["id"] for m in inc.pop("photo_media", None) or [] if m.get("id")]
-    if items:
-        sids = list({i["site_id"] for i in items if i.get("site_id")})
-        pids = list({i["project_id"] for i in items if i.get("project_id")})
-        names = {"_id": 0, "id": 1, "name": 1}
-        if pids:
-            pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, names).to_list(200)}
-            for inc in items:
-                inc["project"] = pm.get(inc.get("project_id"))
-        if sids:
-            sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, names).to_list(200)}
-            for inc in items:
-                inc["site"] = sm.get(inc.get("site_id"))
+    await attach_assignment_names(items, assigned_sites)
     return {"incidents": items}
 
 
@@ -4550,10 +4556,7 @@ async def admin_list_timeclock(
 ):
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
-    q: dict = {"$or": [
-        {"site_id": {"$in": allowed_site_ids}},
-        {"project_id": {"$in": allowed_project_ids}},
-    ]}
+    q = manager_record_filter(allowed_site_ids, allowed_project_ids)
     if user_id: q["user_id"] = user_id
     if active_only: q["clock_out"] = None
     entries = await db.timeclock.find(
@@ -4564,15 +4567,7 @@ async def admin_list_timeclock(
             capture for field, capture in (("selfie_in_media", "clock-in"), ("selfie_out_media", "clock-out"))
             if entry.pop(field, None)
         ]
-    if entries:
-        uids = list({e["user_id"] for e in entries})
-        sids = list({e["site_id"] for e in entries if e.get("site_id")})
-        pids = list({e["project_id"] for e in entries if e.get("project_id")})
-        um = {u["id"]: u for u in await db.users.find({"id": {"$in": uids}}, SENSITIVE_USER_PROJECTION).to_list(200)}
-        sm = {s["id"]: s for s in await db.sites.find({"id": {"$in": sids}}, {"_id": 0}).to_list(50)} if sids else {}
-        pm = {p["id"]: p for p in await db.projects.find({"id": {"$in": pids}}, {"_id": 0}).to_list(50)} if pids else {}
-        for e in entries:
-            e["user"] = um.get(e["user_id"]); e["site"] = sm.get(e.get("site_id")); e["project"] = pm.get(e.get("project_id"))
+    await attach_assignment_names(entries, allowed_site_ids, include_guard=True)
     return {"entries": entries}
 
 
@@ -4769,12 +4764,7 @@ async def own_sos_status(alert_id: str, user=Depends(get_current_user)):
 async def list_sos_active(admin=Depends(require_admin)):
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
-    access_filter = {"$or": [
-        {"site_id": {"$in": allowed_site_ids}},
-        {"project_id": {"$in": allowed_project_ids}},
-        {"site_id": None, "project_id": None},
-        {"site_id": {"$exists": False}, "project_id": {"$exists": False}},
-    ]}
+    access_filter = manager_record_filter(allowed_site_ids, allowed_project_ids, allow_unassigned=True)
     alerts = await db.sos_alerts.find(
         {"$and": [access_filter, {"status": {"$in": ["active", "acknowledged"]}}]}, {"_id": 0}
     ).sort("created_at", -1).to_list(None)
@@ -4792,12 +4782,8 @@ async def list_sos_active(admin=Depends(require_admin)):
 async def sos_history(admin=Depends(require_admin)):
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
-    alerts = await db.sos_alerts.find({"status": "resolved", "$or": [
-        {"site_id": {"$in": allowed_site_ids}},
-        {"project_id": {"$in": allowed_project_ids}},
-        {"site_id": None, "project_id": None},
-        {"site_id": {"$exists": False}, "project_id": {"$exists": False}},
-    ]}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    access = manager_record_filter(allowed_site_ids, allowed_project_ids, allow_unassigned=True)
+    alerts = await db.sos_alerts.find({**access, "status": "resolved"}, {"_id": 0}).sort("created_at", -1).to_list(100)
     return {"alerts": alerts}
 
 
@@ -4954,10 +4940,7 @@ async def live_locations(admin=Depends(require_admin)):
     site_ids = await assigned_site_ids(admin)
     project_ids = await assigned_project_ids(admin)
     active_entries = await db.timeclock.find(
-        {"clock_out": None, "$or": [
-            {"project_id": {"$in": project_ids}},
-            {"project_id": None, "site_id": {"$in": site_ids}},
-        ]},
+        {"clock_out": None, **manager_record_filter(site_ids, project_ids)},
         {"_id": 0, "user_id": 1, "site_id": 1, "project_id": 1, "clock_in": 1,
          "clock_in_lat": 1, "clock_in_lng": 1, "last_ping_lat": 1, "last_ping_lng": 1,
          "last_ping_ts": 1, "last_ping_accuracy_m": 1},
@@ -5055,7 +5038,9 @@ async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(get_curr
         raise HTTPException(400, "An active swap request for this shift already exists") from exc
     swap.pop("_id", None)
     swap.pop("active_shift_id", None)
-    managers = await active_managers_with_permission("scheduling.manage", {"id": 1, "_id": 0})
+    managers = await managers_with_permission_for_assignment(
+        "scheduling.manage", {"id": 1, "_id": 0}, swap.get("site_id"), swap.get("project_id"),
+    )
     admin_ids = [manager["id"] for manager in managers]
     await notif.save_inapp(db, admin_ids, "Shift swap requested", "Review pending swaps in the Manager Portal.", category="swap")
     return swap
@@ -5084,7 +5069,9 @@ async def volunteer_swap(swap_id: str, user=Depends(get_current_user)):
     )
     if not swap:
         raise HTTPException(409, "Another guard already volunteered for this swap")
-    managers = await active_managers_with_permission("scheduling.manage", {"id": 1, "_id": 0})
+    managers = await managers_with_permission_for_assignment(
+        "scheduling.manage", {"id": 1, "_id": 0}, swap.get("site_id"), swap.get("project_id"),
+    )
     admin_ids = [manager["id"] for manager in managers]
     await notif.save_inapp(db, admin_ids, "Swap volunteer", "A shift swap is awaiting approval.", category="swap")
     await notif.save_inapp(db, [swap["requester_id"]], "Swap volunteer",
@@ -5113,9 +5100,8 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
 
     async def decide(session):
         swap = await db.shift_swaps.find_one(
-            {"id": swap_id, "status": "accepted", "$or": [
-                {"site_id": {"$in": allowed_site_ids}}, {"project_id": {"$in": allowed_project_ids}},
-            ]}, session=session,
+            {"id": swap_id, "status": "accepted",
+             **manager_record_filter(allowed_site_ids, allowed_project_ids, scheduling=True)}, session=session,
         )
         if not swap:
             raise HTTPException(404, "Swap not found or not in 'accepted' state")
@@ -5170,10 +5156,7 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
 
 @api.get("/admin/shift-swaps")
 async def admin_list_swaps(admin=Depends(require_admin), status: Optional[str] = None):
-    q: dict = {"$or": [
-        {"site_id": {"$in": await assigned_site_ids(admin)}},
-        {"project_id": {"$in": await assigned_project_ids(admin)}},
-    ]}
+    q = manager_record_filter(await assigned_site_ids(admin), await assigned_project_ids(admin), scheduling=True)
     if status:
         q["status"] = status
     swaps = await db.shift_swaps.find(q, {"_id": 0, "active_shift_id": 0}).sort("created_at", -1).to_list(100)

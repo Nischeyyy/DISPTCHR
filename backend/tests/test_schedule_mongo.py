@@ -389,7 +389,7 @@ def test_location_opt_out_serializes_with_pings_and_preserves_attendance(replica
         ping = server.LocationPingIn(timeclock_id="clock", latitude=41, longitude=-70, accuracy_m=3)
         await server.location_ping(ping, guard)
         for entry in [(await server.admin_list_timeclock(ADMIN))["entries"][0],
-                      (await server.admin_get_guard("a", ADMIN))["recent_clock"][0]]:
+                      (await server.admin_get_guard("a", {**ADMIN, "manager_permissions": ["timeclock.manage"]}))["recent_clock"][0]]:
             assert not set(server.DUTY_PING_FIELDS).intersection(entry)
         results = await asyncio.gather(
             server.update_settings(server.SettingsIn(location_sharing=False), guard),
@@ -703,4 +703,46 @@ def test_incomplete_shift_rate_keeps_hours_without_offering_unknown_pay(replica,
             assert stats["earnings_incomplete"] == (rate not in (0, 25))
             if rate in (0, 25):
                 assert stats["week_earnings"] == 8 * rate
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_shared_site_does_not_grant_access_to_private_project(replica, monkeypatch):
+    async def scenario(db):
+        permissions = ["guards.manage", "scheduling.manage", "timeclock.manage"]
+        site_manager = {"id": "other", "manager_permissions": permissions}
+        event_manager = {**ADMIN, "manager_permissions": permissions}
+        await db.projects.insert_one({"id": "event", "name": "Event", "site_id": "site",
+                                      "assignment_scope": "selected", "manager_ids": [ADMIN["id"]]})
+        private = {"id": "private", "site_id": "site", "project_id": "event", "user_id": "a"}
+        shared = {"id": "shared", "site_id": "site", "user_id": "a"}
+        for collection in [db.shifts, db.open_shifts, db.timeclock, db.incidents, db.sos_alerts]:
+            await collection.insert_many([{**row, "status": "active", "clock_out": END} for row in (private, shared)])
+        for collection in [db.incidents, db.sos_alerts]:
+            await collection.insert_one({"id": "unassigned", "user_id": "a", "status": "active"})
+        await db.shift_swaps.insert_one({**private, "status": "accepted"})
+        for rows in [(await server.admin_list_shifts(site_manager, shift_status=None))["shifts"],
+                     (await server.admin_list_open_shifts(site_manager))["shifts"],
+                     (await server.admin_list_timeclock(site_manager))["entries"]]:
+            assert [row["id"] for row in rows] == ["shared"]
+            assert rows[0]["site"] == {"id": "site", "name": "Site"}
+        for rows in [(await server.admin_list_incidents(site_manager, None))["incidents"],
+                     (await server.list_sos_active(site_manager))["alerts"]]:
+            assert {row["id"] for row in rows} == {"shared", "unassigned"}
+        limited = await server.admin_get_guard("a", site_manager)
+        full = await server.admin_get_guard("a", event_manager)
+        none = await server.admin_get_guard("a", ADMIN)
+        for key in ["recent_shifts", "recent_clock"]:
+            assert none[key] is None
+            assert [row["id"] for row in limited[key]] == ["shared"]
+            assert {row["id"] for row in full[key]} == {"private", "shared"}
+        with pytest.raises(HTTPException) as denied:
+            await server.acknowledge_sos("private", site_manager)
+        assert denied.value.status_code == 403
+        with pytest.raises(HTTPException) as missing:
+            await server.admin_swap_decision("private", server.SwapActionIn(action="reject"), site_manager)
+        assert missing.value.status_code == 404
+        await server.require_manager_record_access(event_manager, "site", "event")
+        await db.projects.update_one({"id": "event"}, {"$set": {"manager_ids": []}})
+        assert [row["id"] for row in (await server.admin_get_guard("a", event_manager))["recent_clock"]] == ["shared"]
+
     exercise(replica, monkeypatch, scenario)

@@ -289,7 +289,7 @@ export default function Guards() {
                 {[
                   { id: 'documents', label: 'Documents', count: viewing.documents?.length },
                   { id: 'onboarding', label: 'Onboarding' },
-                  { id: 'shifts', label: 'Recent Shifts', count: viewing.recent_shifts?.length },
+                  ...(Array.isArray(viewing.recent_shifts) ? [{ id: 'shifts', label: 'Recent Shifts', count: viewing.recent_shifts.length }] : []),
                 ].map(tab => (
                   <button
                     key={tab.id}

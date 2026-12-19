@@ -134,3 +134,13 @@ def test_shift_interval_rejects_invalid_or_reversed_values():
     assert reversed_interval.value.status_code == 422
 
     validate_shift_interval("2026-11-23T11:00:00Z", "2026-11-23T12:00:00Z")
+
+
+def test_attachment_requires_site_or_schedule_permission():
+    permission = required_manager_permission("/api/admin/site-attachments/file")
+    assert permission == ("sites.manage", "scheduling.manage")
+    for choice in permission:
+        enforce_manager_permission({"role": "admin", "manager_permissions": [choice]}, permission)
+    with pytest.raises(HTTPException) as denied:
+        enforce_manager_permission({"role": "admin", "manager_permissions": ["dashboard.view"]}, permission)
+    assert denied.value.status_code == 403
