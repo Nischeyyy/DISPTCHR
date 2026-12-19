@@ -42,6 +42,8 @@ Version history resides in `agreement_versions` in the workforce database. The g
 
 ### Scheduling release checks
 
+Directors can retry site and assignment attachments in Manage. A matching file digest for the same site or assignment reuses its existing link after a storage integrity check. New duplicate writes are prevented by a partial unique MongoDB index. Deploy the API first and wait for index creation on all workers. Older duplicate records remain intact. Verify a repeated upload, a revision with different bytes, manager access and storage recovery in staging.
+
 Manager payroll imports accept .xlsx and .xls files up to 10 MB. Select a single worksheet or use Main Sheet (preferred) or Sheet1. Use the master column order with a heading row, dates in Excel format or YYYY-MM-DD, and positive hours in H with up to two decimal places. Save calculated formula values before export. Each preview accepts up to 50,000 rows and 5,000 guards. Save up to 500 guards per request.
 
 The API scans the file and stores the normalized preview for the initiating manager. It expires after 30 minutes and MongoDB removes expired previews asynchronously. The original workbook is not retained. Review each excluded row, unmatched licence, pay rate and pay period before submitting. Drafts start as regular hours with zero withholding. Review overtime and withholding before approval. A licence must match exactly one employee at approval and release.
@@ -50,7 +52,7 @@ New imports record their source file hash and worksheet rows. Duplicate detectio
 
 New assigned and open shifts require an explicit hourly rate. Payroll imports require the manager to supply a rate before review. These changes leave existing rates untouched. Site and project forms must use the same 25–2,000 metre radius limits as clock-in. Review older records above 2,000 metres with dispatch before launch.
 
-The ten isolated scheduling database tests cover concurrent writes, waitlists, overnight projects, cancellations, inactive sites and location access. On physical devices, verify the project location, contact, directions, clock-in boundary and local day across midnight. Confirm an existing claim opens its assigned shift and only a confirmed cancellation releases it.
+The isolated scheduling database tests cover concurrent writes, waitlists, overnight projects, cancellations, inactive sites and location access. On physical devices, verify the project location, contact, directions, clock-in boundary and local day across midnight. Confirm an existing claim opens its assigned shift and only a confirmed cancellation releases it.
 
 Release the updated guard client with the API. Location updates must include the active timeclock ID. Older clients without this field cannot send live positions. For a project shift, only managers with access to that project and the Live Locations permission can see the position. For a site-only shift, site assignment controls access. Verify native tracking stops on clock-out and logout, including when background permission is still pending.
 

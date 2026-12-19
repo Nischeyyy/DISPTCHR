@@ -1,9 +1,10 @@
+import OrbitCta from '@/components/ui/orbit-cta';
+import PlanRadioCards from '@/components/ui/plan-radio-cards';
 import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState } from 'react';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
 import Modal from '../components/Modal.jsx';
-import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
 import { Megaphone, Plus, Trash2, AlertTriangle } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
@@ -22,6 +23,8 @@ export default function Announcements() {
   const [confirmDelete, setConfirmDelete] = useState(null); // announcement object to delete
   const [deleting, setDeleting] = useState(false);
   const [loadError, setLoadError] = useState('');
+
+  const openCreate = () => { setForm(EMPTY); setError(''); setModal(true); };
 
   async function load() {
     try {
@@ -61,12 +64,12 @@ export default function Announcements() {
   return (
     <div>
       <PageHeader title="Announcements" subtitle="Broadcast messages to guards"
-        action={<button className="btn-primary flex items-center gap-2" onClick={() => { setForm(EMPTY); setError(''); setModal(true); }}><Plus size={16} /> New Announcement</button>} />
+        action={<button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> New Announcement</button>} />
 
       {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
-        !announcements.length ? <EmptyState icon={Megaphone} title="No announcements yet" subtitle="Post a message to all guards" /> : (
+        !announcements.length ? <OrbitCta category="messages" title="Post your first announcement" description="Share an update with all guards or choose a site." cta="Write message" onAction={openCreate} /> : (
           <div className="space-y-4">
             {announcements.map(ann => (
               <div key={ann.id} className={`card ${severityBg[ann.severity] || severityBg.info} shadow-sm transition-all hover:shadow-md`}>
@@ -148,15 +151,14 @@ export default function Announcements() {
               <label className="label">Message</label>
               <textarea className="input resize-none" rows={4} value={form.body} onChange={f('body')} required placeholder="Write your message here…" />
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="label">Priority</label>
-                <select className="input" value={form.severity} onChange={f('severity')}>
-                  <option value="info">Normal</option>
-                  <option value="warning">High</option>
-                  <option value="critical">Urgent</option>
-                </select>
-              </div>
+            <div className="space-y-4">
+              <PlanRadioCards label="Priority" value={form.severity}
+                onChange={severity => setForm(prev => ({ ...prev, severity }))}
+                options={[
+                  {value: 'info', name: 'Normal', description: 'Routine updates and reminders.'},
+                  {value: 'warning', name: 'High', description: 'Changes that need attention soon.'},
+                  {value: 'critical', name: 'Urgent', description: 'Time-sensitive instructions for guards.'},
+                ]} />
               <div>
                 <label className="label">Target Site (optional)</label>
                 <select className="input" value={form.site_id} onChange={f('site_id')}>

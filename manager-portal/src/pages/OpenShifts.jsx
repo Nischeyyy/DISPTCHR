@@ -1,3 +1,5 @@
+import { RangeFilter } from '@/components/ui/dual-range-slider';
+import OrbitCta from '@/components/ui/orbit-cta';
 import ToggleSwitch from "@/components/ui/toggle-switch-glass";
 import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState } from 'react';
@@ -14,6 +16,7 @@ import { openShiftPayload } from '../domain/adminForms.js';
 const EMPTY = { site_id: '', project_id: '', start: '', end: '', role: 'Security Guard', pay_rate: '', spots_available: 1, urgent: false };
 
 export default function OpenShifts() {
+  const [duration, setDuration] = useState(null);
   const [shifts, setShifts] = useState([]);
   const [sites, setSites] = useState([]);
   const [projects, setProjects] = useState([]);
@@ -24,6 +27,8 @@ export default function OpenShifts() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
+
+  const openCreate = () => { setForm(EMPTY); setError(''); setModal(true); };
 
   async function load() {
     try {
@@ -58,17 +63,26 @@ export default function OpenShifts() {
   const guardMap = Object.fromEntries(guards.map(g => [g.id, g]));
   const f = (k) => (e) => setForm(p => ({ ...p, [k]: e.target.value }));
 
+  function hours(s) { return (Date.parse(s.end) - Date.parse(s.start)) / 3600000; }
+  const maxHours = shifts.reduce((upper,s) => Math.max(upper, Math.ceil(hours(s)) || 0), duration?.[1] || 0);
+  function inRange(s) { return !duration || (hours(s) >= duration[0] && hours(s) <= duration[1]); }
   return (
     <div>
       <PageHeader title="Open Shifts" subtitle="Marketplace for available shifts"
-        action={<button className="btn-primary flex items-center gap-2" onClick={() => { setForm(EMPTY); setError(''); setModal(true); }}><Plus size={16} /> Post Shift</button>} />
+        action={<button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> Post Shift</button>} />
 
+      {!loading && !loadError && (shifts.length > 1 || duration) &&
+        <RangeFilter label="Shift length" max={maxHours} step={0.25} format={v => v + ' h'}
+          value={duration} onChange={setDuration} />}
       {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
-        !shifts.length ? <EmptyState icon={Briefcase} title="No open shifts posted" subtitle="Post a shift for guards to claim" /> : (
+        !shifts.length && !duration ? (sites.length || projects.length
+          ? <OrbitCta title="Post an open shift" description="Choose a location and let guards claim available spots." cta="Create open shift" onAction={openCreate} />
+          : <EmptyState icon={Briefcase} title="No locations assigned" subtitle="Ask a director to assign a site or project before posting a shift." />)
+        : !shifts.some(inRange) ? <EmptyState icon={Briefcase} title="No open shifts in this range" /> : (
           <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">
-            {shifts.map(s => (
+            {shifts.filter(inRange).map(s => (
               <div key={s.id} className="card space-y-4 hover:border-gray-300 transition-colors">
                 <div className="flex items-start justify-between">
                   <div>

@@ -1,3 +1,5 @@
+import { RangeFilter } from '@/components/ui/dual-range-slider';
+import OrbitCta from '@/components/ui/orbit-cta';
 import ToggleSwitch from "@/components/ui/toggle-switch-glass";
 import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState, useMemo } from 'react';
@@ -31,6 +33,7 @@ const EMPTY = {
 };
 
 export default function Payroll() {
+  const [hours, setHours] = useState(null);
   const [entries, setEntries] = useState([]);
   const [guards, setGuards] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -226,6 +229,7 @@ export default function Payroll() {
         api.payrollPreferences(),
       ]);
       setSelectedIds(new Set());
+      setHours(null);
       setEntries(pd.periods || pd.entries || []);
       setGuards(gd.guards || []);
       setFeatures({ ...DEFAULT_FEATURES, ...(preferences.features || {}) });
@@ -405,7 +409,9 @@ export default function Payroll() {
   }
 
   // ── Filtered + sorted entries ──
+  const maxHours = entries.reduce((max, e) => Math.max(max, Math.ceil(totalHours(e))), 0);
   const displayedEntries = [...entries]
+    .filter(e => !hours || (totalHours(e) >= hours[0] && totalHours(e) <= hours[1]))
     .filter(e => filterGuardIds.length === 0 || filterGuardIds.includes(e.user_id))
     .filter(e => {
       if (!searchText) return true;
@@ -745,13 +751,18 @@ export default function Payroll() {
         ) : null;
       })()}
 
+      {!loading && !loadError && entries.length > 1 && <RangeFilter label="Total hours" max={maxHours}
+        step={0.25} format={v => v + ' h'} value={hours}
+        onChange={next => { setSelectedIds(new Set()); setHours(next); }} />}
       {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
         !displayedEntries.length ? (
-          entries.length && (filterGuardIds.length > 0 || filterStatus || searchText)
-            ? <div className="text-center py-12 text-gray-400 text-sm">No entries match your filters. <button className="underline text-gray-500 hover:text-gray-800" onClick={() => { setFilterGuardIds([]); setFilterStatus(''); setSearchText(''); }}>Clear filters</button></div>
-            : <EmptyState icon={DollarSign} title="No payroll entries" />
+          filterGuardIds.length > 0 || filterStatus || searchText || hours
+            ? <div className="text-center py-12 text-gray-400 text-sm">No entries match your filters. <button className="underline text-gray-500 hover:text-gray-800" onClick={() => { setFilterGuardIds([]); setFilterStatus(''); setSearchText(''); setHours(null); }}>Clear filters</button></div>
+            : guards.length ? <OrbitCta category="payroll" title="Start your first pay period"
+                description="Choose a guard, enter their hours and review the pay calculation." cta="Add payroll entry" onAction={openCreate} />
+              : <EmptyState icon={DollarSign} title="No payroll entries" subtitle="An employee account is needed to add a payroll entry." />
         ) : (
           <div className="card p-0 overflow-hidden">
             <div className="overflow-x-auto">

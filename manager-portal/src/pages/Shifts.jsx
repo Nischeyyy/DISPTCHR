@@ -1,3 +1,5 @@
+import { RangeFilter } from '@/components/ui/dual-range-slider';
+import OrbitCta from '@/components/ui/orbit-cta';
 import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useEffect, useState, useCallback } from 'react';
 import AssignmentFields from '../components/AssignmentFields.jsx';
@@ -15,6 +17,7 @@ import { shiftInputTime, shiftPayload } from '../domain/adminForms.js';
 const EMPTY = { user_id: '', site_id: '', project_id: '', start: '', end: '', pay_rate: '', role: 'Security Guard', status: 'scheduled', notes: '' };
 
 export default function Shifts() {
+  const [duration, setDuration] = useState(null);
   const [shifts, setShifts] = useState([]);
   const [guards, setGuards] = useState([]);
   const [sites, setSites] = useState([]);
@@ -70,6 +73,7 @@ export default function Shifts() {
   const f = (k) => (e) => setForm(p => ({ ...p, [k]: e.target.value }));
 
   const filtered = shifts.filter(s => {
+    if (!inRange(s)) return false;
     const g = guardMap[s.user_id];
     const st = siteMap[s.site_id];
     const q = search.toLowerCase();
@@ -77,20 +81,29 @@ export default function Shifts() {
     return !search || (g?.full_name?.toLowerCase().includes(q) || st?.name?.toLowerCase().includes(q) || project?.name?.toLowerCase().includes(q));
   });
 
+  function hours(s) { return (Date.parse(s.end) - Date.parse(s.start)) / 3600000; }
+  const maxHours = shifts.reduce((upper,s) => Math.max(upper, Math.ceil(hours(s)) || 0), duration?.[1] || 0);
+  function inRange(s) { return !duration || (hours(s) >= duration[0] && hours(s) <= duration[1]); }
   return (
     <div>
       <PageHeader title="Shifts" subtitle={`${shifts.length} scheduled`}
         action={<button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> New Shift</button>} />
 
-      <div className="relative mb-5 w-80">
+      <div className="relative mb-5 w-full max-w-sm">
         <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
         <input value={search} onChange={e => setSearch(e.target.value)} className="input pl-9 rounded-full bg-white shadow-sm" placeholder="Search guards or sites…" />
       </div>
 
+      {!loading && !loadError && (shifts.length > 1 || duration) &&
+        <RangeFilter label="Shift length" max={maxHours} step={0.25} format={v => v + ' h'}
+          value={duration} onChange={setDuration} />}
       {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
-        !filtered.length ? <EmptyState icon={Calendar} title="No shifts scheduled" /> : (
+        !shifts.length && !search && !duration ? (guards.length && (sites.length || projects.length)
+          ? <OrbitCta title="Schedule your first shift" description="Choose a guard, their work location and their shift times." cta="Schedule shift" onAction={openCreate} />
+          : <EmptyState icon={Calendar} title="No shifts scheduled" subtitle="Scheduling requires a guard and an assigned site or project." />)
+        : !filtered.length ? <EmptyState icon={Calendar} title="No matching shifts" /> : (
           <div className="card p-0 overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full">

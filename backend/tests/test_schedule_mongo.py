@@ -1,5 +1,6 @@
 """Integration tests using a new loopback replica set and independent database clients."""
 import asyncio
+import io
 import os
 import shutil
 import socket
@@ -13,6 +14,7 @@ import pytest
 from fastapi import HTTPException
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import MongoClient
+from starlette.datastructures import Headers
 
 import server
 import scheduling
@@ -86,6 +88,58 @@ async def assign(uid, start=START, end=END, manager=ADMIN):
 async def open_shift():
     return await server.admin_create_open_shift(
         server.AdminCreateOpenShiftIn(start=START, end=END, site_id="site", pay_rate=25), ADMIN)
+
+
+def test_attachment_retry_is_scoped_and_concurrent(replica, monkeypatch):
+    async def scenario(db):
+        await db.projects.insert_one({"id": "event", "assignment_scope": "all"})
+        objects = {}
+        ready = asyncio.Event()
+
+        async def put(key, contents, media):
+            objects[key] = (contents, media)
+            if len(objects) >= 2:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), timeout=5)
+
+        async def get(key):
+            return objects[key]
+
+        async def delete(key):
+            del objects[key]
+
+        monkeypatch.setattr(server, "scan_upload_or_reject", AsyncMock())
+        monkeypatch.setattr(server.storage, "put", put)
+        monkeypatch.setattr(server.storage, "get", get)
+        monkeypatch.setattr(server.storage, "delete", delete)
+        data = b"%PDF-1.7\nInstructions"
+
+        def upload(owner="site", filename="notice.pdf", content=data):
+            file = server.MultipartFile(io.BytesIO(content), filename=filename,
+                                        headers=Headers({"content-type": "application/pdf"}))
+            return server.save_assignment_attachment(owner, "site" if owner == "site" else "event", file, ADMIN)
+
+        first, second = await asyncio.gather(upload(), upload())
+        assert first == second and "storage_key" not in first and "deduplicated" not in first
+        assert len(objects) == 1
+        assert await upload(filename="renamed.pdf") == first
+        assert (await upload("project"))["id"] != first["id"]
+        assert (await upload(content=data + b" revised"))["id"] != first["id"]
+        assert len(objects) == await db.site_project_attachments.count_documents({}) == 3
+        # Pre-index records retain their original links, even when uploaded again.
+        await db.site_project_attachments.update_one({"id": first["id"]}, {"$unset": {"deduplicated": ""}})
+        assert await upload() == first
+        directory = [{"id": "site"}]
+        await server.add_assignment_attachments(directory, "site")
+        assert len(directory[0]["attachments"]) == 2
+        assert first in directory[0]["attachments"]
+        key = (await db.site_project_attachments.find_one({"id": first["id"]}))["storage_key"]
+        objects[key] = (b"broken", "application/pdf")
+        with pytest.raises(HTTPException) as failure:
+            await upload()
+        assert failure.value.status_code == 503
+
+    exercise(replica, monkeypatch, scenario)
 
 
 def test_reject_inactive_or_unrelated_site_but_allow_cleanup(replica, monkeypatch):

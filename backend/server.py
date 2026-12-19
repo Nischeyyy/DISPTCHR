@@ -499,12 +499,12 @@ async def add_assignment_attachments(records: list[dict], owner_type: Literal["s
     owner_ids = [record["id"] for record in records]
     if not owner_ids:
         return
-    attachments = await db.site_project_attachments.find(
+    attachments = db.site_project_attachments.find(
         {"owner_type": owner_type, "owner_id": {"$in": owner_ids}},
-        {"_id": 0, "storage_key": 0},
-    ).sort("created_at", 1).to_list(5000)
+        {"_id": 0, "storage_key": 0, "deduplicated": 0},
+    ).sort("created_at", 1)
     by_owner: dict[str, list[dict]] = {}
-    for attachment in attachments:
+    async for attachment in attachments:
         by_owner.setdefault(attachment["owner_id"], []).append(attachment)
     for record in records:
         record["attachments"] = by_owner.get(record["id"], [])
@@ -1071,6 +1071,11 @@ async def ensure_indexes():
     await db.projects.create_index([("site_id", 1), ("active", 1), ("name", 1)])
     await db.site_project_attachments.create_index("id", unique=True)
     await db.site_project_attachments.create_index([("owner_type", 1), ("owner_id", 1), ("created_at", 1)])
+    # Historical uploads may already contain repeated files. Keep their IDs and links intact.
+    await db.site_project_attachments.create_index(
+        [("owner_type", 1), ("owner_id", 1), ("sha256", 1)],
+        unique=True, partialFilterExpression={"deduplicated": True},
+    )
     await db.announcements.create_index("id", unique=True)
     await db.incidents.create_index("id", unique=True)
     await db.timeclock.create_index("id", unique=True)
@@ -3230,6 +3235,15 @@ async def control_upload_assignment_attachment(
         return await save_assignment_attachment(owner_type, owner_id, file, control_actor)
 
 
+async def existing_assignment_attachment(identity: dict):
+    existing = await db.site_project_attachments.find_one(
+        identity, {"_id": 0, "deduplicated": 0}, sort=[("created_at", 1)])
+    if existing:
+        contents, _ = await storage.get(existing.pop("storage_key"))
+        verify_file_bytes(contents, existing)
+    return existing
+
+
 async def save_assignment_attachment(owner_type: str, owner_id: str, file: MultipartFile, control_actor: dict):
     collection = db.sites if owner_type == "site" else db.projects
     if not await collection.find_one({"id": owner_id}, {"_id": 1}):
@@ -3245,23 +3259,36 @@ async def save_assignment_attachment(owner_type: str, owner_id: str, file: Multi
     if not valid_site_attachment_signature(file.content_type, contents):
         raise HTTPException(400, "The attachment contents do not match its file type")
     await scan_upload_or_reject(Path(file.filename or "attachment").name, contents)
+    identity = {"owner_type": owner_type, "owner_id": owner_id, "sha256": hashlib.sha256(contents).hexdigest()}
+    existing = await existing_assignment_attachment(identity)
+    if existing:
+        return existing
     attachment_id = str(uuid.uuid4())
     original_name = Path(file.filename or "attachment").name[:240]
     extension = mimetypes.guess_extension(file.content_type) or ""
     storage_key = f"site-project-attachments/{owner_type}/{owner_id}/{attachment_id}{extension}"
     await storage.put(storage_key, contents, file.content_type)
     attachment = {
-        "id": attachment_id, "owner_type": owner_type, "owner_id": owner_id,
+        **identity, "id": attachment_id, "deduplicated": True,
         "file_name": original_name, "content_type": file.content_type, "byte_size": len(contents),
-        "sha256": hashlib.sha256(contents).hexdigest(),
         "storage_key": storage_key, "created_at": iso(now_utc()), "created_by": control_actor["id"],
     }
     try:
         await db.site_project_attachments.insert_one(attachment)
-    except Exception:
+    except DuplicateKeyError:
+        # A parallel upload won. Each attempt has its own random storage key.
         await storage.delete(storage_key)
+        existing = await existing_assignment_attachment(identity)
+        if existing:
+            return existing
+        raise
+    except Exception:
+        # A lost acknowledgement can follow a successful write.
+        if not await db.site_project_attachments.find_one({"id": attachment_id}, {"_id": 1}):
+            await storage.delete(storage_key)
         raise
     attachment.pop("_id", None)
+    attachment.pop("deduplicated", None)
     attachment.pop("storage_key", None)
     return attachment
 
