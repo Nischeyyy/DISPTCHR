@@ -1,6 +1,8 @@
 import asyncio
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
@@ -25,7 +27,9 @@ def test_packaged_release_matches_liveness_and_authenticated_control(monkeypatch
     response = server.Response()
     assert asyncio.run(server.live(response)) == {"status": "ok", "release": "ds-999-2"}
     assert response.headers["Cache-Control"] == "no-store"
+    monkeypatch.setattr(server, "db", SimpleNamespace(command=AsyncMock(return_value={"ok": 1})))
     assert asyncio.run(server.control_health(None))["release"] == "ds-999-2"
+    server.db.command.assert_awaited_once_with("ping")
 
 
 CONFIG = {
