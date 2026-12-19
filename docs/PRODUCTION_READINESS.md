@@ -7,7 +7,7 @@
 
 **Production remains on hold.** The code checks below cover disposable test systems. Live credentials, provider delivery, backup recovery, device signing and a deployed staging environment still need verification.
 
-Production must exclude preview accounts, synthetic records, default passwords and development authentication bypasses. The local workforce preview contains isolated test accounts. Ds Panel uses managed PostgreSQL. Its connection failed during the latest local check, so the contents of that database remain unverified. The source workbook is absent from the current Git tree.
+Production must exclude preview accounts, synthetic records, default passwords and development authentication bypasses. The local workforce preview contains isolated test accounts. Ds Panel uses managed PostgreSQL. The managed connection was restored and the dashboard query matched the latest completed timesheet import in a read-only check. The source workbook is absent from the current Git tree.
 
 ## Verified application gates
 
@@ -23,9 +23,22 @@ Production must exclude preview accounts, synthetic records, default passwords a
 | Cross-application access | Green | The [paired API job](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50045132276) runs the panel client against a pinned workforce backend. It verifies manager and guard creation, assigned sites, scheduling, shift retrieval and immediate access revocation. |
 | Guard application | Green | Assignment, tracking, payroll, session, password recovery and retry tests, lint and TypeScript passed. Device verification remains open. |
 | Native bundles | Green | production-style Expo exports completed for iOS and Android |
-| Integrated local runtime | Blocked | The workforce preview and API are running. The Ds Panel sign-in form loads, but managed PostgreSQL readiness failed. Run `npm run verify:local` in the combined workspace after restoring access. |
+| Integrated local runtime | Green | All six local entry and dependency checks passed on December 19. Recheck with `npm run verify:local` in the combined workspace. Hosted services require separate verification. |
 
 ## Completed full-stack capabilities
+
+### Guard onboarding release checks
+
+Deploy the workforce API and updated guard app together. Old clients that submit only a yes/no flag cannot sign. In Ds Panel Settings, a director or board member must publish the approved employment agreement, confidentiality agreement and workplace safety policy. Each deployment uses its own company identity. A change to the company name requires a new publication. Keep onboarding closed until the company approves and publishes the text.
+
+Verify the following with test accounts in staging.
+
+1. Start with no active version. Confirm the guard can complete other steps and cannot sign.
+2. Publish three approved documents. Open them in the guard app, then replace them from a second director session. A stale signature must fail. Review the updated text and sign with the account name.
+3. Confirm the guard can reopen the signed documents from Onboarding and a manager with guard access can view the matching version, signer, timestamp and fingerprint. A dashboard-only manager must not see the receipt.
+4. Withdraw the version. Confirm a second guard cannot sign and the original signed copy remains accessible after a restart and a backup restore. Archive the approval and recovery evidence.
+
+Version history resides in `agreement_versions` in the workforce database. The guard's onboarding record references the signed version and its content digest. Historical checkbox submissions remain identified as unversioned until the guard reviews and signs a published version. Replacing the text does not automatically require existing signers to sign again.
 
 ### Scheduling release checks
 
@@ -166,7 +179,7 @@ These items cannot truthfully be marked green from source code or a local machin
 1. **Credential rotation:** rotate every MongoDB password and signing/control secret ever pasted into a chat before using production.
 2. Provision managed MongoDB, PostgreSQL, Redis, private S3-compatible storage, ClamAV, backups, point-in-time recovery, monitoring, log retention and alert escalation. Back up the panel database before applying schema 26. Verify recovery in an isolated environment.
 3. **Delivery providers and dispatch line:** configure verified SendGrid, Twilio, Expo Push, and Sentry accounts, provide the real company `DISPATCH_PHONE`, and prove real email, SMS, push, call-link, and error delivery in staging.
-4. **Initial identity:** provision the first real director account and enroll its MFA. No default director exists.
+4. The managed panel database has an enrolled director. Confirm sign-in, MFA and account recovery on the hosted origin. No default director exists.
 5. **Business data** — Approve and import real manager, guard, site, rate, invoice and operational data. Keep preview records out of the import.
 6. **Native ownership:** bind the Expo project, add company-owned Apple and Google signing credentials, validate on physical devices, complete privacy declarations, and submit through company store accounts.
 7. **Network edge:** configure production DNS, TLS, CDN/WAF, exact HTTPS origins, uptime probes, and the public API hostname.

@@ -2,6 +2,7 @@
 JWT-based authentication, shift management, time clock, wallet, incidents, payroll, announcements.
 """
 import asyncio
+import agreements
 import io
 import re
 import os
@@ -878,6 +879,9 @@ class OnboardingEmergencyContactIn(OnboardingInput):
 
 class OnboardingAgreementsIn(OnboardingInput):
     signed: bool = Field(strict=True)
+    revision: int = Field(strict=True, ge=1)
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    name: str = Field(max_length=200)
 
 
 # ============================================================
@@ -2438,7 +2442,7 @@ ONBOARDING_STEPS = [
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
     # The default error includes rejected input, which can be a payroll identifier.
-    if request.url.path.startswith("/api/onboarding/"):
+    if request.url.path.startswith(("/api/onboarding/", "/api/control/agreements")):
         return JSONResponse(status_code=422, content={"detail": "Check the required onboarding fields."})
     return await request_validation_exception_handler(request, exc)
 
@@ -2458,14 +2462,14 @@ def onboarding_progress(user: dict, record: Optional[dict]) -> dict:
     return {"status": status, "completed": completed, "total": total, "percent": completed * 100 // total}
 
 
-async def save_onboarding_step(user, step, *, fields=None, unset=None, document=None):
+async def save_onboarding_step(user, step, *, fields=None, unset=None, document=None, agreement=None):
     """Save a step and its account projection together, including out-of-order finishes."""
     async def save(session):
         # Competing devices must take a fresh snapshot before computing the final step.
         guard = await db.users.find_one_and_update(
             {"id": user["id"], "role": "employee", "access_status": {"$in": ["active", None]}},
             {"$inc": {"onboarding_revision": 1}},
-            projection={"_id": 0, "id": 1, "emergency_contact": 1, "onboarding_complete": 1},
+            projection={"_id": 0, "id": 1, "full_name": 1, "emergency_contact": 1, "onboarding_complete": 1},
             return_document=ReturnDocument.AFTER, session=session,
         )
         if guard is None:
@@ -2473,10 +2477,19 @@ async def save_onboarding_step(user, step, *, fields=None, unset=None, document=
         query = {"user_id": user["id"]}
         record = await db.onboarding.find_one(query, session=session)
         progress = onboarding_progress(guard, record)
-        if progress["status"][step]:
+        previous = (record or {}).get("agreement_receipt")
+        if agreement and previous and (agreement.revision != previous["revision"] or agreement.digest != previous["digest"]):
+            raise HTTPException(409, "An agreement was already signed. Reopen this step to see the receipt.")
+        if progress["status"][step] and (not agreement or previous):
             # A retry after a lost response must not duplicate a document or overwrite payroll data.
             return progress
 
+        now = iso(now_utc())
+        changes = {step: True, "updated_at": now, f"submitted_at.{step}": now}
+        if agreement:
+            if progress["status"][step]:
+                changes["legacy_agreement_at"] = record.get("submitted_at", {}).get(step)
+            changes["agreement_receipt"] = await agreements.accept(db, agreement, guard, COMPANY["name"], now, session)
         if document:
             await db.wallet_documents.insert_one(dict(document), session=session)
         update = {"$set": dict(fields or {})}
@@ -2488,11 +2501,7 @@ async def save_onboarding_step(user, step, *, fields=None, unset=None, document=
             update["$set"]["onboarding_complete"] = True
         if update["$set"]:
             await db.users.update_one({"id": user["id"]}, update, session=session)
-        now = iso(now_utc())
-        await db.onboarding.update_one(
-            query, {"$set": {step: True, "updated_at": now, f"submitted_at.{step}": now}},
-            upsert=True, session=session,
-        )
+        await db.onboarding.update_one(query, {"$set": changes}, upsert=True, session=session)
         return progress
 
     return await schedules.run(save)
@@ -2548,11 +2557,16 @@ async def onboarding_emergency_contact(body: OnboardingEmergencyContactIn, user=
     return await save_onboarding_step(user, "emergency_contact_added", fields={"emergency_contact": body.model_dump()})
 
 
+@api.get("/onboarding/agreements")
+async def onboarding_agreement_copy(user=Depends(onboarding_guard)):
+    return await agreements.guard_copy(db, user, COMPANY["name"])
+
+
 @api.post("/onboarding/agreements", status_code=201)
 async def onboarding_agreements(body: OnboardingAgreementsIn, user=Depends(onboarding_guard)):
     if not body.signed:
         raise HTTPException(400, "Agreements must be signed")
-    return await save_onboarding_step(user, "agreements_signed")
+    return await save_onboarding_step(user, "agreements_signed", agreement=body)
 
 
 # ============================================================
@@ -2805,6 +2819,16 @@ class ControlProjectCreateIn(BaseModel):
     assignment_scope: Literal["all", "selected"] = "all"
     manager_ids: List[str] = Field(default_factory=list, max_length=500)
     active: bool = True
+
+
+@api.get("/control/agreements")
+async def agreement_settings(_actor=Depends(require_control_panel)):
+    return await agreements.settings(db)
+
+
+@api.post("/control/agreements", status_code=201)
+async def publish_agreements(body: agreements.Publication, actor=Depends(require_control_panel)):
+    return await agreements.publish(db, body, actor, COMPANY["name"], iso(now_utc()))
 
 
 @api.get("/control/managers")
@@ -3586,6 +3610,7 @@ async def admin_get_guard(guard_id: str, admin=Depends(require_admin)):
     onboarding = await db.onboarding.find_one({"user_id": guard_id}, {"_id": 0})
     if onboarding or guard.get("emergency_contact"):
         onboarding = {**onboarding_progress(guard, onboarding)["status"],
+                      "agreement_receipt": (onboarding or {}).get("agreement_receipt"),
                       "submitted_at": {step: (onboarding or {}).get("submitted_at", {}).get(step)
                                        for step in ONBOARDING_STEPS},
                       "updated_at": (onboarding or {}).get("updated_at")}

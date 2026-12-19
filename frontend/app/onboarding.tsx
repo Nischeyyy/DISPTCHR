@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, TextInput,
   Modal, KeyboardAvoidingView, Platform, Switch, Image,
@@ -42,6 +42,102 @@ const DOC_TYPES = [
   { id: "photo_id", label: "Government Photo ID" },
 ];
 
+const AGREEMENTS = [
+  ["employment", "Employment agreement"],
+  ["confidentiality", "Confidentiality agreement"],
+  ["safety", "Workplace safety policy"],
+] as const;
+
+type AgreementCopy = {
+  name: string;
+  legacy: boolean;
+  version: null | {
+    revision: number;
+    digest: string;
+    company: string;
+    terms: Record<typeof AGREEMENTS[number][0], string>;
+  };
+  receipt: null | { signed_at: string; signed_by: string };
+};
+
+function AgreementReview({ saving, setSaving, onSaved }: {
+  saving: boolean;
+  setSaving: (saving: boolean) => void;
+  onSaved: (progress: unknown) => void;
+}) {
+  const [copy, setCopy] = useState<AgreementCopy | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [error, setError] = useState("");
+  const [name, setName] = useState("");
+  const [agreed, setAgreed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    api<AgreementCopy>("/onboarding/agreements").then(result => {
+      if (active) setCopy(result);
+    }).catch(reason => {
+      if (active) setError(errorMessage(reason, "Unable to load your agreements."));
+    });
+    return () => { active = false; };
+  }, [attempt]);
+
+  const reload = () => {
+    setError("");
+    setCopy(null);
+    setName("");
+    setAgreed(false);
+    setAttempt(value => value + 1);
+  };
+  if (!copy) return error ? <LoadError message={error} onRetry={reload} /> : <ActivityIndicator />;
+  const { version, receipt } = copy;
+  const sign = async () => {
+    if (!version || receipt || saving || !agreed || !name.trim()) return;
+    setSaving(true);
+    setError("");
+    try {
+      const progress = await api("/onboarding/agreements", { method: "POST", body: {
+        signed: true, name: name.trim(), revision: version.revision, digest: version.digest,
+      } });
+      onSaved(progress);
+    } catch (reason) {
+      setAgreed(false);
+      if (reason instanceof Error && "status" in reason && reason.status === 409) setCopy(null);
+      setError(errorMessage(reason, "Unable to confirm signing. Reopen this step to check your receipt."));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <View>
+    {copy.legacy && <Text style={styles.agreementText}>Your previous acknowledgement has no recorded version.</Text>}
+    {!version ? <>
+      <Text style={styles.label}>No agreements are currently published. Contact your manager.</Text>
+      <Button label="Check again" onPress={reload} />
+    </> : <>
+      <Text style={styles.label}>{version.company} · Version {version.revision}</Text>
+      {receipt && <Text selectable style={styles.agreementText}>
+        Signed by {receipt.signed_by} on {new Date(receipt.signed_at).toLocaleString()}
+      </Text>}
+      {AGREEMENTS.map(([key, title]) => <View key={key} style={styles.agreementBox}>
+        <Text accessibilityRole="header" style={styles.label}>{title}</Text>
+        <Text selectable style={styles.agreementText}>{version.terms[key]}</Text>
+      </View>)}
+      {receipt ? <Text selectable style={styles.agreementText}>Document fingerprint · {version.digest}</Text> : <>
+        <Text style={styles.label}>Type your full name as shown on your account</Text>
+        <Text style={styles.agreementText}>{copy.name}</Text>
+        <TextInput accessibilityLabel="Full name for signature" autoCapitalize="words" editable={!saving}
+          style={styles.input} value={name} maxLength={200} onChangeText={setName} />
+        <View style={styles.switchRow}>
+          <Text style={styles.switchLabel}>I have read and agree to all three documents in version {version.revision}.</Text>
+          <Switch accessibilityLabel="Agree to all three documents" value={agreed} onValueChange={setAgreed}
+            disabled={saving} trackColor={{ false: W.border, true: W.accent }} thumbColor="#FFFFFF" />
+        </View>
+        {!!error && <Text accessibilityRole="alert" style={{ color: W.danger, marginBottom: 12 }}>{error}</Text>}
+        <Button label={saving ? "Saving…" : "Sign agreements"} onPress={sign}
+          disabled={saving || !agreed || !name.trim()} />
+      </>}
+    </>}
+  </View>;
+}
+
 export default function Onboarding() {
   const router = useRouter();
   const [data, setData] = useState<any>(null);
@@ -72,9 +168,6 @@ export default function Onboarding() {
   const [ecPhone, setEcPhone] = useState("");
   const [ecRelation, setEcRelation] = useState("");
 
-  // Agreements
-  const [agreed, setAgreed] = useState(false);
-
   const load = useCallback(async () => {
     setLoading(true);
     setLoadError("");
@@ -104,13 +197,12 @@ export default function Onboarding() {
     setEcName("");
     setEcPhone("");
     setEcRelation("");
-    setAgreed(false);
     setSubmitting(false);
     setUploading(false);
   };
 
   const openStep = (key: string) => {
-    if (data?.status?.[key] || submitting || uploading) return;
+    if ((data?.status?.[key] && key !== "agreements_signed") || submitting || uploading) return;
     resetForms();
     setActiveStep(key);
   };
@@ -229,14 +321,6 @@ export default function Onboarding() {
     });
   };
 
-  const submitAgreements = async () => {
-    if (!agreed) {
-      setFormError("You must agree to the terms to continue.");
-      return;
-    }
-    await submitStep("/onboarding/agreements", { signed: true });
-  };
-
   if (loading) {
     return (
       <SafeAreaView style={styles.safe}>
@@ -279,6 +363,8 @@ export default function Onboarding() {
         </View>
 
         <FlightPathToc steps={STEPS} status={status} activeStep={activeStep} onSelect={openStep} />
+        {status.agreements_signed && <Button label="Review agreements and receipt"
+          onPress={() => openStep("agreements_signed")} />}
       </ScrollView>
 
       <Modal visible={!!activeStep} animationType="slide" transparent onRequestClose={() => { if (!submitting && !uploading) closeStep(); }}>
@@ -382,21 +468,8 @@ export default function Onboarding() {
                 </View>
               )}
 
-              {activeStep === "agreements_signed" && (
-                <View>
-                  <Text style={styles.label}>Employment agreements</Text>
-                  <View style={styles.agreementBox}>
-                    <Text style={styles.agreementText}>
-                      By signing below, you confirm that you have read and agree to the Employment Agreement, Confidentiality Agreement, and Workplace Safety Policy. You acknowledge that your security licence is valid and that you will comply with all site-specific instructions and provincial regulations.
-                    </Text>
-                  </View>
-                  <View style={styles.switchRow}>
-                    <Text style={styles.switchLabel}>I agree to the terms above</Text>
-                    <Switch value={agreed} onValueChange={setAgreed} trackColor={{ false: W.border, true: W.accent }} thumbColor="#FFFFFF" />
-                  </View>
-                  <Button label={submitting ? "Saving…" : "Sign Agreements"} onPress={submitAgreements} disabled={submitting || !agreed} />
-                </View>
-              )}
+              {activeStep === "agreements_signed" && <AgreementReview saving={submitting}
+                setSaving={setSubmitting} onSaved={progress => { setData(progress); closeStep(); }} />}
             </ScrollView>
           </SafeAreaView>
         </KeyboardAvoidingView>
@@ -438,5 +511,5 @@ const styles = StyleSheet.create({
   agreementBox: { backgroundColor: W.card, borderRadius: 12, padding: 14, marginTop: 8 },
   agreementText: { color: W.textSecondary, fontSize: 13, lineHeight: 20 },
   switchRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 20, marginBottom: 20 },
-  switchLabel: { color: W.text, fontSize: 15, fontWeight: "500" },
+  switchLabel: { flex: 1, marginRight: 12, color: W.text, fontSize: 15, fontWeight: "500" },
 });

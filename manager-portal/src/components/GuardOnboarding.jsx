@@ -26,6 +26,7 @@ export default function GuardOnboarding({ record, guard }) {
   const current = steps.find(step => step.id === selection)
     ?? steps.find(step => !status[step.id])
     ?? steps[steps.length - 1];
+  const receipt = record?.agreement_receipt;
   const submittedAt = record?.submitted_at?.[current.id];
 
   return (
@@ -49,6 +50,15 @@ export default function GuardOnboarding({ record, guard }) {
         {submittedAt && <p className="mt-2 text-xs text-gray-600">
           Submitted {format(new Date(submittedAt), 'MMM d, yyyy h:mm a')}
         </p>}
+        {current.id === 'agreements_signed' && status.agreements_signed && (
+          receipt ? <div className="mt-3 space-y-1 text-sm">
+            <p>{receipt.company} · Version {receipt.revision}</p>
+            <p>Signed by {receipt.signed_by}</p>
+            <details><summary className="cursor-pointer">Document fingerprint</summary>
+              <code className="break-all text-xs">{receipt.digest}</code>
+            </details>
+          </div> : <p className="text-sm mt-3">Earlier acknowledgement. No signed version was recorded.</p>
+        )}
         {record?.updated_at && <p className="mt-4 text-xs text-gray-600">
           Onboarding updated {format(new Date(record.updated_at), 'MMM d, yyyy h:mm a')}
         </p>}

@@ -11,12 +11,22 @@ from test_schedule_mongo import exercise, replica  # noqa: F401
 
 pytestmark = pytest.mark.skipif(os.getenv("DISPTCHR_SCHEDULE_TESTS") != "1", reason="Requires mongod")
 
+TERMS = {"employment": "Test employment", "confidentiality": "Test confidentiality", "safety": "Test safety"}
+DIGEST = server.agreements.content_digest(server.COMPANY["name"], TERMS)
+
+
+async def publish(terms=TERMS, revision=0):
+    return await server.publish_agreements(server.agreements.Publication(
+        expected_revision=revision, confirmed=True, terms=terms,
+    ), {"id": "test", "name": "Director"})
+
+
 STEPS = {
     "documents": {"type": "security_licence", "name": "Test card", "number": "00001234", "expiry": "2030-04-30"},
     "sin": {"sin": "000 000 000"},
     "direct-deposit": {"institution": "001", "transit": "00234", "account": "0000123456"},
     "emergency-contact": {"name": "Example", "phone": "4165550100", "relation": "Sibling"},
-    "agreements": {"signed": True},
+    "agreements": {"signed": True, "revision": 1, "digest": DIGEST, "name": "a"},
 }
 
 
@@ -38,6 +48,7 @@ def client():
 @pytest.mark.parametrize("last", STEPS)
 def test_every_finish_order(replica, monkeypatch, last):
     async def scenario(db):
+        await publish()
         guard = await session_headers(db)
         manager = await session_headers(db, "b", manager=True)
         async with client() as api:
@@ -66,6 +77,7 @@ def test_every_finish_order(replica, monkeypatch, last):
 
 def test_duplicate_and_concurrent_steps(replica, monkeypatch):
     async def scenario(db):
+        await publish()
         guard = await session_headers(db)
         await db.users.update_one({"id": "a"}, {"$set": {"emergency_contact": {"name": "Test contact"}}})
         async with client() as api:
@@ -134,4 +146,57 @@ def test_private_upload_visible_only_to_owner_and_permitted_manager(replica, mon
             assert (await api.get(path, headers=manager)).content == contents
             await db.users.update_one({"id": "b"}, {"$set": {"manager_permissions": ["payroll.manage"]}})
             assert (await api.get(path, headers=manager)).status_code == 403
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_versioned_agreements_and_receipt_recovery(replica, monkeypatch):
+    async def scenario(db):
+        guard = await session_headers(db)
+        manager = await session_headers(db, "b", manager=True)
+        other = await session_headers(db, "c")
+        path = "onboarding/agreements"
+        payload = STEPS["agreements"]
+        async with client() as api:
+            assert (await api.get(path, headers=manager)).status_code == 403
+            assert (await api.post("control/agreements", headers=manager, json={
+                "terms": TERMS, "confirmed": True, "expected_revision": 0})).status_code in (401, 503)
+            assert (await api.get(path, headers=guard)).json()["version"] is None
+            assert (await api.post(path, headers=guard, json=payload)).status_code == 409
+            await publish()
+            copy = (await api.get(path, headers=guard)).json()
+            assert copy["version"]["terms"] == TERMS and copy["version"]["digest"] == DIGEST
+            assert "actor" not in copy["version"]
+            for invalid, code in [({"signed": True}, 422), ({**payload, "name": "c"}, 422),
+                                  ({**payload, "signed": False}, 400), ({**payload, "digest": "0" * 64}, 409)]:
+                assert (await api.post(path, headers=guard, json=invalid)).status_code == code
+            assert not await db.onboarding.find_one({})
+            updated = {**TERMS, "safety": "Updated safety"}
+            outcomes = await asyncio.gather(publish(updated, 1), publish(updated, 1), return_exceptions=True)
+            assert sum(isinstance(r, server.HTTPException) and r.status_code == 409 for r in outcomes) == 1
+            assert (await api.post(path, headers=guard, json=payload)).status_code == 409
+            version = (await api.get(path, headers=guard)).json()["version"]
+            valid = {**payload, "revision": 2, "digest": version["digest"]}
+            results = await asyncio.gather(*(api.post(path, headers=guard, json=valid) for _ in range(2)))
+            assert all(r.status_code == 201 for r in results)
+            accepted = (await api.get(path, headers=guard)).json()
+            assert accepted["receipt"]["revision"] == 2
+            assert accepted["receipt"]["signed_by"] == "a"
+            detail = (await api.get("admin/guards/a", headers=manager)).json()["onboarding"]
+            assert detail["agreement_receipt"] == accepted["receipt"]
+            assert detail["submitted_at"]["agreements_signed"] == accepted["receipt"]["signed_at"]
+            await publish(None, 2)
+            assert (await api.get(path, headers=other)).json()["version"] is None
+            assert (await api.post(path, headers=other, json={**valid, "name": "c"})).status_code == 409
+            assert (await api.post(path, headers=guard, json=valid)).status_code == 201
+            assert (await api.get(path, headers=guard)).json() == accepted
+            await db.onboarding.insert_one({"user_id": "c", "agreements_signed": True,
+                                            "submitted_at": {"agreements_signed": "previous"}})
+            await publish(TERMS, 3)
+            legacy = (await api.get(path, headers=other)).json()
+            assert legacy["legacy"] and not legacy["receipt"]
+            assert (await api.post(path, headers=other, json={**payload, "revision": 4, "name": "c"})).status_code == 201
+            assert (await db.onboarding.find_one({"user_id": "c"}))["legacy_agreement_at"] == "previous"
+            assert (await api.get(path, headers=guard)).json() == accepted
+            await db.agreement_versions.update_one({"_id": 2}, {"$set": {"terms.safety": "modified"}})
+            assert (await api.get(path, headers=guard)).status_code == 503
     exercise(replica, monkeypatch, scenario)
