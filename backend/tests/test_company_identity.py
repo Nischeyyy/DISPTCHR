@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 import sys
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -9,6 +10,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from company_identity import company_identity
 import notifications
 import server
+
+
+def test_packaged_release_matches_liveness_and_authenticated_control(monkeypatch, tmp_path):
+    path = tmp_path / "release"
+    monkeypatch.setenv("DISPTCHR_RELEASE", "ds-123-1")
+    assert server.image_release(path) == {}
+    for invalid in ["", "ds-12-0", "ds-123-1\nextra", "unexpected"]:
+        path.write_text(invalid)
+        with pytest.raises(RuntimeError, match="Invalid packaged"):
+            server.image_release(path)
+    path.write_text("ds-999-2")
+    monkeypatch.setattr(server, "IMAGE_RELEASE", server.image_release(path))
+    response = server.Response()
+    assert asyncio.run(server.live(response)) == {"status": "ok", "release": "ds-999-2"}
+    assert response.headers["Cache-Control"] == "no-store"
+    assert asyncio.run(server.control_health(None))["release"] == "ds-999-2"
 
 
 CONFIG = {

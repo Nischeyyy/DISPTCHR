@@ -38,6 +38,10 @@ RUN addgroup --system --gid 10001 disptchr \
     && mkdir -p /app/backend/uploads /var/cache/nginx /var/lib/nginx /var/log/nginx /run/nginx \
     && chown -R disptchr:disptchr /app /srv/manager /var/cache/nginx /var/lib/nginx /var/log/nginx /run/nginx
 
+# Set by the two-repository release build. Runtime settings cannot change this identifier.
+ARG DISPTCHR_RELEASE
+RUN if [ -n "$DISPTCHR_RELEASE" ]; then printf '%s' "$DISPTCHR_RELEASE" > /etc/disptchr-release; fi
+
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \

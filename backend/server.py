@@ -65,6 +65,20 @@ from jobs import enqueue as enqueue_job
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
+
+def image_release(path=Path("/etc/disptchr-release")):
+    try:
+        release = path.read_text(encoding="ascii")
+    except FileNotFoundError:
+        return {}
+    if not re.fullmatch(r"ds-[1-9][0-9]{0,19}-[1-9][0-9]{0,9}", release):
+        raise RuntimeError("Invalid packaged release identifier")
+    return {"release": release}
+
+
+IMAGE_RELEASE = image_release()
+
+
 def _require_env(key: str) -> str:
     """Read a required environment variable; fail fast with a clear message if absent."""
     v = os.environ.get(key)
@@ -1013,8 +1027,9 @@ async def metrics(request: Request):
 
 
 @app.get("/internal/live", include_in_schema=False)
-async def live():
-    return {"status": "ok"}
+async def live(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": "ok", **IMAGE_RELEASE}
 
 
 @api.get("/health")
@@ -2683,7 +2698,7 @@ async def public_organization():
 @api.get("/control/health")
 async def control_health(_control_actor=Depends(require_control_panel)):
     await db.command("ping")
-    return {"status": "ok", "organization": COMPANY}
+    return {"status": "ok", "organization": COMPANY, **IMAGE_RELEASE}
 
 
 @api.get("/control/disposable-check")
