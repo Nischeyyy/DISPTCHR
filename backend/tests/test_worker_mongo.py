@@ -171,6 +171,28 @@ def test_delivery_metrics_exclude_future_retries_and_acknowledged_alerts(monkeyp
     run_disposable(scenario)
 
 
+def test_worker_health_does_not_borrow_another_containers_heartbeat(monkeypatch):
+    import server
+    import worker_status
+    from worker_healthcheck import local_worker_healthy
+
+    async def scenario(db):
+        monkeypatch.setattr(server, "db", db)
+        monkeypatch.setattr(worker_status, "gethostname", lambda: "replica-one")
+        await worker.heartbeat(db)
+        assert await local_worker_healthy(db)
+        monkeypatch.setattr(worker_status, "gethostname", lambda: "replica-two")
+        assert not await local_worker_healthy(db)
+        await worker.heartbeat(db)
+        assert await db.worker_health.count_documents({}) == 2
+        assert await local_worker_healthy(db)
+        await db.worker_health.update_one({"_id": worker_status.instance_id()},
+            {"$set": {"heartbeat_at": (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()}})
+        assert not await local_worker_healthy(db)
+        assert (await server.collect_delivery_metrics())[1] < 90
+    run_disposable(scenario)
+
+
 def test_successful_receipt_completes_job():
     async def scenario(db):
         await seed(db)

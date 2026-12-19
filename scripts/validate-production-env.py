@@ -42,6 +42,7 @@ def main() -> int:
     errors: list[str] = []
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
     from company_identity import company_identity
+    from production_settings import auth_errors, channel_errors
     try:
         company_identity(os.environ)
     except ValueError as exc:
@@ -63,12 +64,10 @@ def main() -> int:
         errors.append("MONGO_URL must use managed MongoDB, not a local host")
     require("DB_NAME")
 
-    if len(require("JWT_SECRET")) < 32:
-        errors.append("JWT_SECRET must contain at least 32 characters")
-    if len(require("CONTROL_PANEL_API_KEY")) < 32:
-        errors.append("CONTROL_PANEL_API_KEY must contain at least 32 characters")
-    if len(require("METRICS_TOKEN")) < 32:
-        errors.append("METRICS_TOKEN must contain at least 32 characters")
+    errors.extend(auth_errors(os.environ))
+    errors.extend(channel_errors(os.environ))
+    require("SESSION_COOKIE_SECURE")
+    require("ALLOW_PUBLIC_REGISTRATION")
 
     pii_key = require("PII_ENCRYPTION_KEY")
     if pii_key:
@@ -77,16 +76,6 @@ def main() -> int:
                 raise ValueError
         except (ValueError, UnicodeEncodeError):
             errors.append("PII_ENCRYPTION_KEY must be a valid 32-byte Fernet key")
-
-    origins = [item.strip() for item in require("CORS_ORIGINS").split(",") if item.strip()]
-    if not origins or any(not is_https_url(origin) for origin in origins):
-        errors.append("CORS_ORIGINS must contain only HTTPS origins")
-    if any("localhost" in origin.lower() or "127.0.0.1" in origin for origin in origins):
-        errors.append("CORS_ORIGINS must not contain local development origins")
-    if value("SESSION_COOKIE_SECURE").lower() != "true":
-        errors.append("SESSION_COOKIE_SECURE must be true")
-    if value("ALLOW_PUBLIC_REGISTRATION").lower() != "false":
-        errors.append("ALLOW_PUBLIC_REGISTRATION must be false")
 
     redis = require("RATE_LIMIT_STORAGE_URI")
     if redis and urlparse(redis).scheme not in {"redis", "rediss"}:
@@ -123,22 +112,9 @@ def main() -> int:
     except ValueError:
         errors.append("CLAMAV_TIMEOUT_SECONDS must be between 1 and 120")
 
-    sendgrid_key = require("SENDGRID_API_KEY")
-    if sendgrid_key and not sendgrid_key.startswith("SG."):
-        errors.append("SENDGRID_API_KEY does not have the expected SendGrid format")
-    sender = require("SENDGRID_FROM_EMAIL")
-    if sender and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", sender):
-        errors.append("SENDGRID_FROM_EMAIL must be a valid verified sender address")
-
-    twilio_sid = require("TWILIO_ACCOUNT_SID")
-    if twilio_sid and not re.fullmatch(r"AC[a-fA-F0-9]{32}", twilio_sid):
-        errors.append("TWILIO_ACCOUNT_SID does not have the expected Twilio format")
-    require("TWILIO_AUTH_TOKEN")
-    e164 = re.compile(r"\+[1-9]\d{7,14}")
-    for phone_key in ("TWILIO_FROM_NUMBER", "DISPATCH_PHONE"):
-        configured = require(phone_key)
-        if configured and not e164.fullmatch(configured):
-            errors.append(f"{phone_key} must use E.164 format")
+    dispatch = require("DISPATCH_PHONE")
+    if dispatch and not re.fullmatch(r"\+[1-9][0-9]{7,14}", dispatch):
+        errors.append("DISPATCH_PHONE must use E.164 format")
 
     if errors:
         print("Production configuration is NOT ready:", file=sys.stderr)
@@ -146,7 +122,7 @@ def main() -> int:
             print(f"- {error}", file=sys.stderr)
         return 1
 
-    print("Production configuration is ready. Secret values were not printed.")
+    print("Offline configuration checks passed. Verify live services separately.")
     return 0
 
 

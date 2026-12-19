@@ -2,6 +2,7 @@
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
+    APP_ENV=production \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 

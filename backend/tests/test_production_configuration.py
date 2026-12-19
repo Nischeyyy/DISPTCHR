@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import pytest
 
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -84,3 +85,47 @@ def test_production_configuration_rejects_insecure_manager_cookie():
     result = import_server(environment)
     assert result.returncode != 0
     assert "SESSION_COOKIE_SECURE must be true" in result.stderr
+
+
+@pytest.mark.parametrize("origin", [
+    "https://localhost", "https://127.0.0.2", "https://[::1]", "https://*.example.org",
+    "https://app.example.org/path", "https://email@app.example.org", "https://host:99999",
+    "https://app.example.org?debug", "https://app.example.org#anchor", "https://app.example.org/",
+])
+def test_shared_production_origin_checks(origin):
+    from production_settings import valid_origin
+    assert not valid_origin(origin)
+    assert valid_origin("https://app.example.org:8443")
+
+
+def test_api_and_preflight_reject_shared_credentials_without_logging_them():
+    env = production_environment()
+    env["METRICS_TOKEN"] = env["JWT_SECRET"]
+    for result in (import_server(env), subprocess.run(
+        [sys.executable, "../scripts/validate-production-env.py"], env=env,
+        cwd=BACKEND, capture_output=True, text=True, timeout=20, check=False,
+    )):
+        assert result.returncode != 0
+        assert "distinct credentials" in result.stderr
+        assert env["JWT_SECRET"] not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("SENDGRID_API_KEY", ""), ("TWILIO_AUTH_TOKEN", "   "), ("APP_ENV", "prodution"),
+])
+def test_worker_rejects_invalid_configuration_before_contacting_database(key, value):
+    env = production_environment()
+    env.update({key: value, "PYTHON_DOTENV_DISABLED": "1"})
+    result = subprocess.run([sys.executable, "-c", "import job_worker"], env=env,
+                            cwd=BACKEND, capture_output=True, text=True, timeout=20, check=False)
+    assert result.returncode != 0
+    assert key in result.stderr
+
+
+def test_worker_health_rejects_bad_clock_values():
+    from datetime import datetime, timezone, timedelta
+    from worker_status import heartbeat_age
+    now = datetime.now(timezone.utc)
+    for invalid in [None, "", "wrong", now.replace(tzinfo=None).isoformat(), (now + timedelta(days=1)).isoformat()]:
+        assert heartbeat_age({"heartbeat_at": invalid}, now) is None
+    assert heartbeat_age({"heartbeat_at": (now - timedelta(seconds=12)).isoformat()}, now) == 12

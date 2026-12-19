@@ -102,6 +102,19 @@ Run `DISPTCHR_SCHEDULE_TESTS=1 python -m pytest tests/test_schedule_mongo.py -q`
 
 ## Notification rollout and recovery
 
+The API and worker containers default to production. Each worker validates the
+email and SMS settings before connecting to the queue. A successful startup
+does not prove delivery. Use distinct values for the access-token signing key,
+director control key, metrics token and personal data encryption key.
+
+Run one worker per container with a unique hostname. The container checks its
+own heartbeat every 30 seconds and rejects one older than 60 seconds. API
+readiness requires at least one current worker within 90 seconds. Start a new
+worker before promoting the new API. Older heartbeats without an expiry do
+not count. The database removes retired worker records after one day.
+For a custom deployment set all three company fields on both services.
+Leave all three unset for Skyhawk.
+
 1. Stop old notification workers before deploying the new worker and API together. Mixing versions can resend accepted pushes or mishandle receipt jobs. Retain the new worker for pending receipts during any API rollback.
 2. Existing guards must reopen the updated app and allow notifications. A valid refresh session can renew automatically. Otherwise sign in again. The worker ignores legacy push tokens. A shared phone belongs to its latest registered account. Offline sign-out clears local credentials but remote revocation requires connectivity. Push previews omit alert content.
 3. Scrape the private `/internal/metrics` route with the deployment metrics token. Alert on scrape failures, worker heartbeat age over 90 seconds, rising `disptchr_notification_due_jobs`, or any `disptchr_notification_dead_jobs`. Route `disptchr_sos_unacknowledged` and `disptchr_sos_oldest_seconds` to the response team and agree escalation thresholds before launch.

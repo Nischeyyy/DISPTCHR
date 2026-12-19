@@ -52,6 +52,8 @@ from redis.exceptions import RedisError
 import sentry_sdk
 import notifications as notif
 from notifications import COMPANY
+from production_settings import auth_errors, environment_name
+from worker_status import heartbeat_age
 from object_storage import ObjectStorage
 from malware_scanner import MalwareDetectedError, MalwareScanner, MalwareScannerUnavailableError
 from jobs import enqueue as enqueue_job
@@ -78,8 +80,13 @@ JWT_ALGORITHM = os.environ.get("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_MINUTES = int(os.environ.get("ACCESS_TOKEN_MINUTES", "15"))
 MANAGER_SESSION_HOURS = int(os.environ.get("MANAGER_SESSION_HOURS", "8"))
 REFRESH_TOKEN_DAYS = int(os.environ.get("REFRESH_TOKEN_DAYS", "30"))
-APP_ENV = os.environ.get("APP_ENV", "development").strip().lower()
+APP_ENV = environment_name(os.environ)
 IS_PRODUCTION = APP_ENV == "production"
+if IS_PRODUCTION:
+    config_errors = auth_errors(os.environ)
+    if config_errors:
+        raise RuntimeError(", ".join(config_errors))
+    _require_env("DISPATCH_PHONE")
 ALLOW_PUBLIC_REGISTRATION = os.environ.get("ALLOW_PUBLIC_REGISTRATION", "false").strip().lower() == "true"
 SESSION_COOKIE_NAME = os.environ.get(
     "SESSION_COOKIE_NAME",
@@ -141,37 +148,6 @@ OAUTH_SCHEME = "bearer"
 
 if SENTRY_DSN:
     sentry_sdk.init(dsn=SENTRY_DSN, environment=APP_ENV, traces_sample_rate=float(os.environ.get("SENTRY_TRACES_SAMPLE_RATE", "0.1")))
-
-if IS_PRODUCTION:
-    if len(JWT_SECRET) < 32:
-        raise RuntimeError("JWT_SECRET must contain at least 32 characters in production")
-    for required_key in (
-        "CONTROL_PANEL_API_KEY", "METRICS_TOKEN", "SENDGRID_API_KEY", "SENDGRID_FROM_EMAIL",
-        "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER", "DISPATCH_PHONE",
-    ):
-        _require_env(required_key)
-    if JWT_ALGORITHM != "HS256":
-        raise RuntimeError("JWT_ALGORITHM must be HS256 in production")
-    if ALLOW_PUBLIC_REGISTRATION:
-        raise RuntimeError("ALLOW_PUBLIC_REGISTRATION must be false in production")
-    if not SESSION_COOKIE_SECURE:
-        raise RuntimeError("SESSION_COOKIE_SECURE must be true in production")
-    if len(CONTROL_PANEL_API_KEY) < 32:
-        raise RuntimeError("CONTROL_PANEL_API_KEY must contain at least 32 characters in production")
-    if len(METRICS_TOKEN) < 32:
-        raise RuntimeError("METRICS_TOKEN must contain at least 32 characters in production")
-    if not os.environ["SENDGRID_API_KEY"].startswith("SG."):
-        raise RuntimeError("SENDGRID_API_KEY does not have the expected format")
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", os.environ["SENDGRID_FROM_EMAIL"]):
-        raise RuntimeError("SENDGRID_FROM_EMAIL must be a valid verified sender address")
-    if not re.fullmatch(r"AC[a-fA-F0-9]{32}", os.environ["TWILIO_ACCOUNT_SID"]):
-        raise RuntimeError("TWILIO_ACCOUNT_SID does not have the expected format")
-    if not re.fullmatch(r"\+[1-9]\d{7,14}", os.environ["TWILIO_FROM_NUMBER"]):
-        raise RuntimeError("TWILIO_FROM_NUMBER must use E.164 format")
-    if not CORS_ORIGINS or any("localhost" in origin or "127.0.0.1" in origin for origin in CORS_ORIGINS):
-        raise RuntimeError("CORS_ORIGINS must contain only production HTTPS origins in production")
-    if any(not origin.startswith("https://") for origin in CORS_ORIGINS):
-        raise RuntimeError("Every production CORS origin must use HTTPS")
 
 HTTP_REQUESTS = Counter("disptchr_http_requests_total", "HTTP requests", ["method", "route", "status"])
 HTTP_LATENCY = Histogram("disptchr_http_request_duration_seconds", "HTTP request duration", ["method", "route"])
@@ -999,11 +975,12 @@ async def collect_delivery_metrics():
             {"status": "queued", "available_at": {"$lte": iso(now)}},
             {"status": "processing", "leased_until": {"$lte": iso(now)}},
         ]}),
-        db.worker_health.find_one({"worker": "notifications"}, {"_id": 0, "heartbeat_at": 1}),
+        db.worker_health.find_one({"worker": "notifications", "expires_at": {"$gt": now}},
+                                  {"_id": 0, "heartbeat_at": 1}, sort=[("heartbeat_at", -1)]),
         db.sos_alerts.count_documents({"status": "active"}),
         db.sos_alerts.find_one({"status": "active"}, {"_id": 0, "created_at": 1}, sort=[("created_at", 1)]),
     )
-    age = max(0.0, (now - parse_datetime_utc(worker["heartbeat_at"])).total_seconds()) if worker and worker.get("heartbeat_at") else None
+    age = heartbeat_age(worker, now)
     NOTIFICATION_WORKER_AGE_SECONDS.set(age if age is not None else float("inf"))
     NOTIFICATION_DEAD_JOBS.set(dead)
     NOTIFICATION_DUE.set(due)
@@ -1141,6 +1118,8 @@ async def ensure_indexes():
     await db.notification_jobs.create_index([("status", 1), ("available_at", 1), ("created_at", 1)])
     await db.notification_jobs.create_index([("status", 1), ("leased_until", 1)])
     await db.notification_jobs.create_index("purge_at", expireAfterSeconds=0, sparse=True)
+    await db.worker_health.create_index("expires_at", expireAfterSeconds=0)
+    await db.worker_health.create_index([("worker", 1), ("heartbeat_at", -1)])
     await db.control_request_nonces.create_index("nonce", unique=True)
     await db.control_request_nonces.create_index("expires_at", expireAfterSeconds=0)
     await db.notifications.create_index([("user_id", 1), ("read", 1)])

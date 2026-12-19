@@ -17,9 +17,14 @@ from typing import Optional
 import httpx
 from dotenv import load_dotenv
 from company_identity import company_identity
+from production_settings import channel_errors, environment_name
 
 load_dotenv(Path(__file__).with_name(".env"))
 COMPANY = company_identity(os.environ)
+if environment_name(os.environ) == "production":
+    errors = channel_errors(os.environ)
+    if errors:
+        raise RuntimeError(", ".join(errors))
 
 logger = logging.getLogger("skyhawk.notifications")
 

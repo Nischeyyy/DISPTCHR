@@ -12,6 +12,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument
 
 import notifications as notif
+from worker_status import record_heartbeat as heartbeat
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -201,12 +202,6 @@ async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
         await send_push_batches(job, push_client, db)
     else:
         raise RuntimeError(f"Unsupported job kind: {job['kind']}")
-
-
-async def heartbeat(db):
-    await db.worker_health.update_one({"worker": "notifications"}, {"$set": {
-        "worker": "notifications", "heartbeat_at": iso(datetime.now(timezone.utc)), "process_id": os.getpid()
-    }}, upsert=True)
 
 
 async def process_job(db, job, push_client):

@@ -30,10 +30,10 @@ jobs:
           bash scripts/export-dependencies.sh --check
       - run: python -m pip install --require-hashes -r requirements-dev.txt
       - run: python -m pip check
-      - run: python -m py_compile server.py scheduling.py guard_schedule.py payroll_records.py timesheet_import.py company_identity.py notifications.py object_storage.py malware_scanner.py migrate_inline_media.py jobs.py job_worker.py worker_healthcheck.py
+      - run: python -m py_compile server.py scheduling.py guard_schedule.py payroll_records.py timesheet_import.py company_identity.py production_settings.py notifications.py object_storage.py malware_scanner.py migrate_inline_media.py jobs.py job_worker.py worker_healthcheck.py worker_status.py
       - name: Audit workforce dependencies
         run: pip-audit -r requirements-dev.txt
-      - run: bandit -q -r server.py scheduling.py guard_schedule.py payroll_records.py timesheet_import.py company_identity.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py verify_recovery.py check_private_storage.py
+      - run: bandit -q -r server.py scheduling.py guard_schedule.py payroll_records.py timesheet_import.py company_identity.py production_settings.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py worker_status.py verify_recovery.py check_private_storage.py
       - run: pytest tests -q
 
   disposable-api-e2e:
@@ -192,6 +192,21 @@ jobs:
       - uses: actions/checkout@v7
       - run: python3 scripts/validate-production-env.py
       - run: docker compose config --quiet
+      - name: Check company and production settings on both services
+        env:
+          DISPTCHR_COMPANY_NAME: North & West
+          DISPTCHR_DISPLAY_NAME: North
+          DISPTCHR_MONOGRAM: NW
+        run: |
+          docker compose config --format json | python3 -c '
+          import json, os, sys
+          services = json.load(sys.stdin)["services"]
+          for service in ("api", "notification-worker"):
+              env = services[service]["environment"]
+              assert env["APP_ENV"] == "production"
+              for key in ("DISPTCHR_COMPANY_NAME", "DISPTCHR_DISPLAY_NAME", "DISPTCHR_MONOGRAM"):
+                  assert env[key] == os.environ[key], (service, key)
+          '
       - run: docker build --tag disptchr-api:ci backend
       - run: docker build --tag disptchr-manager:ci manager-portal
       - run: docker build --tag disptchr-edge:ci deploy/edge
