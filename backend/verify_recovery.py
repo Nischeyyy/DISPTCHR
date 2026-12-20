@@ -1,4 +1,4 @@
-"""Read-only recovery verifier for frozen workforce database and object snapshots."""
+"""Verify frozen snapshots or explicitly invalidate access on an offline restore."""
 import argparse
 import asyncio
 import hashlib
@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 from bson import BSON
 from pymongo import MongoClient
+from pymongo.read_concern import ReadConcern
+from pymongo.write_concern import WriteConcern
 
 from object_storage import ObjectStorage
 
@@ -76,10 +78,23 @@ async def snapshot(db, storage, key):
     return mac.hexdigest(), {"collections": len(names), "records": records, "files": files, "legacy_files": legacy}
 
 
+def invalidate_access(db):
+    # Never carry a login, pending password reset, signed file session,
+    # device binding or stale worker heartbeat into the recovered service.
+    def clear(session):
+        return {name: db[name].delete_many({}, session=session).deleted_count
+                for name in ("manager_sessions", "refresh_tokens", "password_resets", "push_devices", "worker_health")}
+
+    with db.client.start_session() as session:
+        return session.with_transaction(clear, read_concern=ReadConcern("snapshot"),
+                                        write_concern=WriteConcern("majority"))
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("record", "verify"))
+    parser.add_argument("action", choices=("record", "verify", "invalidate-access"))
     parser.add_argument("manifest", type=Path)
+    parser.add_argument("--confirm-target", help="Offline recovery host[:port]/database")
     args = parser.parse_args()
     uri = os.environ.get("RECOVERY_MONGO_URL", "")
     name = os.environ.get("RECOVERY_DB_NAME", "")
@@ -90,6 +105,12 @@ async def main():
             and urlsplit(uri).hostname == "127.0.0.1")
     if not test and not uri.startswith(("mongodb://", "mongodb+srv://")):
         raise VerificationFailure("A managed recovery database is required")
+    if args.action == "invalidate-access":
+        host = urlsplit(uri).netloc.rsplit("@", 1)[-1]
+        if not host or args.confirm_target != f"{host}/{name}":
+            raise VerificationFailure("Confirm the offline workforce recovery target")
+    elif args.confirm_target is not None:
+        raise VerificationFailure("Unexpected recovery target confirmation")
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(os.environ["RECOVERY_TEST_UPLOADS"]) if test else Path(temporary)
         if test and (not root.is_dir() or os.environ.get("STORAGE_BACKEND") != "local"):
@@ -97,14 +118,17 @@ async def main():
         storage = ObjectStorage(root, production=not test)
         options = {} if test else {"tls": True, "tlsAllowInvalidCertificates": False, "tlsAllowInvalidHostnames": False}
         with MongoClient(uri, serverSelectionTimeoutMS=10000, **options) as client:
-            digest, counts = await snapshot(client[name], storage, key)
+            database = client[name]
+            digest, counts = await snapshot(database, storage, key)
+            if args.action != "record":
+                expected = args.manifest.read_text(encoding="ascii").strip()
+                if not hmac.compare_digest(digest, expected):
+                    raise VerificationFailure("Recovery fingerprint mismatch")
+            if args.action == "invalidate-access":
+                counts["invalidated"] = invalidate_access(database)
     if args.action == "record":
         with os.fdopen(os.open(args.manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
             handle.write(digest + "\n")
-    else:
-        expected = args.manifest.read_text(encoding="ascii").strip()
-        if not hmac.compare_digest(digest, expected):
-            raise VerificationFailure("Recovery fingerprint mismatch")
     print(json.dumps({"action": args.action, **counts}))
 
 

@@ -11,6 +11,7 @@ from test_schedule_mongo import exercise, replica  # noqa: F401
 
 import job_worker
 import server
+from verify_recovery import invalidate_access
 
 pytestmark = pytest.mark.skipif(os.getenv("DISPTCHR_SCHEDULE_TESTS") != "1", reason="Requires mongod")
 
@@ -45,6 +46,35 @@ def sent_code(send):
     link = re.search(r"disptchr://reset-password\?token=([A-Za-z0-9_-]{43})", text)
     assert link and link[0] in html and text.count(link[1]) == 2
     return link[1]
+
+
+def test_restored_access_is_invalidated_without_disabling_accounts(replica, monkeypatch):
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(server.notif, "send_email", send)
+
+    async def scenario(db):
+        login = {"email": "a@example.com", "password": "restore-test-password"}
+        await db.users.update_one({"id": "a"}, {"$set": {"hashed_password": server.hash_password(login["password"])}})
+        async with client(21) as api:
+            auth = (await api.post("login", json=login)).json()
+            headers = {"Authorization": "Bearer " + auth["access_token"]}
+            assert (await api.get("me", headers=headers)).status_code == 200
+            await request_code(api)
+            await deliver(db, "completed")
+            code = sent_code(send)
+            await db.manager_sessions.insert_one({"id": "old-manager-session"})
+            await db.push_devices.insert_one({"user_id": "a"})
+            await db.worker_health.insert_one({"worker": "notifications"})
+            counts = await asyncio.to_thread(invalidate_access, db.delegate)
+            assert counts == {"manager_sessions": 1, "refresh_tokens": 1, "password_resets": 1,
+                              "push_devices": 1, "worker_health": 1}
+            assert (await api.get("me", headers=headers)).status_code == 401
+            assert (await api.post("refresh", json={"refresh_token": auth["refresh_token"]})).status_code == 401
+            reset = await api.post("reset-password", json={"token": code, "new_password": "rejected-test-password"})
+            assert reset.status_code == 400
+            assert (await api.post("login", json=login)).status_code == 200
+
+    exercise(replica, monkeypatch, scenario)
 
 
 def test_guard_recovery_replay_and_session_revocation(replica, monkeypatch):
