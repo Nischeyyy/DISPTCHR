@@ -1,3 +1,5 @@
+import { Link, useSearchParams } from 'react-router-dom';
+import Community from './Community.jsx';
 import OrbitCta from '@/components/ui/orbit-cta';
 import PlanRadioCards from '@/components/ui/plan-radio-cards';
 import FloatingLabelInput from "@/components/ui/floating-label-input";
@@ -13,6 +15,20 @@ import { announcementPayload } from '../domain/adminForms.js';
 const EMPTY = { title: '', body: '', severity: 'info', site_id: '' };
 
 export default function Announcements() {
+  const [params] = useSearchParams();
+  const community = params.get("view") === "community";
+  return <>
+    <nav aria-label="Staff messages" className="mb-5 flex flex-wrap gap-1 rounded-xl bg-gray-100 p-1 w-fit text-sm font-medium">
+      {[[false, "Announcements"], [true, "Community"]].map(([selected, text]) =>
+        <Link key={text} to={selected ? "?view=community" : "?view=announcements"}
+          aria-current={community === selected ? "page" : undefined}
+          className={`rounded-lg px-3 py-2 ${community === selected ? "bg-white text-gray-950 shadow-sm" : "text-gray-600 hover:text-black"}`}>{text}</Link>)}
+    </nav>
+    {community ? <Community /> : <Broadcasts />}
+  </>;
+}
+
+function Broadcasts() {
   const [announcements, setAnnouncements] = useState([]);
   const [sites, setSites] = useState([]);
   const [loading, setLoading] = useState(true);

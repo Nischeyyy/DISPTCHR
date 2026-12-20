@@ -363,3 +363,36 @@ def test_native_login_never_returns_manager_bearer_token(monkeypatch):
             server.LoginIn(email="manager@example.com", password="a" * 12),
         ))
     assert error.value.status_code == 403
+
+
+@pytest.mark.parametrize("kind", ["announcement", "event", "recognition"])
+def test_community_official_updates_require_authorized_manager(kind):
+    for user in ({"id": "guard", "role": "employee"}, {"id": "manager", "role": "admin"}):
+        with pytest.raises(HTTPException) as denied:
+            asyncio.run(server.create_community_post(server.CommunityPostIn(body="Notice", type=kind), user))
+        assert denied.value.status_code == 403
+
+
+def test_community_refuses_misleading_private_audience_and_blank_messages():
+    for model in (server.CommunityPostIn, server.CommunityCommentIn, server.CommunityEditIn):
+        with pytest.raises(ValueError):
+            model(body="  \n ")
+    with pytest.raises(HTTPException) as invalid:
+        asyncio.run(server.create_community_post(
+            server.CommunityPostIn(body="Update", audience="Supervisors"), {"id": "a", "role": "employee"}))
+    assert invalid.value.status_code == 422
+
+
+def test_community_shared_routes_enforce_disabled_manager_access():
+    user = {"id": "manager", "role": "admin", "manager_permissions": ["dashboard.view"]}
+    for method, args in (
+        (server.list_community_posts, (None,)),
+        (server.create_community_post, (server.CommunityPostIn(body="Update"),)),
+        (server.add_community_comment, ("post", server.CommunityCommentIn(body="Reply"))),
+        (server.toggle_like_community_post, ("post",)),
+        (server.edit_own_community_post, ("post", server.CommunityEditIn(body="Edit"))),
+        (server.delete_own_community_post, ("post",)),
+    ):
+        with pytest.raises(HTTPException) as denied:
+            asyncio.run(method(*args, user))
+        assert denied.value.status_code == 403

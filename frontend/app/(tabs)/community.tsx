@@ -22,12 +22,12 @@ const C = {
   divider: "#E5E5EA",
   text: "#000000",
   textSecondary: "#6C6C70",
-  textTertiary: "#AEAEB2",
+  textTertiary: "#62626A",
   accent: "#000000",
   accentSoft: "rgba(0,0,0,0.06)",
   blue: "#000000",
-  green: "#2FAE59",
-  amber: "#C77700",
+  green: "#176634",
+  amber: "#935200",
 };
 
 const FILTERS: { key: string; label: string; icon: any }[] = [
@@ -77,6 +77,10 @@ export default function Community() {
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [sendingReply, setSendingReply] = useState<string | null>(null);
   const loadVersion = useRef(0);
+  const [next, setNext] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [reacting, setReacting] = useState<string | null>(null);
   const [pendingAttachment, setPendingAttachment] = useState<{ url: string; name: string; kind: string; size: number } | null>(null);
   const [attaching, setAttaching] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -89,17 +93,26 @@ export default function Community() {
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const isAdmin = user?.role === "admin";
 
-  const load = useCallback(async (f: string) => {
+  const load = useCallback(async (f: string, before?: string) => {
     const version = ++loadVersion.current;
     setLoadError("");
+    setLoadingMore(!!before);
     try {
-      const q = postId ? `?post_id=${encodeURIComponent(postId)}` : f === "all" ? "" : `?type=${f}`;
-      const d = await api(`/community/posts${q}`);
-      if (version === loadVersion.current) setPosts(d.posts || []);
+      const query = new URLSearchParams({ limit: "25" });
+      if (postId) query.set("post_id", postId);
+      else if (f !== "all") query.set("type", f);
+      if (before) query.set("before", before);
+      const d = await api(`/community/posts?${query}`);
+      if (version !== loadVersion.current) return;
+      setPosts(previous => before ? [...previous, ...d.posts] : d.posts);
+      setNext(d.next_cursor);
     } catch (error) {
       if (version === loadVersion.current) setLoadError(errorMessage(error, "Unable to load community posts."));
     } finally {
-      if (version === loadVersion.current) setLoading(false);
+      if (version === loadVersion.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   }, [postId]);
 
@@ -134,18 +147,20 @@ export default function Community() {
 
   const submitPost = async () => {
     const body = draft.trim();
-    if (!body || posting) return;
+    if (!body || posting || attaching) return;
     setPosting(true);
     try {
       const attachments = pendingAttachment
         ? [{ url: pendingAttachment.url, name: pendingAttachment.name, kind: pendingAttachment.kind, size_label: `${Math.round(pendingAttachment.size / 1024)} KB` }]
         : [];
-      const created = await api("/community/posts", { method: "POST", body: { body, type: "post", attachments } });
+      await api("/community/posts", { method: "POST", body: { body, type: "post", attachments } });
       hapticSuccess();
       setDraft("");
       setPendingAttachment(null);
-      if (filter === "all") setPosts((prev) => [created, ...prev]);
-      else load(filter);
+      setSearchOpen(false);
+      setSearchQuery("");
+      if (filter === "all") await load("all");
+      else setFilter("all");
     } catch (error) {
       Alert.alert("Post failed", errorMessage(error, "Unable to publish your post."));
     } finally {
@@ -169,12 +184,16 @@ export default function Community() {
       { text: "Cancel", style: "cancel" },
       {
         text: "Delete", style: "destructive", onPress: async () => {
-          setPosts((prev) => prev.filter((p) => p.id !== id));
+          setDeleting(id);
           try {
-            await api(`/community/posts/${id}`, { method: "DELETE" });
+            const result = await api(`/community/posts/${id}`, { method: "DELETE" });
+            if (!result?.deleted) throw new Error("Removal was not confirmed. Refresh to check this post.");
+            setPosts(prev => prev.filter(p => p.id !== id));
+            if (next === id || loadingMore) await load(filter);
           } catch (error) {
-            await load(filter);
             Alert.alert("Delete failed", errorMessage(error, "Unable to delete this post."));
+          } finally {
+            setDeleting(null);
           }
         },
       },
@@ -212,14 +231,16 @@ export default function Community() {
   };
 
   const toggleLike = async (id: string) => {
-    setPosts((prev) => prev.map((p) => p.id === id
-      ? { ...p, liked_by_me: !p.liked_by_me, like_count: p.like_count + (p.liked_by_me ? -1 : 1) }
-      : p));
+    if (reacting) return;
+    setReacting(id);
     try {
-      await api(`/community/posts/${id}/like`, { method: "POST" });
+      const updated = await api(`/community/posts/${id}/like`, { method: "POST" });
+      setPosts(prev => prev.map(p => p.id === id
+        ? { ...p, liked_by_me: updated.liked_by_me, like_count: updated.like_count } : p));
     } catch (error) {
-      await load(filter);
       Alert.alert("Update failed", errorMessage(error, "Unable to update this reaction."));
+    } finally {
+      setReacting(null);
     }
   };
 
@@ -252,6 +273,7 @@ export default function Community() {
 
   const focusComposer = () => {
     setSearchOpen(false);
+    setSearchQuery("");
     composerInputRef.current?.focus();
   };
 
@@ -283,8 +305,8 @@ export default function Community() {
               <Pressable
                 hitSlop={10}
                 style={styles.iconBtn}
-                onPress={() => setSearchOpen((v) => !v)}
-                accessibilityLabel="Search"
+                onPress={() => { setSearchQuery(""); setSearchOpen(!searchOpen); }}
+                accessibilityLabel={searchOpen ? "Close search" : "Search"}
                 accessibilityRole="button"
               >
                 <Ionicons name={searchOpen ? "close" : "search"} size={18} color={C.text} />
@@ -311,7 +333,8 @@ export default function Community() {
                   testID="search-input"
                   value={searchQuery}
                   onChangeText={setSearchQuery}
-                  placeholder="Search posts..."
+                  accessibilityLabel="Search loaded posts"
+                  placeholder="Search loaded posts…"
                   placeholderTextColor={C.textTertiary}
                   style={styles.searchInput}
                   autoFocus
@@ -328,7 +351,6 @@ export default function Community() {
                   <View style={styles.audienceRow}>
                     <Ionicons name="people-outline" size={13} color={C.textSecondary} />
                     <Text style={styles.audienceText}>All Staff</Text>
-                    <Ionicons name="chevron-down" size={12} color={C.textSecondary} />
                   </View>
                 </View>
               </View>
@@ -336,6 +358,9 @@ export default function Community() {
                 <TextInput
                   ref={composerInputRef}
                   testID="composer-input"
+                  accessibilityLabel="Share an update with all staff"
+                  editable={!posting}
+                  maxLength={4000}
                   value={draft}
                   onChangeText={setDraft}
                   placeholder="Share an update with your team..."
@@ -343,46 +368,43 @@ export default function Community() {
                   style={styles.composerInput}
                   multiline
                 />
-                <Ionicons name="mic-outline" size={18} color={C.textTertiary} />
               </View>
               {pendingAttachment && (
                 <View style={styles.pendingAttachment}>
                   <Ionicons name={pendingAttachment.kind === "image" ? "image" : "document"} size={16} color={C.accent} />
                   <Text style={styles.pendingAttachmentName} numberOfLines={1}>{pendingAttachment.name}</Text>
-                  <Pressable testID="remove-attachment" onPress={() => setPendingAttachment(null)} hitSlop={8} accessibilityLabel="Remove attachment" accessibilityRole="button">
+                  <Pressable testID="remove-attachment" disabled={posting} style={styles.iconTarget} onPress={() => setPendingAttachment(null)} hitSlop={8} accessibilityLabel="Remove attachment" accessibilityRole="button">
                     <Ionicons name="close-circle" size={16} color={C.textTertiary} />
                   </Pressable>
                 </View>
               )}
               <View style={styles.composerToolbar}>
                 <View style={{ flexDirection: "row", gap: 16, alignItems: "center" }}>
-                  <Pressable testID="attach-photo-btn" onPress={pickAttachment} disabled={attaching} hitSlop={6} accessibilityLabel="Attach photo" accessibilityRole="button">
+                  <Pressable testID="attach-photo-btn" onPress={pickAttachment} disabled={attaching || posting} style={styles.iconTarget} hitSlop={6} accessibilityLabel="Attach photo" accessibilityRole="button">
                     {attaching
                       ? <ActivityIndicator size="small" color={C.textSecondary} />
                       : <Ionicons name="image-outline" size={19} color={pendingAttachment ? C.accent : C.textSecondary} />}
                   </Pressable>
-                  <Ionicons name="happy-outline" size={19} color={C.textSecondary} />
-                  <Ionicons name="pricetag-outline" size={19} color={C.textSecondary} />
                 </View>
                 <Pressable
                   testID="post-btn"
                   onPress={submitPost}
-                  disabled={!draft.trim() || posting}
-                  style={[styles.postBtn, (!draft.trim() || posting) && styles.postBtnDisabled]}
+                  disabled={!draft.trim() || posting || attaching}
+                  style={[styles.postBtn, (!draft.trim() || posting || attaching) && styles.postBtnDisabled]}
                   accessibilityLabel="Post"
                   accessibilityRole="button"
-                  accessibilityState={{ disabled: !draft.trim() || posting }}
+                  accessibilityState={{ disabled: !draft.trim() || posting || attaching }}
                 >
                   {posting
                     ? <ActivityIndicator color={C.accent} size="small" />
-                    : <Text style={[styles.postBtnText, (!draft.trim()) && styles.postBtnTextDisabled]}>Post</Text>}
+                    : <Text style={[styles.postBtnText, (!draft.trim() || attaching) && styles.postBtnTextDisabled]}>Post</Text>}
                 </Pressable>
               </View>
             </View>
 
             {/* Filter chips */}
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 18 }}>
-              <View style={{ flexDirection: "row", gap: 8 }}>
+              <View accessibilityRole="tablist" accessibilityLabel="Filter posts" style={{ flexDirection: "row", gap: 8 }}>
                 {FILTERS.map((f) => {
                   const active = filter === f.key;
                   return (
@@ -425,11 +447,11 @@ export default function Community() {
                       </View>
                       {canManage(p) && (
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-                          <Pressable testID={`post-edit-${p.id}`} onPress={() => startEdit(p)} hitSlop={8} accessibilityLabel="Edit post" accessibilityRole="button">
+                          <Pressable testID={`post-edit-${p.id}`} style={styles.iconTarget} disabled={savingEdit || !!deleting} onPress={() => startEdit(p)} hitSlop={8} accessibilityLabel="Edit post" accessibilityRole="button">
                             <Ionicons name="pencil-outline" size={16} color={C.textTertiary} />
                           </Pressable>
-                          <Pressable testID={`post-menu-${p.id}`} onPress={() => deletePost(p.id)} hitSlop={8} accessibilityLabel="Delete post" accessibilityRole="button">
-                            <Ionicons name="trash-outline" size={16} color={C.textTertiary} />
+                          <Pressable testID={`post-menu-${p.id}`} style={styles.iconTarget} disabled={savingEdit || !!deleting} onPress={() => deletePost(p.id)} hitSlop={8} accessibilityLabel="Delete post" accessibilityRole="button">
+                            {deleting === p.id ? <ActivityIndicator size="small" color={C.text} /> : <Ionicons name="trash-outline" size={16} color={C.textTertiary} />}
                           </Pressable>
                         </View>
                       )}
@@ -447,6 +469,7 @@ export default function Community() {
                       <View>
                         <TextInput
                           testID={`post-edit-input-${p.id}`}
+                          accessibilityLabel="Edit post message" maxLength={4000} editable={!savingEdit}
                           value={editDraft}
                           onChangeText={setEditDraft}
                           style={styles.editInput}
@@ -457,7 +480,7 @@ export default function Community() {
                         />
                         <View style={{ flexDirection: "row", gap: 10, marginTop: 10 }}>
                           <Pressable
-                            testID={`post-edit-save-${p.id}`}
+                            accessibilityRole="button" testID={`post-edit-save-${p.id}`}
                             onPress={() => saveEdit(p.id)}
                             disabled={!editDraft.trim() || savingEdit}
                             style={[styles.editBtn, (!editDraft.trim() || savingEdit) && styles.editBtnDisabled]}
@@ -467,7 +490,7 @@ export default function Community() {
                               : <Text style={styles.editBtnText}>Save</Text>}
                           </Pressable>
                           <Pressable
-                            testID={`post-edit-cancel-${p.id}`}
+                            accessibilityRole="button" testID={`post-edit-cancel-${p.id}`}
                             onPress={cancelEdit}
                             disabled={savingEdit}
                             style={styles.editBtnSecondary}
@@ -501,7 +524,7 @@ export default function Community() {
                     ))}
 
                     <View style={styles.postFooter}>
-                      <Pressable testID={`like-${p.id}`} onPress={() => toggleLike(p.id)} style={styles.footerBtn} hitSlop={6} accessibilityLabel={p.liked_by_me ? "Unlike" : "Like"} accessibilityRole="button">
+                      <Pressable testID={`like-${p.id}`} disabled={!!reacting} onPress={() => toggleLike(p.id)} style={styles.footerBtn} hitSlop={6} accessibilityLabel={p.liked_by_me ? "Unlike" : "Like"} accessibilityRole="button">
                         <Ionicons name={p.liked_by_me ? "heart" : "heart-outline"} size={17} color={p.liked_by_me ? "#E13B3B" : C.textSecondary} />
                         <Text style={styles.footerCount}>{p.like_count}</Text>
                       </Pressable>
@@ -533,14 +556,14 @@ export default function Community() {
                         <View style={styles.commentInputRow}>
                           <TextInput
                             testID={`comment-input-${p.id}`}
-                            editable={sendingReply !== p.id}
+                            accessibilityLabel="Write a comment" maxLength={1000} editable={sendingReply !== p.id}
                             value={commentDrafts[p.id] ?? ""}
                             onChangeText={(value) => setCommentDrafts((prev) => ({ ...prev, [p.id]: value }))}
                             placeholder="Write a comment..."
                             placeholderTextColor={C.textTertiary}
                             style={styles.commentInput}
                           />
-                          <Pressable testID={`comment-send-${p.id}`} disabled={!!sendingReply} onPress={() => submitComment(p.id)} hitSlop={8} accessibilityLabel="Send comment" accessibilityRole="button">
+                          <Pressable testID={`comment-send-${p.id}`} style={styles.iconTarget} disabled={!!sendingReply || !commentDrafts[p.id]?.trim()} onPress={() => submitComment(p.id)} hitSlop={8} accessibilityLabel="Send comment" accessibilityRole="button">
                             <Ionicons name="send" size={17} color={C.accent} />
                           </Pressable>
                         </View>
@@ -549,6 +572,12 @@ export default function Community() {
                   </View>
                 );
               })
+            )}
+            {!loading && !loadError && next && (
+              <Pressable accessibilityRole="button" disabled={loadingMore} onPress={() => load(filter, next)}
+                style={{ minHeight: 44, justifyContent: "center", alignItems: "center" }}>
+                <Text style={styles.chipText}>{loadingMore ? "Loading…" : "Load older posts"}</Text>
+              </Pressable>
             )}
           </View>
         </ScrollView>
@@ -580,12 +609,12 @@ const styles = StyleSheet.create({
   audienceRow: { flexDirection: "row", alignItems: "center", gap: 4, marginTop: 2 },
   audienceText: { color: C.textSecondary, fontSize: 12.5 },
   composerInputRow: { flexDirection: "row", alignItems: "flex-start", marginTop: 14, gap: 8 },
-  composerInput: { flex: 1, color: C.text, fontSize: 15, minHeight: 22, maxHeight: 100, paddingTop: 0 },
+  composerInput: { flex: 1, minWidth: 0, color: C.text, fontSize: 15, minHeight: 22, maxHeight: 100, paddingTop: 0 },
   composerToolbar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 16, paddingTop: 14, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.divider },
   postBtn: { backgroundColor: C.accent, paddingHorizontal: 20, paddingVertical: 9, borderRadius: 20, minWidth: 66, alignItems: "center" },
   postBtnText: { color: "#FFFFFF", fontSize: 14, fontWeight: "600" },
   postBtnDisabled: { backgroundColor: C.accentSoft },
-  postBtnTextDisabled: { color: C.accent, opacity: 0.5 },
+  postBtnTextDisabled: { color: C.textSecondary },
 
   pendingAttachment: { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: C.accentSoft, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, marginTop: 10 },
   pendingAttachmentName: { flex: 1, color: C.accent, fontSize: 12.5, fontWeight: "500" },
@@ -607,7 +636,7 @@ const styles = StyleSheet.create({
   postBody: { color: C.text, fontSize: 14.5, lineHeight: 21, marginTop: 6 },
   editInput: { color: C.text, fontSize: 14.5, lineHeight: 21, marginTop: 6, borderWidth: 1, borderColor: C.border, borderRadius: 12, padding: 10, minHeight: 80, textAlignVertical: "top" },
   editBtn: { backgroundColor: C.accent, paddingHorizontal: 18, paddingVertical: 9, borderRadius: 20, minWidth: 66, alignItems: "center" },
-  editBtnDisabled: { backgroundColor: C.accentSoft },
+  editBtnDisabled: { backgroundColor: C.textSecondary },
   editBtnText: { color: "#FFFFFF", fontSize: 14, fontWeight: "600" },
   editBtnSecondary: { backgroundColor: C.bg, paddingHorizontal: 18, paddingVertical: 9, borderRadius: 20, borderWidth: 1, borderColor: C.border, alignItems: "center" },
   editBtnSecondaryText: { color: C.text, fontSize: 14, fontWeight: "600" },
@@ -618,14 +647,15 @@ const styles = StyleSheet.create({
   attachmentSub: { color: C.textSecondary, fontSize: 11.5, marginTop: 1 },
 
   postFooter: { flexDirection: "row", alignItems: "center", marginTop: 14, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.divider, gap: 18 },
-  footerBtn: { flexDirection: "row", alignItems: "center", gap: 5 },
+  iconTarget: { width: 38, height: 38, justifyContent: "center", alignItems: "center" },
+  footerBtn: { minHeight: 36, minWidth: 36, flexDirection: "row", alignItems: "center", gap: 5 },
   footerCount: { color: C.textSecondary, fontSize: 13 },
-  seenBy: { color: C.textTertiary, fontSize: 12, marginLeft: "auto" },
+  seenBy: { color: C.textSecondary, fontSize: 12, marginLeft: "auto" },
 
   commentsBlock: { marginTop: 12, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.divider },
   commentRow: { flexDirection: "row", marginBottom: 10 },
   commentAuthor: { color: C.text, fontSize: 13, fontWeight: "600" },
   commentBody: { color: C.text, fontSize: 13, marginTop: 1, lineHeight: 18 },
   commentInputRow: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 4 },
-  commentInput: { flex: 1, backgroundColor: C.bg, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 9, color: C.text, fontSize: 13.5 },
+  commentInput: { flex: 1, minWidth: 0, backgroundColor: C.bg, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 9, color: C.text, fontSize: 13.5 },
 });

@@ -1513,3 +1513,25 @@ def test_manager_mfa_consumption_requires_current_enrolment(replica, monkeypatch
         assert len((await db.users.find_one(ADMIN))["mfa_recovery_hashes"]) == 9
 
     exercise(replica, monkeypatch, scenario)
+
+
+def test_community_moderation_pagination_and_concurrent_reactions(replica, monkeypatch):
+    async def scenario(db):
+        manager = {"id": "m", "full_name": "Manager", "role": "admin", "manager_permissions": ["announcements.manage"]}
+        guard = {"id": "g", "role": "employee", "full_name": "Guard"}
+        for kind in ("event", "recognition", "announcement"):
+            await server.create_community_post(server.CommunityPostIn(body=" Update ", type=kind), manager)
+        await db.community_posts.update_many({}, {"$set": {"created_at": "2026-01-01T00:00:00Z"}})
+        first = await server.list_community_posts(None, guard, limit=2)
+        second = await server.list_community_posts(None, guard, limit=2, before=first["next_cursor"])
+        assert second["next_cursor"] is None
+        posts = first["posts"] + second["posts"]
+        assert len({p["id"] for p in posts}) == 3
+        assert all(p["seen_count"] == 2 and p["body"] == "Update" for p in posts)
+        post_id = posts[0]["id"]
+        toggles = await asyncio.gather(*(server.toggle_like_community_post(post_id, guard) for _ in range(2)))
+        assert sorted(p["like_count"] for p in toggles) == [0, 1]
+        assert (await db.community_posts.find_one({"id": post_id}))["likes"] == []
+        await server.admin_delete_community_post(post_id, manager)
+        assert await db.community_posts.count_documents({}) == 2
+    exercise(replica, monkeypatch, scenario)

@@ -886,18 +886,18 @@ class WalletDocIn(BaseModel):
 
 
 class CommunityPostIn(BaseModel):
-    body: str = Field(min_length=1, max_length=4000)
+    body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
     type: str = Field(default="post", max_length=20)  # post | announcement | event | recognition
     audience: str = Field(default="All Staff", max_length=50)
     attachments: List[dict] = Field(default_factory=list, max_length=10)
 
 
 class CommunityCommentIn(BaseModel):
-    body: str = Field(min_length=1, max_length=1000)
+    body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 
 
 class CommunityEditIn(BaseModel):
-    body: str = Field(min_length=1, max_length=4000)
+    body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
     attachments: List[dict] = Field(default_factory=list, max_length=10)
 
 
@@ -1233,6 +1233,7 @@ async def ensure_indexes():
     await db.shift_swaps.create_index("active_shift_id", unique=True, sparse=True)
     await db.location_pings.create_index([("timeclock_id", 1), ("ts", -1)])
     await db.community_posts.create_index("id", unique=True)
+    await db.community_posts.create_index([("created_at", -1), ("id", -1)])
     await db.community_posts.create_index([("type", 1), ("created_at", -1)])
     await db.password_resets.create_index("user_id", unique=True)
     await db.password_resets.create_index("token_digest", unique=True, sparse=True)
@@ -5914,22 +5915,34 @@ def _serialize_post(p: dict, user_id: str) -> dict:
 
 @api.get("/community/posts")
 async def list_community_posts(type: Optional[str] = Query(default=None), user=Depends(get_current_user),
-                               post_id: Optional[str] = None):
-    # A reply can point to an older post outside the latest 200 items.
+                               post_id: Optional[str] = None,
+                               limit: Annotated[int, Query(ge=1, le=200)] = 200,
+                               before: InboxCursor = None):
+    enforce_manager_permission(user, "announcements.manage")
+    # A reply can point to an older post outside the latest page.
     query = {"id": post_id, "author_id": user["id"]} if post_id else {}
     if type and type != "all":
         query["type"] = type
-    items = await db.community_posts.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
+    items, cursor = await inbox.page(db.community_posts, query, "created_at", limit, before, {"_id": 0})
     if items:
         await db.community_posts.update_many(
             {"id": {"$in": [p["id"] for p in items]}},
             {"$addToSet": {"seen_by": user["id"]}},
         )
-    return {"posts": [_serialize_post(p, user["id"]) for p in items]}
+    posts = [_serialize_post(p, user["id"]) for p in items]
+    for post, original in zip(posts, items):
+        if user["id"] not in (original.get("seen_by") or []):
+            post["seen_count"] += 1
+    return {"posts": posts, "next_cursor": cursor}
 
 
 @api.post("/community/posts", status_code=201)
 async def create_community_post(body: CommunityPostIn, user=Depends(get_current_user)):
+    enforce_manager_permission(user, "announcements.manage")
+    if body.audience != "All Staff":
+        raise HTTPException(422, "Community posts are visible to all staff. Use Announcements for a site.")
+    if body.type != "post" and user.get("role") != "admin":
+        raise HTTPException(403, "Only authorized managers can publish official updates")
     if body.type not in ("post", "announcement", "event", "recognition"):
         raise HTTPException(400, "Invalid post type")
     attachments = await _validate_post_attachments(body.attachments, user["id"])
@@ -5955,22 +5968,25 @@ async def create_community_post(body: CommunityPostIn, user=Depends(get_current_
 
 @api.post("/community/posts/{post_id}/like")
 async def toggle_like_community_post(post_id: str, user=Depends(get_current_user)):
-    post = await db.community_posts.find_one({"id": post_id}, {"_id": 0})
+    enforce_manager_permission(user, "announcements.manage")
+    # Decide and apply the toggle atomically, including concurrent devices.
+    actor = {"$literal": user["id"]}
+    likes = {"$ifNull": ["$likes", []]}
+    post = await db.community_posts.find_one_and_update(
+        {"id": post_id},
+        [{"$set": {"likes": {"$cond": [
+            {"$in": [actor, likes]}, {"$setDifference": [likes, [actor]]}, {"$concatArrays": [likes, [actor]]},
+        ]}}}],
+        return_document=ReturnDocument.AFTER,
+    )
     if not post:
         raise HTTPException(404, "Post not found")
-    likes = post.get("likes") or []
-    if user["id"] in likes:
-        await db.community_posts.update_one({"id": post_id}, {"$pull": {"likes": user["id"]}})
-        liked = False
-    else:
-        await db.community_posts.update_one({"id": post_id}, {"$addToSet": {"likes": user["id"]}})
-        liked = True
-    post = await db.community_posts.find_one({"id": post_id}, {"_id": 0})
     return _serialize_post(post, user["id"])
 
 
 @api.post("/community/posts/{post_id}/comments", status_code=201)
 async def add_community_comment(post_id: str, body: CommunityCommentIn, user=Depends(get_current_user)):
+    enforce_manager_permission(user, "announcements.manage")
     comment = {
         "id": str(uuid.uuid4()),
         "user_id": user["id"],
@@ -6037,15 +6053,16 @@ async def edit_own_community_post(post_id: str, body: CommunityEditIn, user=Depe
         raise HTTPException(404, "Post not found or not authorized")
     existing_urls = {item.get("url") for item in existing.get("attachments") or [] if item.get("url")}
     attachments = await _validate_post_attachments(body.attachments, user["id"], existing_urls)
-    await db.community_posts.update_one(
-        {"id": post_id},
-        {"$set": {"body": body.body, "attachments": attachments, "updated_at": iso(now_utc())}}
+    post = await db.community_posts.find_one_and_update(
+        q, {"$set": {"body": body.body, "attachments": attachments, "updated_at": iso(now_utc())}},
+        return_document=ReturnDocument.AFTER,
     )
+    if not post:
+        raise HTTPException(404, "Post not found or not authorized")
     retained_urls = {item.get("url") for item in attachments}
     await asyncio.gather(*[
         _delete_attachment_if_unreferenced(url) for url in existing_urls - retained_urls
     ])
-    post = await db.community_posts.find_one({"id": post_id}, {"_id": 0})
     return _serialize_post(post, user["id"])
 
 
