@@ -226,13 +226,13 @@ def test_delivery_retry_and_manager_reset_cancel_stale_codes(replica, monkeypatc
             await deliver(db, "completed")
             current = sent_code(send)
             assert current != failed
-            await server.admin_update_guard("a", server.AdminUpdateGuardIn(password="manager-supplied"), {"id": "m"})
+            await server.admin_update_guard("a", server.AdminUpdateGuardIn(expected_revision=0, password="manager-supplied"), {"id": "m"})
             assert await db.password_resets.count_documents({}) == 0
             await request_code(api)
             await deliver(db, "completed")
             latest = sent_code(send)
-            await server.control_update_employee("a", server.ControlEmployeeUpdateIn(status="disabled"), {})
-            await server.control_update_employee("a", server.ControlEmployeeUpdateIn(status="active"), {})
+            await server.control_update_employee("a", server.ControlEmployeeUpdateIn(expected_revision=1, status="disabled"), {})
+            await server.control_update_employee("a", server.ControlEmployeeUpdateIn(expected_revision=2, status="active"), {})
             for token in [failed, current, latest]:
                 response = await api.post("reset-password", json={"token": token, "new_password": "invalid-attempt"})
                 assert response.status_code == 400
@@ -266,7 +266,7 @@ def test_reset_during_sign_in_does_not_leave_a_session(replica, monkeypatch):
 
         async def concurrent_reset(uid, family):
             await server.control_reset_employee_password(
-                uid, server.ControlEmployeePasswordResetIn(new_password="director-replacement"), {})
+                uid, server.ControlEmployeePasswordResetIn(expected_revision=0, new_password="director-replacement"), {})
             return await create(uid, family)
 
         monkeypatch.setattr(server, "create_refresh_token", concurrent_reset)
@@ -318,4 +318,72 @@ def test_offline_logout_ticket_revokes_only_its_own_device_session(replica, monk
             assert (await db.push_devices.find_one({}))["user_id"] == "b"
             assert (await api.post("logout-native", json={"logout_ticket": other["logout_ticket"]})).status_code == 204
             assert await db.push_devices.count_documents({}) == 0
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_concurrent_director_edits_and_stale_mfa_reset(replica, monkeypatch):
+    async def scenario(db):
+        monkeypatch.setitem(server.COMPANY, "monogram", "DS")
+        manager = await server.control_create_manager(server.ControlManagerCreateIn(
+            email="supervisor@example.com", password="test-only-password", full_name="Test Manager",
+            permissions=["dashboard.view"]), {"id": "director"})
+        uid = manager["id"]
+        stored = await db.users.find_one({"id": uid})
+        assert stored["employee_number"].startswith("DS-M-")
+        assert manager["access_revision"] == 0
+        changes = [server.ControlManagerUpdateIn(expected_revision=0, **fields)
+                   for fields in ({"permissions": []}, {"status": "disabled"})]
+        results = await asyncio.gather(*(server.control_update_manager(uid, change, {"id": str(i)})
+                                         for i, change in enumerate(changes)), return_exceptions=True)
+        assert sum(isinstance(r, server.HTTPException) and r.status_code == 409 for r in results) == 1
+        saved, = [r for r in results if isinstance(r, dict)]
+        assert saved["access_revision"] == 1
+        with pytest.raises(server.HTTPException) as error:
+            await server.control_reset_manager_mfa(uid, server.AccessChange(expected_revision=0), {})
+        assert error.value.status_code == 409
+        assert (await db.users.find_one({"id": uid}))["mfa_secret_encrypted"] == stored["mfa_secret_encrypted"]
+        events = await db.access_audit.find({"manager_id": uid}).to_list(10)
+        assert len(events) == 2
+        assert next(e for e in events if e["action"] == "manager.access_updated")["after"] == saved
+        for secret in ("hashed_password", "password_version", "mfa_recovery_hashes", manager["mfa_setup"]["secret"]):
+            assert secret not in str(events)
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_audit_failure_rolls_back_creation_and_revocation(replica, monkeypatch):
+    async def scenario(db):
+        collection = type(db.access_audit)
+        insert_one = collection.insert_one
+
+        async def fail_audit(self, *args, **kwargs):
+            if self.name == "access_audit":
+                raise RuntimeError("Audit unavailable")
+            return await insert_one(self, *args, **kwargs)
+
+        disable = server.ControlEmployeeUpdateIn(expected_revision=0, status="disabled")
+        await db.refresh_tokens.insert_one({"user_id": "a", "revoked_at": None})
+        await db.password_resets.insert_one({"user_id": "a"})
+        await db.push_devices.insert_one({"user_id": "a"})
+        with monkeypatch.context() as patch:
+            patch.setattr(collection, "insert_one", fail_audit)
+            with pytest.raises(RuntimeError, match="Audit unavailable"):
+                await server.control_update_employee("a", disable, {})
+            with pytest.raises(RuntimeError, match="Audit unavailable"):
+                await server.admin_create_guard(server.AdminCreateGuardIn(
+                    email="new@example.com", full_name="New Guard", password="new-guard-password"), {"id": "m"})
+        assert await db.users.find_one({"email": "new@example.com"}) is None
+        assert await db.users.find_one({"id": "a", "access_status": "active", "access_revision": {"$exists": False}})
+        assert await db.refresh_tokens.find_one({"user_id": "a", "revoked_at": None})
+        assert await db.password_resets.find_one({"user_id": "a"})
+        assert await db.push_devices.find_one({"user_id": "a"})
+        result = await server.control_update_employee("a", disable, {})
+        assert result["access_revision"] == 1 and result["status"] == "disabled"
+        assert (await db.refresh_tokens.find_one({"user_id": "a"}))["revoked_at"]
+        assert not await db.password_resets.find_one({"user_id": "a"})
+        assert not await db.push_devices.find_one({"user_id": "a"})
+        with pytest.raises(server.HTTPException) as error:
+            await server.admin_update_guard("a", server.AdminUpdateGuardIn(
+                expected_revision=0, full_name="Stale edit"), {"id": "m"})
+        assert error.value.status_code == 409
+        assert await db.access_audit.count_documents({}) == 1
     exercise(replica, monkeypatch, scenario)

@@ -180,11 +180,16 @@ SOS_OLDEST = Gauge("disptchr_sos_oldest_seconds", "Age of the oldest unacknowled
 NOTIFICATION_WORKER_AGE_SECONDS = Gauge("disptchr_notification_worker_heartbeat_age_seconds", "Seconds since the notification worker heartbeat")
 
 SENSITIVE_USER_FIELDS = (
-    "_id", "hashed_password", "sin", "sin_encrypted", "direct_deposit", "schedule_revision", "location_revision", "password_version",
+    "_id", "hashed_password", "session_revision", "sin", "sin_encrypted", "direct_deposit", "schedule_revision", "location_revision", "password_version",
     "sin_last4", "direct_deposit_last4", "onboarding_revision",
     "direct_deposit_encrypted", "mfa_secret_encrypted", "mfa_recovery_hashes", "mfa_last_step",
 )
 SENSITIVE_USER_PROJECTION = dict.fromkeys(SENSITIVE_USER_FIELDS, False)
+
+
+def generated_employee_number(role: Literal["employee", "admin"]) -> str:
+    kind = "M" if role == "admin" else "E"
+    return f"{COMPANY['monogram']}-{kind}-{uuid.uuid4().hex[:12].upper()}"
 
 
 def safe_user_document(user: dict) -> dict:
@@ -1332,7 +1337,7 @@ async def register(request: Request, body: RegisterIn):
         "phone": body.phone,
         "role": "employee",
         "access_status": "active",
-        "employee_number": f"SH-{str(uuid.uuid4())[:4].upper()}",
+        "employee_number": generated_employee_number("employee"),
         "licence_number": None,
         "licence_expiry": None,
         "certifications": [],
@@ -1361,10 +1366,13 @@ async def register(request: Request, body: RegisterIn):
 async def login_still_current(user):
     # A director reset or disable can finish while the password / MFA check is
     # in flight. Check again after session creation, before returning credentials.
-    return await db.users.find_one({
+    # Serialize successful sign-ins against revocation transactions. A transaction
+    # that took its snapshot before this session existed must retry its cleanup.
+    result = await db.users.update_one({
         "id": user["id"], "role": user["role"], "password_version": user.get("password_version"),
         "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
-    }, {"_id": 1}) is not None
+    }, {"$inc": {"session_revision": 1}})
+    return result.matched_count == 1
 
 
 @api.post("/auth/login", response_model=AuthOut)
@@ -1518,7 +1526,8 @@ async def change_password(request: Request, body: ChangePasswordIn, user=Depends
     async def change(session):
         result = await db.users.update_one(
             {"id": user["id"], "hashed_password": full_user["hashed_password"]},
-            {"$set": {"hashed_password": hashed, "password_version": str(uuid.uuid4())}}, session=session,
+            {"$set": {"hashed_password": hashed, "password_version": str(uuid.uuid4())},
+             "$inc": {"access_revision": 1}}, session=session,
         )
         if not result.matched_count:
             raise HTTPException(409, "Password already changed. Sign in again.")
@@ -1575,7 +1584,8 @@ async def reset_password(request: Request, body: ResetPasswordIn):
             "id": uid, "role": "employee", "email": match["email"],
             "password_version": match.get("password_version"),
             "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}],
-        }, {"$set": {"hashed_password": hashed, "password_version": str(uuid.uuid4())}}, session=session)
+        }, {"$set": {"hashed_password": hashed, "password_version": str(uuid.uuid4())},
+             "$inc": {"access_revision": 1}}, session=session)
         if not result.matched_count:
             raise HTTPException(400, "Invalid or expired reset code")
         await db.refresh_tokens.delete_many({"user_id": uid}, session=session)
@@ -3033,6 +3043,7 @@ def manager_access_view(user: dict) -> dict:
         "mfa_enabled": bool(user.get("mfa_enabled")),
         "created_at": user.get("created_at"),
         "access_updated_at": user.get("access_updated_at"),
+        "access_revision": user.get("access_revision", 0),
     }
 
 
@@ -3050,6 +3061,7 @@ def employee_access_view(user: dict) -> dict:
         "onboarding_complete": bool(user.get("onboarding_complete")),
         "created_at": user.get("created_at"),
         "access_updated_at": user.get("access_updated_at"),
+        "access_revision": user.get("access_revision", 0),
     }
 
 
@@ -3062,14 +3074,19 @@ class ControlManagerCreateIn(BaseModel):
     permissions: List[str] = Field(default_factory=list)
 
 
-class ControlManagerUpdateIn(BaseModel):
+class AccessChange(BaseModel):
+    model_config = {"extra": "forbid"}
+    expected_revision: int = Field(strict=True, ge=0, le=9007199254740991)
+
+
+class ControlManagerUpdateIn(AccessChange):
     full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
     phone: Optional[str] = Field(default=None, max_length=40)
     status: Optional[Literal["active", "disabled"]] = None
     permissions: Optional[List[str]] = None
 
 
-class ControlManagerPasswordResetIn(BaseModel):
+class ControlManagerPasswordResetIn(AccessChange):
     new_password: str = Field(min_length=12, max_length=128)
 
 
@@ -3085,11 +3102,11 @@ class ControlEmployeeCreateIn(BaseModel):
     status: Literal["active", "disabled"] = "active"
 
 
-class ControlEmployeeUpdateIn(BaseModel):
+class ControlEmployeeUpdateIn(AccessChange):
     status: Literal["active", "disabled"]
 
 
-class ControlEmployeePasswordResetIn(BaseModel):
+class ControlEmployeePasswordResetIn(AccessChange):
     new_password: str = Field(min_length=12, max_length=128)
 
 
@@ -3157,6 +3174,89 @@ async def publish_agreements(body: agreements.Publication, actor=Depends(require
     return await agreements.publish(db, body, actor, COMPANY["name"], iso(now_utc()))
 
 
+async def create_account(account, actor, source):
+    """Publish the account and its creation event in the same database commit."""
+    manager = account["role"] == "admin"
+    kind = "manager" if manager else "employee"
+    account["access_revision"] = 0
+    view = manager_access_view(account) if manager else employee_access_view(account)
+    audit = {
+        "id": str(uuid.uuid4()), "action": f"{kind}.created",
+        f"{kind}_id": account["id"], f"{kind}_email": account["email"],
+        "before": None, "after": view, "actor": actor, "source": source,
+        "occurred_at": account["created_at"],
+    }
+    if manager:
+        audit.update(status=view["status"], permissions=view["permissions"])
+
+    async def insert(session):
+        try:
+            await db.users.insert_one(dict(account), session=session)
+        except DuplicateKeyError as exc:
+            raise HTTPException(409, "Email already registered") from exc
+        await db.access_audit.insert_one(dict(audit), session=session)
+    await schedules.run(insert)
+    return view
+
+
+async def change_account(uid, role, revision, fields, action, actor, source):
+    """Condition the write on the revision shown to the editor, including legacy accounts."""
+    manager = role == "admin"
+    kind = "manager" if manager else "employee"
+    view = manager_access_view if manager else employee_access_view
+    disable = fields.get("access_status") == "disabled"
+    revoke = disable or "hashed_password" in fields or "mfa_secret_encrypted" in fields
+    if not fields:
+        raise HTTPException(400, "No fields to update")
+    change = dict(fields)
+    if revoke:
+        change["password_version"] = str(uuid.uuid4())
+
+    async def commit(session):
+        now = iso(now_utc())
+        match = {"id": uid, "role": role}
+        if revision == 0:
+            match["$or"] = [{"access_revision": 0}, {"access_revision": {"$exists": False}}]
+        else:
+            match["access_revision"] = revision
+        original = await db.users.find_one_and_update(
+            match,
+            {"$set": {**change, "access_updated_at": now}, "$inc": {"access_revision": 1}},
+            projection=SENSITIVE_USER_PROJECTION, return_document=ReturnDocument.BEFORE, session=session,
+        )
+        if not original:
+            if not await db.users.find_one({"id": uid, "role": role}, {"_id": 1}, session=session):
+                raise HTTPException(404, f"{kind.title()} account not found")
+            raise HTTPException(409, "This account changed. Reload and review the latest details before saving.")
+        if revoke:
+            await db.password_resets.delete_many({"user_id": uid}, session=session)
+            if manager:
+                await db.manager_sessions.delete_many({"user_id": uid}, session=session)
+            else:
+                await db.refresh_tokens.update_many(
+                    {"user_id": uid, "revoked_at": None},
+                    {"$set": {"revoked_at": now, "revoke_reason": "account_disabled" if disable else "password_reset"}},
+                    session=session,
+                )
+                await db.push_devices.delete_many({"user_id": uid}, session=session)
+        updated = await db.users.find_one({"id": uid, "role": role}, SENSITIVE_USER_PROJECTION, session=session)
+        audit = {
+            "id": str(uuid.uuid4()), "action": action, f"{kind}_id": uid, f"{kind}_email": original["email"],
+            "actor": actor, "source": source, "occurred_at": now,
+            "before": view(original), "after": view(updated),
+        }
+        if manager and action == "manager.access_updated":
+            audit["changes"] = {k: v for k, v in fields.items()
+                                if k in {"access_status", "manager_permissions", "full_name", "phone"}}
+        if source == "manager-portal":
+            audit["guard_id"] = uid
+            audit["edited_fields"] = sorted(k for k in fields if k != "hashed_password")
+        await db.access_audit.insert_one(audit, session=session)
+        return updated
+
+    return await schedules.run(commit)
+
+
 @api.get("/control/managers")
 async def control_list_managers(_control_actor=Depends(require_control_panel)):
     managers = await db.users.find(
@@ -3183,7 +3283,7 @@ async def control_create_manager(body: ControlManagerCreateIn, control_actor=Dep
         "role": "admin",
         "access_status": body.status,
         "manager_permissions": normalize_manager_permissions(body.permissions),
-        "employee_number": f"SH-M-{str(uuid.uuid4())[:4].upper()}",
+        "employee_number": generated_employee_number("admin"),
         "licence_number": None,
         "licence_expiry": None,
         "certifications": [],
@@ -3195,21 +3295,8 @@ async def control_create_manager(body: ControlManagerCreateIn, control_actor=Dep
         "access_updated_at": iso(now_utc()),
         **mfa_fields,
     }
-    await db.users.insert_one(manager)
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()),
-        "action": "manager.created",
-        "manager_id": manager["id"],
-        "manager_email": email,
-        "status": body.status,
-        "permissions": manager["manager_permissions"],
-        "before": None,
-        "after": manager_access_view(manager),
-        "actor": control_actor,
-        "source": "disptchr-panel",
-        "occurred_at": iso(now_utc()),
-    })
-    return {**manager_access_view(manager), "mfa_setup": mfa_setup}
+    view = await create_account(manager, control_actor, "disptchr-panel")
+    return {**view, "mfa_setup": mfa_setup}
 
 
 @api.get("/control/employees")
@@ -3271,7 +3358,7 @@ async def control_create_employee(body: ControlEmployeeCreateIn, control_actor=D
         "phone": body.phone,
         "role": "employee",
         "access_status": body.status,
-        "employee_number": body.employee_number or f"SH-E-{str(uuid.uuid4())[:6].upper()}",
+        "employee_number": body.employee_number or generated_employee_number("employee"),
         "licence_number": body.licence_number,
         "licence_expiry": body.licence_expiry,
         "certifications": [],
@@ -3282,16 +3369,7 @@ async def control_create_employee(body: ControlEmployeeCreateIn, control_actor=D
         "created_at": iso(now_utc()),
         "access_updated_at": iso(now_utc()),
     }
-    try:
-        await db.users.insert_one(employee)
-    except DuplicateKeyError:
-        raise HTTPException(409, "Email already registered")
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "employee.created", "employee_id": employee["id"],
-        "employee_email": email, "before": None, "after": employee_access_view(employee),
-        "actor": control_actor, "source": "ds-panel", "occurred_at": iso(now_utc()),
-    })
-    return employee_access_view(employee)
+    return await create_account(employee, control_actor, "ds-panel")
 
 
 @api.patch("/control/employees/{employee_id}")
@@ -3300,30 +3378,8 @@ async def control_update_employee(
     body: ControlEmployeeUpdateIn,
     control_actor=Depends(require_control_panel),
 ):
-    employee = await db.users.find_one({"id": employee_id, "role": "employee"})
-    if not employee:
-        raise HTTPException(404, "Employee account not found")
-    before = employee_access_view(employee)
-    changed_at = iso(now_utc())
-    result = await db.users.update_one(
-        {"id": employee_id, "role": "employee"},
-        {"$set": {"access_status": body.status, "access_updated_at": changed_at,
-                  **({"password_version": str(uuid.uuid4())} if body.status == "disabled" else {})}},
-    )
-    if result.matched_count != 1:
-        raise HTTPException(404, "Employee account not found")
-    if body.status == "disabled":
-        await db.password_resets.delete_many({"user_id": employee_id})
-        await db.refresh_tokens.update_many(
-            {"user_id": employee_id, "revoked_at": None},
-            {"$set": {"revoked_at": changed_at, "revoke_reason": "account_disabled"}},
-        )
-    updated = await db.users.find_one({"id": employee_id}, SENSITIVE_USER_PROJECTION)
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "employee.access_updated", "employee_id": employee_id,
-        "employee_email": employee["email"], "before": before, "after": employee_access_view(updated),
-        "actor": control_actor, "source": "ds-panel", "occurred_at": changed_at,
-    })
+    updated = await change_account(employee_id, "employee", body.expected_revision,
+                                   {"access_status": body.status}, "employee.access_updated", control_actor, "ds-panel")
     return employee_access_view(updated)
 
 
@@ -3333,45 +3389,21 @@ async def control_reset_employee_password(
     body: ControlEmployeePasswordResetIn,
     control_actor=Depends(require_control_panel),
 ):
-    employee = await db.users.find_one({"id": employee_id, "role": "employee"})
-    if not employee:
-        raise HTTPException(404, "Employee account not found")
-    changed_at = iso(now_utc())
-    await db.users.update_one(
-        {"id": employee_id, "role": "employee"},
-        {"$set": {"hashed_password": await asyncio.to_thread(hash_password, body.new_password), "access_updated_at": changed_at,
-                  "password_version": str(uuid.uuid4())}},
-    )
-    await db.refresh_tokens.update_many(
-        {"user_id": employee_id, "revoked_at": None},
-        {"$set": {"revoked_at": changed_at, "revoke_reason": "password_reset"}},
-    )
-    await db.password_resets.delete_many({"user_id": employee_id})
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "employee.password_reset", "employee_id": employee_id,
-        "employee_email": employee["email"], "actor": control_actor,
-        "source": "ds-panel", "occurred_at": changed_at,
-    })
+    password_hash = await asyncio.to_thread(hash_password, body.new_password)
+    await change_account(employee_id, "employee", body.expected_revision, {"hashed_password": password_hash},
+                         "employee.password_reset", control_actor, "ds-panel")
     return {"status": "password_reset"}
 
 
 @api.post("/control/managers/{manager_id}/reset-mfa")
-async def control_reset_manager_mfa(manager_id: str, control_actor=Depends(require_control_panel)):
+async def control_reset_manager_mfa(manager_id: str, body: AccessChange, control_actor=Depends(require_control_panel)):
     manager = await db.users.find_one({"id": manager_id, "role": "admin"})
     if not manager:
         raise HTTPException(404, "Manager not found")
     mfa_fields, mfa_setup = _manager_mfa_setup(manager["email"])
-    mfa_fields["password_version"] = str(uuid.uuid4())
-    result = await db.users.update_one({"id": manager_id, "role": "admin"}, {"$set": mfa_fields})
-    if result.matched_count != 1:
-        raise HTTPException(404, "Manager not found")
-    await db.manager_sessions.delete_many({"user_id": manager_id})
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "manager.mfa_reset", "manager_id": manager_id,
-        "manager_email": manager["email"], "actor": control_actor, "source": "disptchr-panel",
-        "occurred_at": iso(now_utc()),
-    })
-    return {**manager_access_view({**manager, **mfa_fields}), "mfa_setup": mfa_setup}
+    updated = await change_account(manager_id, "admin", body.expected_revision, mfa_fields,
+                                   "manager.mfa_reset", control_actor, "disptchr-panel")
+    return {**manager_access_view(updated), "mfa_setup": mfa_setup}
 
 
 @api.post("/control/managers/{manager_id}/reset-password")
@@ -3380,21 +3412,9 @@ async def control_reset_manager_password(
     body: ControlManagerPasswordResetIn,
     control_actor=Depends(require_control_panel),
 ):
-    manager = await db.users.find_one({"id": manager_id, "role": "admin"})
-    if not manager:
-        raise HTTPException(404, "Manager not found")
-    await db.users.update_one(
-        {"id": manager_id, "role": "admin"},
-        {"$set": {"hashed_password": await asyncio.to_thread(hash_password, body.new_password), "access_updated_at": iso(now_utc()),
-                  "password_version": str(uuid.uuid4())}},
-    )
-    await db.manager_sessions.delete_many({"user_id": manager_id})
-    await db.password_resets.delete_many({"user_id": manager_id})
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "manager.password_reset", "manager_id": manager_id,
-        "manager_email": manager["email"], "actor": control_actor, "source": "disptchr-panel",
-        "occurred_at": iso(now_utc()),
-    })
+    password_hash = await asyncio.to_thread(hash_password, body.new_password)
+    await change_account(manager_id, "admin", body.expected_revision, {"hashed_password": password_hash},
+                         "manager.password_reset", control_actor, "disptchr-panel")
     return {"status": "password_reset"}
 
 
@@ -3404,38 +3424,15 @@ async def control_update_manager(
     body: ControlManagerUpdateIn,
     control_actor=Depends(require_control_panel),
 ):
-    manager = await db.users.find_one({"id": manager_id, "role": "admin"})
-    if not manager:
-        raise HTTPException(404, "Manager account not found")
-    before = manager_access_view(manager)
-
-    update = body.model_dump(exclude_none=True)
+    update = body.model_dump(exclude_none=True, exclude={"expected_revision"})
     if "full_name" in update:
         update["full_name"] = update["full_name"].strip()
     if "status" in update:
         update["access_status"] = update.pop("status")
-        if update["access_status"] == "disabled":
-            update["password_version"] = str(uuid.uuid4())
     if "permissions" in update:
         update["manager_permissions"] = normalize_manager_permissions(update.pop("permissions"))
-    update["access_updated_at"] = iso(now_utc())
-
-    await db.users.update_one({"id": manager_id}, {"$set": update})
-    if update.get("access_status") == "disabled":
-        await db.manager_sessions.delete_many({"user_id": manager_id})
-    updated = await db.users.find_one({"id": manager_id}, SENSITIVE_USER_PROJECTION)
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()),
-        "action": "manager.access_updated",
-        "manager_id": manager_id,
-        "manager_email": manager["email"],
-        "changes": {key: value for key, value in update.items() if key != "access_updated_at"},
-        "before": before,
-        "after": manager_access_view(updated),
-        "actor": control_actor,
-        "source": "disptchr-panel",
-        "occurred_at": iso(now_utc()),
-    })
+    updated = await change_account(manager_id, "admin", body.expected_revision, update,
+                                   "manager.access_updated", control_actor, "disptchr-panel")
     return manager_access_view(updated)
 
 
@@ -3671,7 +3668,7 @@ class AdminCreateGuardIn(BaseModel):
     employment_status: str = "Active - Full Time"
 
 
-class AdminUpdateGuardIn(BaseModel):
+class AdminUpdateGuardIn(AccessChange):
     password: Optional[str] = Field(default=None, min_length=12, max_length=128)
     full_name: Optional[str] = None
     phone: Optional[str] = None
@@ -3921,15 +3918,14 @@ async def admin_create_guard(body: AdminCreateGuardIn, admin=Depends(require_adm
         "hashed_password": await asyncio.to_thread(hash_password, body.password),
         "full_name": body.full_name, "phone": body.phone, "role": "employee",
         "access_status": "active",
-        "employee_number": body.employee_number or f"SH-{str(uuid.uuid4())[:4].upper()}",
+        "employee_number": body.employee_number or generated_employee_number("employee"),
         "licence_number": body.licence_number, "licence_expiry": body.licence_expiry,
         "certifications": body.certifications, "employment_status": body.employment_status,
         "photo_url": None, "emergency_contact": None, "onboarding_complete": False,
         "created_at": iso(now_utc()),
     }
-    await db.users.insert_one(guard)
-    guard.pop("hashed_password", None); guard.pop("_id", None)
-    return guard
+    await create_account(guard, {"id": admin["id"], "name": admin.get("full_name")}, "manager-portal")
+    return safe_user_document(guard)
 
 
 @api.get("/admin/guards/{guard_id}")
@@ -3975,26 +3971,14 @@ async def admin_get_guard(guard_id: str, admin=Depends(require_admin)):
 
 @api.put("/admin/guards/{guard_id}")
 async def admin_update_guard(guard_id: str, body: AdminUpdateGuardIn, admin=Depends(require_admin)):
-    update = {k: v for k, v in body.model_dump().items() if v is not None}
-    new_password = update.pop("password", None)
-    if new_password:
-        update["hashed_password"] = await asyncio.to_thread(hash_password, new_password)
-        update["password_version"] = str(uuid.uuid4())
-    if not update:
-        raise HTTPException(400, "No fields to update")
-    r = await db.users.update_one({"id": guard_id, "role": "employee"}, {"$set": update})
-    if r.matched_count == 0:
-        raise HTTPException(404, "Guard not found")
-    if new_password:
-        await db.password_resets.delete_many({"user_id": guard_id})
-        await db.refresh_tokens.delete_many({"user_id": guard_id})
-        await db.access_audit.insert_one({
-            "id": str(uuid.uuid4()), "action": "guard.password_reset", "guard_id": guard_id,
-            "actor": {"id": admin["id"], "name": admin.get("full_name")},
-            "occurred_at": iso(now_utc()),
-        })
-    return await db.users.find_one(
-        {"id": guard_id, "role": "employee"}, SENSITIVE_USER_PROJECTION
+    update = body.model_dump(exclude_none=True, exclude={"expected_revision"})
+    password = update.pop("password", None)
+    if password:
+        update["hashed_password"] = await asyncio.to_thread(hash_password, password)
+    return await change_account(
+        guard_id, "employee", body.expected_revision, update,
+        "guard.password_reset" if password else "guard.profile_updated",
+        {"id": admin["id"], "name": admin.get("full_name")}, "manager-portal",
     )
 
 

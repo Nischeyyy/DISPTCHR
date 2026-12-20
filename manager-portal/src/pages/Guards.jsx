@@ -1,5 +1,5 @@
 import FloatingLabelInput from "@/components/ui/floating-label-input";
-import { lazy, Suspense, useEffect, useState, useCallback } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react';
 import { api } from '../api/client.js';
 import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import PageHeader from '../components/PageHeader.jsx';
@@ -94,6 +94,7 @@ export default function Guards() {
   const [search, setSearch] = useState('');
   const [modal, setModal] = useState(null); // null | 'create' | 'edit' | 'view'
   const [editing, setEditing] = useState(null);
+  const viewRequest = useRef(0);
   const [viewing, setViewing] = useState(null); // full guard detail {guard, documents, onboarding, ...}
   const [viewTarget, setViewTarget] = useState(null);
   const [viewLoading, setViewLoading] = useState(false);
@@ -137,6 +138,7 @@ export default function Guards() {
   }
 
   async function openView(g) {
+    const request = ++viewRequest.current;
     setViewTarget(g);
     setViewing(null);
     setViewError('');
@@ -145,11 +147,11 @@ export default function Guards() {
     setViewLoading(true);
     try {
       const detail = await api.guard(g.id);
-      setViewing(detail);
+      if (request === viewRequest.current) setViewing(detail);
     } catch (reason) {
-      setViewError(reason.message || 'Guard details could not be loaded.');
+      if (request === viewRequest.current) setViewError(reason.message || 'Guard details could not be loaded.');
     } finally {
-      setViewLoading(false);
+      if (request === viewRequest.current) setViewLoading(false);
     }
   }
 
@@ -161,7 +163,7 @@ export default function Guards() {
       if (modal === 'create') {
         await api.createGuard(form);
       } else {
-        const update = { ...form };
+        const update = { ...form, expected_revision: editing.access_revision ?? 0 };
         if (!update.password) delete update.password;
         delete update.email;
         await api.updateGuard(editing.id, update);
@@ -170,6 +172,7 @@ export default function Guards() {
       await load();
     } catch (err) {
       setError(err.message);
+      if (modal === 'edit') await load();
     } finally {
       setSaving(false);
     }
@@ -260,7 +263,7 @@ export default function Guards() {
 
       {/* Guard Detail / Documents Modal */}
       {modal === 'view' && (
-        <Modal title={viewing ? `${viewing.guard?.full_name || 'Guard'} — Profile` : 'Loading…'} onClose={() => setModal(null)} size="xl">
+        <Modal title={viewing ? `${viewing.guard?.full_name || 'Guard'} — Profile` : 'Loading…'} onClose={() => { viewRequest.current++; setViewing(null); setModal(null); }} size="xl">
           {viewLoading ? (
             <div className="text-gray-400 text-sm py-8 text-center">Loading…</div>
           ) : viewing ? (
@@ -371,7 +374,7 @@ export default function Guards() {
 
       {/* Create / Edit modal */}
       {(modal === 'create' || modal === 'edit') && (
-        <Modal title={modal === 'create' ? 'Add Guard' : `Edit — ${editing?.full_name}`} onClose={() => setModal(null)}>
+        <Modal title={modal === 'create' ? 'Add Guard' : `Edit — ${editing?.full_name}`} onClose={() => { if (!saving) setModal(null); }}>
           <form onSubmit={handleSave} className="space-y-4">
             {error && <p className="text-red-600 text-sm bg-red-50 rounded-lg px-3 py-2 border border-red-200">{error}</p>}
             <div className="grid grid-cols-2 gap-4">
@@ -385,7 +388,7 @@ export default function Guards() {
                 <FloatingLabelInput label="Phone" value={form.phone} onChange={e => setForm(f => ({...f, phone: e.target.value}))} />
               </div>
               <div>
-                <FloatingLabelInput label={modal === 'create' ? 'Password' : 'New Password'} hint={modal === 'edit' ? 'Leave blank to keep the current password.' : undefined} type="password" value={form.password} onChange={e => setForm(f => ({...f, password: e.target.value}))} required={modal === 'create'} minLength={12} maxLength={128} />
+                <FloatingLabelInput label={modal === 'create' ? 'Password' : 'New Password'} hint={modal === 'edit' ? 'Leave blank to keep the current password. Changing it signs the guard out on all devices.' : undefined} type="password" value={form.password} onChange={e => setForm(f => ({...f, password: e.target.value}))} required={modal === 'create'} minLength={12} maxLength={128} />
               </div>
               <div>
                 <FloatingLabelInput label="Employee #" value={form.employee_number} onChange={e => setForm(f => ({...f, employee_number: e.target.value}))} />
@@ -410,7 +413,7 @@ export default function Guards() {
               </div>
             </div>
             <div className="flex justify-end gap-3 pt-2">
-              <button type="button" className="btn-secondary" onClick={() => setModal(null)}>Cancel</button>
+              <button type="button" className="btn-secondary" disabled={saving} onClick={() => setModal(null)}>Cancel</button>
               <button type="submit" className="btn-primary" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
             </div>
           </form>

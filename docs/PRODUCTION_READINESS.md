@@ -5,7 +5,9 @@
 
 ## Release decision
 
-**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50631964949) passed external HTTPS and anonymous access checks. The new client databases started empty. Provision the first director through the private operator flow. Do not copy earlier company data or preview accounts.
+**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50647598991) passed external HTTPS and anonymous access checks. The new client databases started empty. The first director has enrolled through the private operator flow. Do not copy earlier company data or preview accounts.
+
+Deploy the workforce API, Manager Portal and pinned panel together. Account edits and credential resets require `expected_revision` from the displayed record. Existing accounts start at revision zero. On a conflict, load the latest record and review the differences before resubmitting. Hosted writes commit the account, session cleanup and audit event in one MongoDB transaction. The standalone local development database does not support transaction rollback.
 
 Use `APP_ENV=staging` for the web trial. It enforces hosted authentication, storage, scanning, database transactions and worker readiness. It suppresses external email, SMS and push delivery even if credentials are supplied. Test real providers in a separate, restricted environment using production settings and approved recipients. Never promote the trial by changing the mode with pending delivery jobs.
 

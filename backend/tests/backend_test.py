@@ -208,17 +208,16 @@ def bootstrap_disposable_environment(session):
     assert expect(session.post(directory, json={"query": ".*"}), 200)["employees"] == []
     assert expect(session.post(directory, json={"query": "E2E-LIC-002"}), 200)["employees"] == [second_guard]
     assert expect(session.post(directory, json={"query": ADMIN_EMAIL}), 200)["employees"] == []
-    expect(session.patch(
-        f"{BASE_URL}/api/control/employees/{second_guard['id']}",
-        json={"status": "disabled"},
-    ), 200)
-    expect(session.patch(
-        f"{BASE_URL}/api/control/employees/{second_guard['id']}",
-        json={"status": "active"},
-    ), 200)
+    expect(session.patch(detail_url, json={"status": "disabled"}), 422)
+    revision = second_guard["access_revision"]
+    disabled = expect(session.patch(detail_url, json={"status": "disabled", "expected_revision": revision}), 200)
+    expect(session.patch(detail_url, json={"status": "active", "expected_revision": revision}), 409)
+    enabled = expect(session.patch(detail_url, json={
+        "status": "active", "expected_revision": disabled["access_revision"],
+    }), 200)
     expect(session.post(
-        f"{BASE_URL}/api/control/employees/{second_guard['id']}/reset-password",
-        json={"new_password": SECOND_GUARD_PASSWORD},
+        f"{detail_url}/reset-password",
+        json={"new_password": SECOND_GUARD_PASSWORD, "expected_revision": enabled["access_revision"]},
     ), 200)
     site = expect(session.post(
         f"{BASE_URL}/api/control/sites",

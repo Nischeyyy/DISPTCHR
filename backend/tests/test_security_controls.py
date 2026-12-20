@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 
 import pytest
@@ -309,6 +310,11 @@ def test_manager_access_token_requires_active_database_session(monkeypatch):
 
 
 class ManagerLoginUsers:
+    async def update_one(self, query, update):
+        assert query["id"] == "manager-1" and query["role"] == "admin"
+        assert update == {"$inc": {"session_revision": 1}}
+        return SimpleNamespace(matched_count=1)
+
     async def find_one(self, query, projection=None):
         return {
             "id": "manager-1", "email": "manager@example.com", "role": "admin",
