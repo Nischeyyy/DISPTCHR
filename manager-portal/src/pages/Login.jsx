@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client.js';
 import { firstAllowedManagerPath } from '../auth/permissions.js';
 import FloatingLabelInput from "@/components/ui/floating-label-input";
+import { ManagerVerification } from "@/components/ui/manager-verification";
 import { ArrowRight } from 'lucide-react';
 
 export default function Login({ company, monogram }) {
@@ -17,19 +18,20 @@ export default function Login({ company, monogram }) {
 
   async function handleSubmit(e) {
     e.preventDefault();
+    if (loading) return;
     setError('');
     setLoading(true);
     try {
       const data = await api.login(email, password, mfaCode);
       if (data.user?.role !== 'admin') {
         setError('Access denied. Manager accounts only.');
-        setLoading(false);
         return;
       }
       navigate(firstAllowedManagerPath(data.user), { replace: true });
     } catch (err) {
       setError(err.message || 'Invalid credentials');
     } finally {
+      setMfaCode('');
       setLoading(false);
     }
   }
@@ -47,8 +49,7 @@ export default function Login({ company, monogram }) {
         <form onSubmit={handleSubmit} className="loginForm">
           <FloatingLabelInput label="Email address" name="email" type="email" autoComplete="username" value={email} onChange={e => setEmail(e.target.value)} required />
           <FloatingLabelInput label="Password" name="password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} required />
-          <FloatingLabelInput label="Authenticator or recovery code" name="secondFactor" value={mfaCode} onChange={e => setMfaCode(e.target.value)}
-                autoComplete="one-time-code" minLength={6} maxLength={32} required />
+          <ManagerVerification value={mfaCode} onChange={setMfaCode} pending={loading} />
           <button type="submit" disabled={loading}>
             {loading ? 'Signing in…' : 'Sign in'}<ArrowRight size={17} aria-hidden />
           </button>

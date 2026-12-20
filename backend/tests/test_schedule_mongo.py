@@ -1455,3 +1455,41 @@ def test_sos_details_stay_out_of_incident_reports(replica, monkeypatch):
             assert "sos_alert_id" not in str(response)
 
     exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_manager_mfa_consumption_requires_current_enrolment(replica, monkeypatch):
+    async def scenario(db):
+        email = "reviewer@example.invalid"
+        fields, setup = server._manager_mfa_setup(email)
+        initial = {**ADMIN, **fields, "email": email, "role": "admin", "access_status": "active",
+                   "password_version": "first"}
+        await db.users.insert_one(initial.copy())
+        code = server._totp_code(setup["secret"], int(server.time.time() // 30))
+        recovery = setup["recovery_codes"][0]
+
+        async def verify(user, value):
+            return await server.verify_manager_mfa(user, value)
+
+        assert not await verify(initial, "１２３４５６")
+        await db.users.update_one(ADMIN, {"$set": {"access_status": "disabled"}})
+        assert not await verify(initial, code)
+        assert not await verify(initial, recovery)
+        await db.users.update_one(ADMIN, {"$set": {"access_status": "active", "password_version": "second"}})
+        assert not await verify(initial, code)
+        assert not await verify(initial, recovery)
+        current = await db.users.find_one(ADMIN)
+        replacement, updated = server._manager_mfa_setup(email)
+        await db.users.update_one(ADMIN, {"$set": replacement})
+        assert not await verify(current, code)
+        assert not await verify(current, recovery)
+        fresh = await db.users.find_one(ADMIN)
+        assert fresh["mfa_last_step"] is None
+        assert fresh["mfa_recovery_hashes"] == replacement["mfa_recovery_hashes"]
+
+        fresh_code = server._totp_code(updated["secret"], int(server.time.time() // 30))
+        for factor in [fresh_code, updated["recovery_codes"][0]]:
+            attempts = await asyncio.gather(verify(fresh, factor), verify(fresh, factor))
+            assert sum(attempts) == 1
+        assert len((await db.users.find_one(ADMIN))["mfa_recovery_hashes"]) == 9
+
+    exercise(replica, monkeypatch, scenario)

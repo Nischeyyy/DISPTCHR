@@ -340,13 +340,22 @@ async def verify_manager_mfa(user: dict, submitted: Optional[str]) -> bool:
     if not user.get("mfa_enabled") or not user.get("mfa_secret_encrypted") or not submitted:
         return False
     code = submitted.strip().upper()
-    if re.fullmatch(r"\d{6}", code):
+    if not code.isascii():
+        return False
+    # Check the same account and enrolment again when consuming either factor.
+    # A reset during login must leave the replacement enrolment untouched.
+    enrolled = {
+        "id": user["id"], "role": "admin", "mfa_enabled": True,
+        "access_status": user.get("access_status"), "password_version": user.get("password_version"),
+        "mfa_secret_encrypted": user["mfa_secret_encrypted"],
+    }
+    if re.fullmatch(r"[0-9]{6}", code):
         secret = pii_cipher.decrypt(user["mfa_secret_encrypted"].encode()).decode()
         current_step = int(time.time() // 30)
         for step in (current_step - 1, current_step, current_step + 1):
             if hmac.compare_digest(_totp_code(secret, step), code):
                 result = await db.users.update_one(
-                    {"id": user["id"], "$or": [{"mfa_last_step": {"$lt": step}}, {"mfa_last_step": None}, {"mfa_last_step": {"$exists": False}}]},
+                    {**enrolled, "$or": [{"mfa_last_step": {"$lt": step}}, {"mfa_last_step": None}, {"mfa_last_step": {"$exists": False}}]},
                     {"$set": {"mfa_last_step": step}},
                 )
                 return result.modified_count == 1
@@ -355,7 +364,7 @@ async def verify_manager_mfa(user: dict, submitted: Optional[str]) -> bool:
     match = next((value for value in user.get("mfa_recovery_hashes", []) if hmac.compare_digest(value, candidate)), None)
     if not match:
         return False
-    result = await db.users.update_one({"id": user["id"], "mfa_recovery_hashes": match}, {"$pull": {"mfa_recovery_hashes": match}})
+    result = await db.users.update_one({**enrolled, "mfa_recovery_hashes": match}, {"$pull": {"mfa_recovery_hashes": match}})
     return result.modified_count == 1
 
 
