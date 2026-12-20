@@ -1633,3 +1633,92 @@ def test_access_grid_uses_one_transaction_for_permissions_revocations_and_audit(
         assert exc.value.status_code == 409
         assert await db.access_audit.count_documents({}) == 2
     exercise(replica, monkeypatch, scenario)
+
+
+def test_schedule_directory_scope_duration_and_calendar_across_pages(replica, monkeypatch):
+    async def scenario(db):
+        now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+        monkeypatch.setattr(server, "now_utc", lambda: now)
+        await db.projects.insert_one({"id": "private", "name": "Private", "assignment_scope": "selected",
+                                      "manager_ids": ["other"]})
+        await db.users.update_one({"id": "b"}, {"$set": {"full_name": "Worker [2]"}})
+        base = {"site_id": "site", "start": now.isoformat(), "end": (now + timedelta(hours=1)).isoformat(),
+                "status": "scheduled", "pay_rate": 18}
+        await db.shifts.insert_many([
+            {**base, "id": f"s{i:03}", "user_id": "a"} for i in range(500)
+        ] + [{**base, "id": "a", "user_id": "b", "end": (now + timedelta(minutes=90)).isoformat()},
+             {**base, "id": "private", "user_id": "b", "project_id": "private"}])
+        page = server.ShiftDirectoryRequest
+        results = await server.admin_shift_directory(page(page=6, size=100), ADMIN)
+        assert results["total"] == 501 and results["max_hours"] == 1.5
+        assert [row["id"] for row in results["shifts"]] == ["a"]
+        assert results["shifts"][0]["user"]["full_name"] == "Worker [2]"
+        for query in ("[2]", "wORker", "site"):
+            results = await server.admin_shift_directory(page(query=query, duration=(1.5, 1.5)), ADMIN)
+            assert results["total"] == 1 and results["shifts"][0]["id"] == "a"
+        results = await server.admin_shift_directory(page(query="Private"), ADMIN)
+        assert results["total"] == 0 and results["max_hours"] == 0
+        results = await server.admin_shift_directory(page(duration=(0, 1)), ADMIN)
+        assert results["total"] == 500 and results["max_hours"] == 1.5
+        with pytest.raises(HTTPException) as invalid:
+            await server.admin_shift_directory(page(duration=(4, 1)), ADMIN)
+        assert invalid.value.status_code == 422
+        assert (await server.admin_list_shifts(ADMIN, shift_status=None, page=2))["shifts"][0]["id"] == "a"
+        assert server.required_manager_permission("/api/admin/shifts/directory") == "scheduling.manage"
+        guard = {"id": "a"}
+        stats = await server.schedule_stats(guard)
+        assert stats["week_hours"] == 500 and stats["week_earnings"] == 9000
+        cursor, seen = None, []
+        for length in [200, 200, 100]:
+            records = await server.schedule(guard, after=cursor)
+            assert len(records["shifts"]) == length
+            seen.extend(item["id"] for item in records["shifts"])
+            cursor = records["next_cursor"]
+        assert cursor is None and seen == [f"s{i:03}" for i in range(500)]
+        with pytest.raises(HTTPException) as hidden:
+            await server.schedule(guard, after="private")
+        assert hidden.value.status_code == 409
+
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_marketplace_pages_ignore_closed_locations_and_keep_claims_private(replica, monkeypatch):
+    async def scenario(db):
+        now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+        monkeypatch.setattr(server, "now_utc", lambda: now)
+        await db.sites.insert_many([{"id": f"site{i}", "name": "Site"} for i in range(500)] + [
+            {"id": "inactive", "name": "Closed", "active": False},
+            {"id": "private", "name": "Restricted", "assignment_scope": "selected", "manager_ids": ["other"]},
+        ])
+        assert len((await server.admin_announcement_sites(ADMIN, 3))["sites"]) == 101
+        assert len((await server.admin_list_sites(ADMIN, 2))["sites"]) == 2
+        base = {"site_id": "site", "start": now.isoformat(), "end": (now + timedelta(hours=1)).isoformat(),
+                "claimed_by": ["b"], "waitlist": ["a", "c"], "posted_by": ADMIN["id"]}
+        await db.open_shifts.insert_many([{**base, "id": f"s{i:03}"} for i in range(201)] + [
+            {**base, "id": "s099-hidden", "site_id": "inactive"},
+            {**base, "id": "later", "site_id": "private", "start": (now + timedelta(days=8)).isoformat(),
+             "end": (now + timedelta(days=9)).isoformat()},
+            {**base, "id": "old", "start": (now - timedelta(hours=1)).isoformat(), "end": now.isoformat()},
+        ])
+        assert server.required_manager_permission("/api/admin/open-shifts/directory") == "scheduling.manage"
+        records = await server.admin_open_shift_directory(server.ShiftDirectoryRequest(
+            page=3, size=100, period="current"), ADMIN)
+        assert records["total"] == 201 and records["shifts"][0]["id"] == "s200"
+        past = await server.admin_open_shift_directory(server.ShiftDirectoryRequest(period="past"), ADMIN)
+        assert past["total"] == 1 and past["shifts"][0]["id"] == "old"
+        cursor, seen = None, []
+        for length in [100, 100, 1]:
+            records = await server.list_open_shifts({"id": "a"}, after=cursor,
+                                                    to_date=(now + timedelta(days=7)).isoformat())
+            assert len(records["shifts"]) == length
+            for item in records["shifts"]:
+                assert item["on_waitlist"] and item["claimed_count"] == 1
+                assert not {"posted_by", "claimed_by", "waitlist"}.intersection(item)
+                seen.append(item["id"])
+            cursor = records["next_cursor"]
+        assert seen == [f"s{i:03}" for i in range(201)] and cursor is None
+        with pytest.raises(HTTPException) as stale:
+            await server.list_open_shifts({"id": "a"}, after="s099-hidden")
+        assert stale.value.status_code == 409
+
+    exercise(replica, monkeypatch, scenario)

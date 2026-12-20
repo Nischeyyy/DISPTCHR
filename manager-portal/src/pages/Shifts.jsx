@@ -1,52 +1,32 @@
 import { ScheduleMap } from '@/components/ui/schedule-map';
-import { RangeFilter } from '@/components/ui/dual-range-slider';
+import { useShiftPage } from '../hooks/useShiftPage.js';
+import ShiftFilters from '../components/ShiftFilters.jsx';
+import RosterPages from '../components/RosterPages.jsx';
 import OrbitCta from '@/components/ui/orbit-cta';
 import FloatingLabelInput from "@/components/ui/floating-label-input";
-import { useEffect, useState, useCallback } from 'react';
+import { useState } from 'react';
 import AssignmentFields from '../components/AssignmentFields.jsx';
 import { api } from '../api/client.js';
-import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
 import PageHeader from '../components/PageHeader.jsx';
 import Modal from '../components/Modal.jsx';
 import Badge from '../components/Badge.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
-import { Calendar, Plus, Trash2, Edit2, Search, LockKeyhole } from 'lucide-react';
+import { Calendar, Plus, Trash2, Edit2, LockKeyhole } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { shiftInputTime, shiftPayload, shiftLocation } from '../domain/adminForms.js';
 
 const EMPTY = { user_id: '', site_id: '', project_id: '', start: '', end: '', pay_rate: '', role: 'Security Guard', status: 'scheduled', notes: '' };
 
 export default function Shifts() {
-  const [duration, setDuration] = useState(null);
-  const [shifts, setShifts] = useState([]);
-  const [guards, setGuards] = useState([]);
+  const directory = useShiftPage();
   const [guardQuery, setGuardQuery] = useState('');
-  const [sites, setSites] = useState([]);
-  const [projects, setProjects] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const { shifts, sites, guards, projects, loading, loadError, load, search, duration, period } = directory;
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(EMPTY);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [search, setSearch] = useState('');
-  const [loadError, setLoadError] = useState('');
-
-  async function load() {
-    try {
-      const [sd, options] = await Promise.all([api.shifts(), api.schedulingOptions()]);
-      setShifts(sd.shifts || []);
-      setGuards(options.guards || []);
-      setSites(options.sites || []);
-      setProjects(options.projects || []);
-      setLoadError('');
-    } catch (reason) {
-      setLoadError(reason.message || 'Unable to load shifts.');
-    } finally { setLoading(false); }
-  }
-  useEffect(() => { load(); }, []);
-  useAutoRefresh(load, 30_000); // catch guard-claimed open shifts
 
   function openCreate(id, kind) {
     setGuardQuery('');
@@ -89,40 +69,21 @@ export default function Shifts() {
   const changed = editing && (!latest || latest.has_time_record ||
     (latest.instructions_revision ?? 0) !== (editing.instructions_revision ?? 0));
 
-  const filtered = shifts.filter(s => {
-    if (!inRange(s)) return false;
-    const g = guardMap[s.user_id];
-    const st = siteMap[s.site_id];
-    const q = search.toLowerCase();
-    const project = projectMap[s.project_id];
-    return !search || (g?.full_name?.toLowerCase().includes(q) || st?.name?.toLowerCase().includes(q) || project?.name?.toLowerCase().includes(q));
-  });
-
-  function hours(s) { return (Date.parse(s.end) - Date.parse(s.start)) / 3600000; }
-  const maxHours = shifts.reduce((upper,s) => Math.max(upper, Math.ceil(hours(s)) || 0), duration?.[1] || 0);
-  function inRange(s) { return !duration || (hours(s) >= duration[0] && hours(s) <= duration[1]); }
   return (
     <div>
-      <PageHeader title="Shifts" subtitle={`${shifts.length} scheduled`}
-        action={<button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> New Shift</button>} />
+      <PageHeader title="Shifts" subtitle={directory.total == null ? 'Assigned shifts' : `${directory.total} assigned shifts`}
+        action={<button className="btn-primary flex items-center gap-2" onClick={() => openCreate()}><Plus size={16} /> New Shift</button>} />
 
-      <div className="relative mb-5 w-full max-w-sm">
-        <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-        <input value={search} onChange={e => setSearch(e.target.value)} className="input pl-9 rounded-full bg-white shadow-sm" placeholder="Search guards or sites…" />
-      </div>
-
-      {!loading && !loadError && <ScheduleMap sites={sites} projects={projects}
+      {!loadError && (sites.length > 0 || projects.length > 0) && <ScheduleMap sites={sites} projects={projects}
         actionLabel="Schedule shift" onChoose={openCreate} />}
-      {!loading && !loadError && (shifts.length > 1 || duration) &&
-        <RangeFilter label="Shift length" max={maxHours} step={0.25} format={v => v + ' h'}
-          value={duration} onChange={setDuration} />}
+      <ShiftFilters directory={directory} />
       {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
-        <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
+        <LoadFailure message={loadError} onRetry={directory.retry} />
       ) : (
-        !shifts.length && !search && !duration ? (guards.length && (sites.length || projects.length)
-          ? <OrbitCta title="Schedule your first shift" description="Choose a guard, their work location and their shift times." cta="Schedule shift" onAction={openCreate} />
+        !shifts.length && !search && !duration && period === 'all' ? (guards.length && (sites.length || projects.length)
+          ? <OrbitCta title="Schedule your first shift" description="Choose a guard, their work location and their shift times." cta="Schedule shift" onAction={() => openCreate()} />
           : <EmptyState icon={Calendar} title="No shifts scheduled" subtitle="Scheduling requires a guard and an assigned site or project." />)
-        : !filtered.length ? <EmptyState icon={Calendar} title="No matching shifts" /> : (
+        : !shifts.length ? <EmptyState icon={Calendar} title="No matching shifts" /> : (
           <div className="card p-0 overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full">
@@ -130,7 +91,7 @@ export default function Shifts() {
                   <tr>{['Guard', 'Site', 'Project', 'Start', 'End', 'Role', 'Status', ''].map(h => <th key={h} className="table-head">{h}</th>)}</tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {filtered.map(s => (
+                  {shifts.map(s => (
                     <tr key={s.id} className="hover:bg-gray-50/50 transition-colors">
                       <td className="table-cell">
                         <div className="flex items-center gap-3">
@@ -174,6 +135,8 @@ export default function Shifts() {
           </div>
         )
       )}
+
+      {!loading && !loadError && <RosterPages {...directory} label="Shift pages" />}
 
       {modal && (
         <Modal title={editing ? 'Edit Shift' : 'New Shift'} onClose={() => setModal(false)}>

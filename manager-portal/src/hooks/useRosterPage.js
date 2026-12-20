@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAutoRefresh } from './useAutoRefresh.js';
 
-const size = 25;
-
-export function useRosterPage(fetchPage) {
-  const [params, setParams] = useState({ query: '', status: 'all', page: 1 });
+export function useDirectoryPage(fetchPage, initial, size, refreshMs) {
+  const [params, setParams] = useState({ query: '', page: 1, ...initial });
   const [result, setResult] = useState(null);
   const request = useRef(0);
 
@@ -22,24 +20,33 @@ export function useRosterPage(fetchPage) {
     } catch (error) {
       if (current === request.current) setResult({ params, error: error.message || 'Unable to load records.' });
     }
-  }, [fetchPage, params]);
+  }, [fetchPage, params, size]);
 
   useEffect(() => {
-    const timer = setTimeout(load, params.query ? 220 : 0);
+    const timer = setTimeout(load, params.query || params.duration ? 220 : 0);
     return () => { clearTimeout(timer); request.current++; };
-  }, [load, params.query]);
-  useAutoRefresh(load, 60_000);
+  }, [load, params.query, params.duration]);
+  useAutoRefresh(load, refreshMs);
 
   const current = result?.params === params ? result : null;
   return {
     search: params.query,
     setSearch: query => setParams({ ...params, query, page: 1 }),
-    filter: params.status,
-    setFilter: status => setParams({ ...params, status, page: 1 }),
+    params, change: fields => setParams(current => ({ ...current, ...fields, page: 1 })),
+    data: current?.data, previous: result?.data,
     page: params.page,
     setPage: page => setParams({ ...params, page }),
     loading: !current, loadError: current?.error, load,
-    guards: current?.data?.guards ?? [], counts: current?.data?.counts,
     total: current?.data?.total, size,
+  };
+}
+
+export function useRosterPage(fetchPage) {
+  const directory = useDirectoryPage(fetchPage, { status: 'all' }, 25, 60_000);
+  return {
+    ...directory,
+    filter: directory.params.status,
+    setFilter: status => directory.change({ status }),
+    guards: directory.data?.guards ?? [], counts: directory.data?.counts,
   };
 }

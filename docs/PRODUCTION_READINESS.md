@@ -5,7 +5,7 @@
 
 ## Release decision
 
-**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50651125117) passed external HTTPS and anonymous access checks. The new client databases started empty. The first director has enrolled through the private operator flow. Do not copy earlier company data or preview accounts.
+**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50659222604) passed external HTTPS and anonymous access checks. The new client databases started empty. The first director has enrolled through the private operator flow. Do not copy earlier company data or preview accounts.
 
 The director permission grid posts a signed batch of at most 50 reviewed accounts. In hosted environments all changes, disabled sessions and audit records commit together. A missing account, stale revision or invalid tool rejects the review. Standalone development databases accept one manager per save. The manager roster and licence searches require separate permissions. Expiry includes the full printed calendar day in Toronto. The date check does not establish registry status.
 
@@ -51,6 +51,11 @@ Verify the following with test accounts in staging.
 Version history resides in `agreement_versions` in the workforce database. The guard's onboarding record references the signed version and its content digest. Historical checkbox submissions remain identified as unversioned until the guard reviews and signs a published version. Replacing the text does not automatically require existing signers to sign again.
 
 ### Scheduling release checks
+
+Managers can page through assigned shifts and open postings. The API checks scheduling permission, limits results to assigned locations and applies the search and duration range before counting matches. Open postings default to current and upcoming work. Choose Past to review ended postings. Site, project and announcement selectors retrieve all authorized pages.
+
+Guard calendars and the clock picker read the entire requested interval. Weekly hours and estimates include every non-cancelled shift. Open postings use pages of 20 with the seven-day cutoff calculated in the device calendar. If a posting disappears while paging, return to page one. Deploy the API with both clients. Older clients only display the first batch.
+
 
 Directors can retry site and assignment attachments in Manage. A matching file digest for the same site or assignment reuses its existing link after a storage integrity check. New duplicate writes are prevented by a partial unique MongoDB index. Deploy the API first and wait for index creation on all workers. Older duplicate records remain intact. Verify a repeated upload, a revision with different bytes, manager access and storage recovery in staging.
 

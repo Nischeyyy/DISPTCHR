@@ -1,3 +1,4 @@
+import { readSchedule } from "@/src/api/schedule";
 import React, { useCallback, useEffect, useState, useRef } from "react";
 import { View, Text, StyleSheet, Pressable, ScrollView } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -81,7 +82,7 @@ export default function TimeClock() {
         const nowMs = Date.now();
         const from = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
         const to = new Date(nowMs + 8 * 24 * 60 * 60 * 1000).toISOString();
-        const schedule: any = await api(`/schedule?start=${encodeURIComponent(from)}&end=${encodeURIComponent(to)}`);
+        const schedule: any = await readSchedule(`start=${encodeURIComponent(from)}&end=${encodeURIComponent(to)}`);
         if (!cancelled) setCandidates(schedule.shifts || []);
       } catch (e: any) {
         if (!cancelled) setError(e.message || "Your assigned shift could not be loaded.");

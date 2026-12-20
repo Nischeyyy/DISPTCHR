@@ -1,10 +1,11 @@
 import { Alert } from "@/src/components/ui/alert";
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { api } from "@/src/api/client";
+import { readMarketplace } from "@/src/api/schedule";
 import { assignmentDetails } from "@/src/utils/assignment";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 import { formatShiftTime, formatDate, hoursBetween, formatCurrency, hourlyRate, isShiftRate } from "@/src/utils/format";
@@ -41,15 +42,18 @@ function UrgentBadge() {
 
 export default function OpenShifts() {
   const router = useRouter();
-  const [data, setData] = useState<any>(null);
+  const [data, setData] = useState<Awaited<ReturnType<typeof readMarketplace>> | null>(null);
+  const [cursors, setCursors] = useState<string[]>([]);
+  const [cutoff, setCutoff] = useState<string>();
+  const version = useRef(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [claiming, setClaiming] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [nextSevenDaysOnly, setNextSevenDaysOnly] = useState(false);
+  const nextSevenDaysOnly = Boolean(cutoff);
   const [loadError, setLoadError] = useState("");
-  const [sevenDayCutoff, setSevenDayCutoff] = useState(0);
+
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -57,19 +61,38 @@ export default function OpenShifts() {
   }, []);
 
   const load = useCallback(async () => {
+    const request = ++version.current;
     try {
-      const d = await api("/open-shifts");
-      const cutoff = new Date();
-      cutoff.setDate(cutoff.getDate() + 7);
-      setSevenDayCutoff(cutoff.getTime());
-      setData(d);
+      const page = await readMarketplace(cursors.at(-1), cutoff);
+      if (request !== version.current) return;
+      setData(page);
       setLoadError("");
     } catch (error) {
+      if (request !== version.current) return;
+      setData(null);
       setLoadError(errorMessage(error, "Unable to load open shifts."));
+    } finally {
+      if (request === version.current) setLoading(false);
     }
-    setLoading(false);
-  }, []);
-  useFocusEffect(useCallback(() => { load(); }, [load]));
+  }, [cursors, cutoff]);
+  useFocusEffect(useCallback(() => {
+    void load();
+    return () => { version.current++; };
+  }, [load]));
+
+  function changePage(next: string[]) {
+    setExpandedId(null);
+    setData(null);
+    setLoading(true);
+    setCursors(next);
+  }
+
+  function toggleWeek() {
+    const end = new Date();
+    end.setDate(end.getDate() + 7);
+    setCutoff(nextSevenDaysOnly ? undefined : end.toISOString());
+    changePage([]);
+  }
 
   const claim = async (id: string) => {
     hapticImpact();
@@ -101,31 +124,41 @@ export default function OpenShifts() {
     }
   };
 
-  const allShifts: any[] = data?.shifts || [];
-  const shifts: any[] = nextSevenDaysOnly ? allShifts.filter((shift) => new Date(shift.start).getTime() <= sevenDayCutoff) : allShifts;
+  const shifts: any[] = data?.shifts || [];
+  const busy = loading || refreshing || Boolean(claiming);
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
       <View style={styles.header}>
         <View>
           <Text style={styles.title}>Open Shifts</Text>
-          <Text style={styles.subtitle}>{shifts.length} available</Text>
+          <Text style={styles.subtitle} accessibilityLiveRegion="polite">
+            {nextSevenDaysOnly ? "Next 7 days" : "All postings"} · Page {cursors.length + 1}
+          </Text>
         </View>
-        <Pressable testID="filter-btn" hitSlop={10} style={[styles.filterBtn, nextSevenDaysOnly && { backgroundColor: C.accentSoft }]} onPress={() => setNextSevenDaysOnly((value) => !value)} accessibilityLabel="Show shifts in the next seven days">
+        <Pressable testID="filter-btn" hitSlop={10} style={[styles.filterBtn, nextSevenDaysOnly && { backgroundColor: C.accentSoft }]} onPress={toggleWeek} disabled={busy}
+          accessibilityRole="button" accessibilityState={{ selected: nextSevenDaysOnly, disabled: busy }} accessibilityLabel="Show shifts in the next seven days">
           <Ionicons name="filter" size={18} color={nextSevenDaysOnly ? C.accent : C.text} />
         </Pressable>
       </View>
       {loading ? (
         <ActivityIndicator color={C.textSecondary} style={{ marginTop: 40 }} />
       ) : loadError ? (
-        <LoadError message={loadError} onRetry={load} />
+        <View>
+          <LoadError message={loadError} onRetry={load} />
+          {cursors.length > 0 && <Pressable accessibilityRole="button" style={styles.pageButton} onPress={() => changePage([])}>
+            <Text style={styles.pageLabel}>Back to first page</Text>
+          </Pressable>}
+        </View>
       ) : (
         <ScrollView
           contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 120 }}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); await load(); setRefreshing(false); }} tintColor={C.textSecondary} />}
           showsVerticalScrollIndicator={false}
         >
-          {shifts.length === 0 && <Text style={styles.empty}>No open shifts</Text>}
+          {shifts.length === 0 && <Text style={styles.empty}>
+            {nextSevenDaysOnly ? "No open shifts in the next 7 days" : "No open shifts"}
+          </Text>}
           {shifts.map((s) => {
             const hrs = hoursBetween(s.start, s.end);
             const location = assignmentDetails(s);
@@ -174,7 +207,7 @@ export default function OpenShifts() {
                 <View style={styles.claimWrap}>
                   {waitlisted ? (
                     <View>
-                      <Pressable testID={`leave-waitlist-${s.id}`} onPress={() => cancel(s.id, true)} disabled={claiming === s.id} style={styles.primaryBtn}>
+                      <Pressable testID={`leave-waitlist-${s.id}`} onPress={() => cancel(s.id, true)} disabled={busy} style={styles.primaryBtn}>
                         {claiming === s.id ? (
                           <ActivityIndicator color="#fff" size="small" />
                         ) : (
@@ -191,7 +224,7 @@ export default function OpenShifts() {
                         <Ionicons name="checkmark" size={18} color="#fff" />
                         <Text style={styles.primaryText}>View claimed shift</Text>
                       </Pressable>
-                      {s.can_cancel !== false && <Pressable testID={`cancel-claim-${s.id}`} disabled={claiming === s.id}
+                      {s.can_cancel !== false && <Pressable testID={`cancel-claim-${s.id}`} disabled={busy}
                         onPress={() => Alert.alert("Cancel this claim?", location.name + " · " + formatDate(s.start), [
                           { text: "Keep shift", style: "cancel" },
                           { text: "Cancel claim", style: "destructive", onPress: () => cancel(s.id) },
@@ -203,7 +236,7 @@ export default function OpenShifts() {
                     <Text style={styles.itemMeta}>Contact your manager to confirm the rate before claiming.</Text>
                   ) : (
                     <View>
-                      <Pressable testID={`claim-${s.id}`} onPress={() => claim(s.id)} disabled={claiming === s.id} style={styles.primaryBtn}>
+                      <Pressable testID={`claim-${s.id}`} onPress={() => claim(s.id)} disabled={busy} style={styles.primaryBtn}>
                         {claiming === s.id ? (
                           <ActivityIndicator color="#fff" size="small" />
                         ) : (
@@ -220,17 +253,30 @@ export default function OpenShifts() {
             );
           })}
 
+          {(cursors.length > 0 || data?.next_cursor) && (
+            <View style={styles.pages}>
+              <Pressable accessibilityRole="button" disabled={busy || !cursors.length} style={styles.pageButton}
+                onPress={() => changePage(cursors.slice(0, -1))}>
+                <Text style={[styles.pageLabel, !cursors.length && styles.disabled]}>Previous</Text>
+              </Pressable>
+              <Text style={styles.subtitle}>Page {cursors.length + 1}</Text>
+              <Pressable accessibilityRole="button" disabled={busy || !data?.next_cursor} style={styles.pageButton}
+                onPress={() => data?.next_cursor && changePage([...cursors, data.next_cursor])}>
+                <Text style={[styles.pageLabel, !data?.next_cursor && styles.disabled]}>Next</Text>
+              </Pressable>
+            </View>
+          )}
           {shifts.length > 0 && (
             <View style={styles.banner} testID="alerts-banner">
               <View style={styles.bannerIcon}>
                 <Ionicons name="calendar" size={16} color={C.accent} />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={styles.bannerTitle}>New shifts are posted daily</Text>
-                <Text style={styles.bannerSub}>Check back often to grab the best opportunities.</Text>
+                <Text style={styles.bannerTitle}>Shift reminders</Text>
+                <Text style={styles.bannerSub}>Manage reminders for shifts on your schedule.</Text>
               </View>
               <Pressable testID="turn-on-alerts" hitSlop={8} onPress={() => router.push("/settings")}>
-                <Text style={styles.bannerLink}>Turn on alerts</Text>
+                <Text style={styles.bannerLink}>Settings</Text>
               </Pressable>
             </View>
           )}
@@ -298,6 +344,10 @@ const styles = StyleSheet.create({
   details: { marginTop: 2 },
   detailRow: { flexDirection: "row", alignItems: "flex-start", gap: 8, marginBottom: 8 },
   detailText: { color: C.text, fontSize: 13.5, lineHeight: 19, flex: 1, marginTop: 1 },
+  pages: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 14 },
+  pageButton: { alignItems: "center", justifyContent: "center", backgroundColor: C.card, minHeight: 44, paddingHorizontal: 14, borderRadius: 14 },
+  pageLabel: { color: C.text, fontWeight: "600" },
+  disabled: { color: C.textTertiary },
   banner: {
     flexDirection: "row", alignItems: "center", gap: 12,
     backgroundColor: C.bannerBg, borderRadius: 16, padding: 16, marginTop: 4, marginBottom: 12,

@@ -1170,6 +1170,9 @@ async def ensure_indexes():
         unique=True,
         partialFilterExpression={"claimed_from_open": {"$type": "string"}},
     )
+    await db.shifts.create_index([("start", 1), ("id", 1)])
+    await db.shifts.create_index([("user_id", 1), ("start", 1), ("id", 1)])
+    await db.open_shifts.create_index([("start", 1), ("id", 1)])
     await db.open_shifts.create_index("id", unique=True)
     await db.open_shifts.create_index([("end", 1), ("start", 1)])
     await db.sites.create_index("id", unique=True)
@@ -2032,6 +2035,21 @@ async def dashboard(request: Request, user=Depends(get_current_user), time_zone:
 # ============================================================
 # SCHEDULE
 # ============================================================
+async def _upcoming_page(collection, scope, after, *, marketplace=False):
+    if not after:
+        return scope
+    fields = {"start": 1, "site_id": 1, "project_id": 1}
+    anchor = await collection.find_one({**scope, "id": after}, fields)
+    if marketplace and anchor:
+        await add_guard_locations(db, [anchor], marketplace=True)
+    if not anchor or not anchor.get("start") or (marketplace and not available_listing(anchor)):
+        raise HTTPException(409, "This schedule changed. Refresh to start again.")
+    return {"$and": [scope, {"$or": [
+        {"start": {"$gt": anchor["start"]}},
+        {"start": anchor["start"], "id": {"$gt": after}},
+    ]}]}
+
+
 @api.get("/schedule")
 async def schedule(
     user=Depends(get_current_user),
@@ -2039,6 +2057,7 @@ async def schedule(
     start: Optional[str] = None,
     end: Optional[str] = None,
     time_zone: str = "UTC",
+    after: InboxCursor = None,
 ):
     now = now_utc()
     if start is not None or end is not None:
@@ -2051,12 +2070,13 @@ async def schedule(
         end = now + timedelta(days=30)
     else:
         start, end = local_period(now, time_zone, week=True)
-    shifts = await db.shifts.find(
-        {"user_id": user["id"], "start": {"$gte": iso(start), "$lt": iso(end)}},
-        {"_id": 0},
-    ).sort("start", 1).to_list(200)
+    scope = {"user_id": user["id"], "start": {"$gte": iso(start), "$lt": iso(end)}}
+    query = await _upcoming_page(db.shifts, scope, after)
+    rows = await db.shifts.find(query, {"_id": 0}).sort([("start", 1), ("id", 1)]).limit(201).to_list(201)
+    shifts = rows[:200]
     await add_guard_locations(db, shifts)
-    return {"shifts": shifts, "range_start": iso(start), "range_end": iso(end)}
+    return {"shifts": shifts, "range_start": iso(start), "range_end": iso(end),
+            "next_cursor": shifts[-1]["id"] if len(rows) > 200 else None}
 
 
 @api.get("/schedule/stats")
@@ -2064,16 +2084,16 @@ async def schedule_stats(user=Depends(get_current_user), time_zone: str = "UTC",
     """Match the guard's local week including daylight saving boundaries."""
     now = now_utc()
     week_start, week_end = local_period(now, time_zone, week=True, sunday=sunday)
-    week_shifts = await db.shifts.find(
+    week_shifts = db.shifts.find(
         {"user_id": user["id"], "status": {"$ne": "cancelled"},
          "start": {"$gte": iso(week_start), "$lt": iso(week_end)}},
         {"_id": 0, "start": 1, "end": 1, "pay_rate": 1, "status": 1, "hours_worked": 1},
-    ).to_list(100)
+    )
 
     week_hours = 0.0
     week_earnings = 0.0
     missing_rate = False
-    for s in week_shifts:
+    async for s in week_shifts:
         if s.get("hours_worked") is not None:
             hrs = s["hours_worked"]
         elif s.get("start") and s.get("end"):
@@ -2157,6 +2177,9 @@ async def list_open_shifts(
     user=Depends(get_current_user),
     site_id: Optional[str] = None,
     from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    after: InboxCursor = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
 ):
     q = {"end": {"$gt": iso(now_utc())}}
     if site_id:
@@ -2166,13 +2189,22 @@ async def list_open_shifts(
             q["start"] = {"$gte": iso(parse_datetime_utc(from_date))}
         except (ValueError, OverflowError) as exc:
             raise HTTPException(422, "Invalid start date") from exc
+    if to_date:
+        try:
+            q.setdefault("start", {})["$lte"] = iso(parse_datetime_utc(to_date))
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(422, "Invalid end date") from exc
+    q = await _upcoming_page(db.open_shifts, q, after, marketplace=True)
     shifts = []
-    cursor = db.open_shifts.find(q, {"_id": 0}).sort("start", 1)
-    while len(shifts) < 100 and (batch := await cursor.to_list(100)):
-        await add_guard_locations(db, batch, marketplace=True)
-        shifts.extend(item for item in batch if available_listing(item))
-    await cursor.close()
-    shifts = shifts[:100]
+    cursor = db.open_shifts.find(q, {"_id": 0}).sort([("start", 1), ("id", 1)])
+    try:
+        while len(shifts) <= limit and (batch := await cursor.to_list(limit + 1)):
+            await add_guard_locations(db, batch, marketplace=True)
+            shifts.extend(item for item in batch if available_listing(item))
+    finally:
+        await cursor.close()
+    next_cursor = shifts[limit - 1]["id"] if len(shifts) > limit else None
+    shifts = shifts[:limit]
     assignments = {row["claimed_from_open"]: row async for row in db.shifts.find(
         {"user_id": user["id"], "claimed_from_open": {"$in": [s["id"] for s in shifts]},
          "status": {"$ne": "cancelled"}},
@@ -2186,7 +2218,7 @@ async def list_open_shifts(
         s["can_cancel"] = own.get("status") == "scheduled"
         s["claimed_count"] = len(claimed)
         s["on_waitlist"] = user["id"] in (s.pop("waitlist", None) or [])
-    return {"shifts": shifts}
+    return {"shifts": shifts, "next_cursor": next_cursor}
 
 
 @api.post("/open-shifts/{shift_id}/claim")
@@ -4057,15 +4089,27 @@ async def admin_update_guard(guard_id: str, body: AdminUpdateGuardIn, admin=Depe
 # ADMIN ROUTES — Sites
 # ============================================================
 
+SchedulePage = Annotated[int, Query(ge=1, le=1_000_000)]
+
+
+async def _schedule_options_page(page, sources):
+    batches = await asyncio.gather(*(cursor.skip((page - 1) * size).limit(size + 1).to_list(size + 1)
+                                     for _, cursor, size in sources))
+    result = {key: rows[:size] for (key, _, size), rows in zip(sources, batches)}
+    return {**result, "page": page, "has_more": any(len(rows) > size for (_, _, size), rows in zip(sources, batches))}
+
+
 @api.get("/admin/sites")
-async def admin_list_sites(admin=Depends(require_admin)):
-    site_ids = await assigned_site_ids(admin, include_inactive=True)
-    project_ids = await assigned_project_ids(admin, include_inactive=True)
-    sites = await db.sites.find({"id": {"$in": site_ids}}, {"_id": 0}).sort("name", 1).to_list(500)
-    projects = await db.projects.find({"id": {"$in": project_ids}}, {"_id": 0}).sort("name", 1).to_list(1000)
-    await add_assignment_attachments(sites, "site")
-    await add_assignment_attachments(projects, "project")
-    return {"sites": sites, "projects": projects}
+async def admin_list_sites(admin=Depends(require_admin), page: SchedulePage = 1):
+    scope = manager_assignment_filter(admin["id"])
+    order = [("name", 1), ("id", 1)]
+    result = await _schedule_options_page(page, [
+        ("sites", db.sites.find(scope, {"_id": 0}).sort(order), 500),
+        ("projects", db.projects.find(scope, {"_id": 0}).sort(order), 1000),
+    ])
+    await add_assignment_attachments(result["sites"], "site")
+    await add_assignment_attachments(result["projects"], "project")
+    return result
 
 
 @api.get("/admin/site-attachments/{attachment_id}")
@@ -4092,7 +4136,7 @@ async def admin_download_assignment_attachment(attachment_id: str, admin=Depends
 # ============================================================
 
 @api.get("/admin/scheduling/options")
-async def admin_scheduling_options(admin=Depends(require_admin), page: Annotated[int, Query(ge=1, le=1_000_000)] = 1):
+async def admin_scheduling_options(admin=Depends(require_admin), page: SchedulePage = 1):
     """Supply limited scheduling choices without granting broad record access."""
     guards = db.users.find(
         {"role": "employee", "access_status": {"$ne": "disabled"}},
@@ -4109,10 +4153,84 @@ async def admin_scheduling_options(admin=Depends(require_admin), page: Annotated
     ).sort([("name", 1), ("id", 1)])
     # Retain the existing first page sizes for older clients.
     sources = [("guards", guards, 500), ("sites", sites, 200), ("projects", projects, 1000)]
-    batches = await asyncio.gather(*(cursor.skip((page - 1) * size).limit(size + 1).to_list(size + 1)
-                                     for _, cursor, size in sources))
-    result = {key: rows[:size] for (key, _, size), rows in zip(sources, batches)}
-    return {**result, "page": page, "has_more": any(len(rows) > size for (_, _, size), rows in zip(sources, batches))}
+    return await _schedule_options_page(page, sources)
+
+
+class ShiftDirectoryRequest(GuardDirectoryRequest):
+    period: Literal["all", "current", "past"] = "all"
+    duration: Optional[tuple[float, float]] = None
+
+
+async def _shift_page(admin, body, *, marketplace):
+    """The same authorization and search govern the results, counts and slider."""
+    if body.duration and not (0 <= body.duration[0] <= body.duration[1] <= 1e8):
+        raise HTTPException(422, "Invalid shift duration range")
+    site_ids, project_ids = await asyncio.gather(assigned_site_ids(admin), assigned_project_ids(admin))
+    scope = manager_record_filter(site_ids, project_ids, scheduling=True)
+    if body.period != "all":
+        scope["end"] = {"$gt" if body.period == "current" else "$lte": iso(now_utc())}
+    if term := body.query.strip():
+        literal = {"$regex": re.escape(term), "$options": "i"}
+        matches = [
+            {"site_id": {"$in": await db.sites.distinct("id", {"id": {"$in": site_ids}, "name": literal})}},
+            {"project_id": {"$in": await db.projects.distinct("id", {"id": {"$in": project_ids}, "name": literal})}},
+        ]
+        if not marketplace:
+            guards = await db.users.distinct("id", {"role": "employee", "full_name": literal})
+            matches.append({"user_id": {"$in": guards}})
+        scope = {"$and": [scope, {"$or": matches}]}
+
+    collection = db.open_shifts if marketplace else db.shifts
+    direction = 1 if marketplace and body.period != "past" else -1
+    duration_filter = []
+    if body.duration:
+        low, high = body.duration
+        duration_filter = [{"$match": {"duration_ms": {"$gte": low * 3600000, "$lte": high * 3600000}}}]
+
+    def date(field):
+        return {"$convert": {"input": field, "to": "date", "onError": None, "onNull": None}}
+
+    result = (await collection.aggregate([
+        {"$match": scope},
+        {"$sort": {"start": direction, "id": direction}},
+        {"$project": {"id": 1, "duration_ms": {"$subtract": [date("$end"), date("$start")]}}},
+        {"$facet": {
+            "bounds": [{"$group": {"_id": None, "max": {"$max": "$duration_ms"}}}],
+            "count": [*duration_filter, {"$count": "total"}],
+            "rows": [*duration_filter, {"$skip": (body.page - 1) * body.size}, {"$limit": body.size}],
+        }},
+    ], allowDiskUse=True).to_list(1))[0]
+    total = result["count"][0]["total"] if result["count"] else 0
+    max_ms = result["bounds"][0]["max"] if result["bounds"] else 0
+    ids = [item["id"] for item in result["rows"]]
+    shifts = await collection.find({**scope, "id": {"$in": ids}}, {"_id": 0}).sort(
+        [("start", direction), ("id", direction)]).to_list(body.size)
+    await _describe_shifts(shifts, site_ids, marketplace=marketplace)
+    return {"shifts": shifts, "total": total, "page": body.page, "size": body.size,
+            "max_hours": max(0, (max_ms or 0) / 3600000)}
+
+
+async def _describe_shifts(shifts, site_ids, *, marketplace):
+    await attach_assignment_names(shifts, site_ids, include_guard=not marketplace)
+    if marketplace:
+        for shift in shifts:
+            shift["claimed_count"] = len(shift.get("claimed_by") or [])
+        return
+    recorded = set(await db.timeclock.distinct("shift_id", {"shift_id": {"$in": [s["id"] for s in shifts]}}))
+    for shift in shifts:
+        shift["has_time_record"] = shift["id"] in recorded
+        shift.setdefault("instructions_revision", 0)
+
+
+@api.post("/admin/shifts/directory")
+async def admin_shift_directory(body: ShiftDirectoryRequest, admin=Depends(require_admin)):
+    return await _shift_page(admin, body, marketplace=False)
+
+
+@api.post("/admin/open-shifts/directory")
+async def admin_open_shift_directory(body: ShiftDirectoryRequest, admin=Depends(require_admin)):
+    return await _shift_page(admin, body, marketplace=True)
+
 
 @api.get("/admin/shifts")
 async def admin_list_shifts(
@@ -4122,6 +4240,7 @@ async def admin_list_shifts(
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
     shift_status: Optional[str] = Query(None, alias="status"),
+    page: SchedulePage = 1,
 ):
     allowed_site_ids = await assigned_site_ids(admin)
     allowed_project_ids = await assigned_project_ids(admin)
@@ -4135,13 +4254,10 @@ async def admin_list_shifts(
         q["start"] = {}
         if from_date: q["start"]["$gte"] = from_date
         if to_date: q["start"]["$lte"] = to_date
-    shifts = await db.shifts.find(q, {"_id": 0}).sort("start", -1).to_list(500)
-    await attach_assignment_names(shifts, allowed_site_ids, include_guard=True)
-    recorded = set(await db.timeclock.distinct("shift_id", {"shift_id": {"$in": [s["id"] for s in shifts]}}))
-    for shift in shifts:
-        shift["has_time_record"] = shift["id"] in recorded
-        shift.setdefault("instructions_revision", 0)
-    return {"shifts": shifts}
+    cursor = db.shifts.find(q, {"_id": 0}).sort([("start", -1), ("id", -1)])
+    result = await _schedule_options_page(page, [("shifts", cursor, 500)])
+    await _describe_shifts(result["shifts"], allowed_site_ids, marketplace=False)
+    return result
 
 
 @api.post("/admin/shifts", status_code=201)
@@ -4259,15 +4375,14 @@ async def admin_delete_shift(shift_id: str, expected_revision: int = Query(ge=0,
 # ============================================================
 
 @api.get("/admin/open-shifts")
-async def admin_list_open_shifts(admin=Depends(require_admin)):
+async def admin_list_open_shifts(admin=Depends(require_admin), page: SchedulePage = 1):
     allowed_site_ids = await assigned_site_ids(admin)
     allowed_project_ids = await assigned_project_ids(admin)
     access = manager_record_filter(allowed_site_ids, allowed_project_ids, scheduling=True)
-    shifts = await db.open_shifts.find(access, {"_id": 0}).sort("start", 1).to_list(200)
-    await attach_assignment_names(shifts, allowed_site_ids)
-    for shift in shifts:
-        shift["claimed_count"] = len(shift.get("claimed_by") or [])
-    return {"shifts": shifts}
+    cursor = db.open_shifts.find(access, {"_id": 0}).sort([("start", 1), ("id", 1)])
+    result = await _schedule_options_page(page, [("shifts", cursor, 200)])
+    await _describe_shifts(result["shifts"], allowed_site_ids, marketplace=True)
+    return result
 
 
 @api.post("/admin/open-shifts", status_code=201)
@@ -4313,13 +4428,13 @@ async def admin_list_announcements(admin=Depends(require_admin),
 
 
 @api.get("/admin/announcements/sites")
-async def admin_announcement_sites(admin=Depends(require_admin)):
+async def admin_announcement_sites(admin=Depends(require_admin), page: SchedulePage = 1):
     site_ids = await assigned_site_ids(admin)
-    sites = await db.sites.find(
+    sites = db.sites.find(
         {"id": {"$in": site_ids}, "active": {"$ne": False}},
         {"_id": 0, "id": 1, "name": 1},
-    ).sort("name", 1).to_list(200)
-    return {"sites": sites}
+    ).sort([("name", 1), ("id", 1)])
+    return await _schedule_options_page(page, [("sites", sites, 200)])
 
 
 @api.post("/admin/announcements", status_code=201)

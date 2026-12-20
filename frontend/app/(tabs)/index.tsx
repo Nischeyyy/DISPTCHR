@@ -1,3 +1,4 @@
+import { readSchedule } from "@/src/api/schedule";
 import React, { useCallback, useState, useEffect } from "react";
 import { View, Text, StyleSheet, ScrollView, RefreshControl, Pressable, ActivityIndicator, Animated, Linking } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -47,7 +48,7 @@ export default function Dashboard() {
       setLoadError(null);
       const [dash, schedule, wallet] = await Promise.all([
         api(`/dashboard?time_zone=${deviceTimeZone()}`),
-        api("/schedule?range=month"),
+        readSchedule("range=month"),
         api("/wallet"),
       ]);
       setData(dash);

@@ -1,3 +1,4 @@
+import { readSchedule } from "@/src/api/schedule";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl, Animated } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -83,7 +84,7 @@ export default function Schedule() {
     try {
       const [statsData, data] = await Promise.all([
         api(`/schedule/stats?time_zone=${deviceTimeZone()}&sunday=true`),
-        api(`/schedule?start=${start.toISOString()}&end=${end.toISOString()}`),
+        readSchedule(`start=${start.toISOString()}&end=${end.toISOString()}`),
       ]);
       if (version.current !== request) return;
       setStats(statsData);

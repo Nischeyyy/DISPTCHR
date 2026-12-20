@@ -61,18 +61,37 @@ async function roster(path, options) {
   return page;
 }
 
-async function schedulingOptions() {
-  const options = { guards: new Map(), sites: new Map(), projects: new Map() };
+async function allOptions(path, keys) {
+  const options = Object.fromEntries(keys.map(key => [key, new Map()]));
   for (let page = 1; ; page++) {
-    const data = await request('GET', '/admin/scheduling/options' + (page === 1 ? '' : '?page=' + page));
-    if (!data || (page > 1 || data.has_more) && data.page !== page) throw new Error('Unable to load scheduling options.');
+    const data = await request('GET', path + (page === 1 ? '' : '?page=' + page));
+    if (!data || data.page !== page || typeof data.has_more !== 'boolean') {
+      throw new Error('Unable to load scheduling options.');
+    }
+    const previous = keys.reduce((n, key) => n + options[key].size, 0);
     for (const [key, list] of Object.entries(options)) {
       if (!Array.isArray(data[key])) throw new Error('Incomplete scheduling options. Try again.');
-      for (const item of data[key]) list.set(item.id, item);
+      for (const item of data[key]) {
+        if (!item?.id) throw new Error('Incomplete scheduling options. Try again.');
+        list.set(item.id, item);
+      }
     }
     if (!data.has_more) break;
+    if (previous === keys.reduce((n, key) => n + options[key].size, 0)) {
+      throw new Error('Scheduling options changed. Please refresh.');
+    }
   }
   return Object.fromEntries(Object.entries(options).map(([key, list]) => [key, [...list.values()]]));
+}
+
+async function shiftPage(path, filters) {
+  const page = await request('POST', path + '/directory', filters);
+  if (!Array.isArray(page?.shifts) || !Number.isInteger(page.total) || page.total < 0 ||
+      page.page !== filters.page || page.size !== filters.size || !Number.isFinite(page.max_hours) ||
+      page.shifts.length !== Math.min(page.size, Math.max(0, page.total - (page.page - 1) * page.size))) {
+    throw new Error('The shift list changed. Refresh to see the latest schedule.');
+  }
+  return page;
 }
 
 export const api = {
@@ -102,20 +121,20 @@ export const api = {
   verifyEmployeeBadge: (token) => request('POST', '/admin/employee-badge/verify', { token }),
 
   // Sites
-  sites: () => request('GET', '/admin/sites'),
+  sites: () => allOptions('/admin/sites', ['sites', 'projects']),
   createSite: (body) => request('POST', '/admin/sites', body),
   updateSite: (id, body) => request('PUT', `/admin/sites/${id}`, body),
   deleteSite: (id) => request('DELETE', `/admin/sites/${id}`),
 
   // Shifts
-  schedulingOptions,
-  shifts: (params = '') => request('GET', `/admin/shifts${params}`),
+  schedulingOptions: () => allOptions('/admin/scheduling/options', ['guards', 'sites', 'projects']),
+  shifts: filters => shiftPage('/admin/shifts', filters),
   createShift: (body) => request('POST', '/admin/shifts', body),
   updateShift: (id, body) => request('PUT', `/admin/shifts/${id}`, body),
   deleteShift: (id, revision) => request('DELETE', `/admin/shifts/${id}?expected_revision=${revision}`),
 
   // Open Shifts
-  openShifts: () => request('GET', '/admin/open-shifts'),
+  openShifts: filters => shiftPage('/admin/open-shifts', filters),
   createOpenShift: (body) => request('POST', '/admin/open-shifts', body),
   deleteOpenShift: (id) => request('DELETE', `/admin/open-shifts/${id}`),
 
@@ -158,7 +177,7 @@ export const api = {
 
   // Announcements
   announcements: (before) => request('GET', '/admin/announcements?limit=25' + (before ? '&before=' + encodeURIComponent(before) : '')),
-  announcementSites: () => request('GET', '/admin/announcements/sites'),
+  announcementSites: () => allOptions('/admin/announcements/sites', ['sites']),
   createAnnouncement: (body) => request('POST', '/admin/announcements', body),
   deleteAnnouncement: (id) => request('DELETE', `/admin/announcements/${id}`),
 

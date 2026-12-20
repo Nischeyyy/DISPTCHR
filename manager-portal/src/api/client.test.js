@@ -95,3 +95,23 @@ test('scheduling joins multiple pages and never silently presents a partial list
     .mockImplementationOnce(async () => Response.json({ page: 2, has_more: false }));
   await expect(api.schedulingOptions()).rejects.toThrow('Incomplete scheduling');
 });
+
+test('shift search and length filters stay out of URLs and fail on an incomplete page', async () => {
+  const filters = { query: 'Roster.name', page: 2, size: 1, duration: [1.5, 2], period: 'all' };
+  const page = { page: 2, size: 1, max_hours: 4, total: 2, shifts: [{ id: 'second' }] };
+  fetch.mockResolvedValueOnce(Response.json(page));
+  expect(await api.shifts(filters)).toEqual(page);
+  expect(fetch).toHaveBeenCalledWith('/api/admin/shifts/directory',
+    expect.objectContaining({ method: 'POST', body: JSON.stringify(filters), cache: 'no-store' }));
+  fetch.mockResolvedValueOnce(Response.json({ ...page, shifts: [] }));
+  await expect(api.openShifts(filters)).rejects.toThrow('shift list changed');
+  expect(fetch.mock.calls[1][0]).toBe('/api/admin/open-shifts/directory');
+});
+
+test('sites and announcement recipients include the final authorized page', async () => {
+  for (const read of [api.sites, api.announcementSites]) {
+    fetch.mockResolvedValueOnce(Response.json({ sites: [{ id: 'a' }], projects: [], page: 1, has_more: true }))
+      .mockResolvedValueOnce(Response.json({ sites: [{ id: 'b' }], projects: [], page: 2, has_more: false }));
+    expect((await read()).sites.map(site => site.id)).toEqual(['a', 'b']);
+  }
+});
