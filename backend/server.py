@@ -101,26 +101,27 @@ ACCESS_TOKEN_MINUTES = int(os.environ.get("ACCESS_TOKEN_MINUTES", "15"))
 MANAGER_SESSION_HOURS = int(os.environ.get("MANAGER_SESSION_HOURS", "8"))
 REFRESH_TOKEN_DAYS = int(os.environ.get("REFRESH_TOKEN_DAYS", "30"))
 APP_ENV = environment_name(os.environ)
-IS_PRODUCTION = APP_ENV == "production"
-if IS_PRODUCTION:
+IS_HOSTED = APP_ENV in {"staging", "production"}
+if IS_HOSTED:
     config_errors = auth_errors(os.environ)
     if config_errors:
         raise RuntimeError(", ".join(config_errors))
-    _require_env("DISPATCH_PHONE")
+    if APP_ENV == "production":
+        _require_env("DISPATCH_PHONE")
 ALLOW_PUBLIC_REGISTRATION = os.environ.get("ALLOW_PUBLIC_REGISTRATION", "false").strip().lower() == "true"
 SESSION_COOKIE_NAME = os.environ.get(
     "SESSION_COOKIE_NAME",
-    "__Host-disptchr_session" if IS_PRODUCTION else "disptchr_session",
+    "__Host-disptchr_session" if IS_HOSTED else "disptchr_session",
 )
-SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "true" if IS_PRODUCTION else "false").strip().lower() == "true"
+SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "true" if IS_HOSTED else "false").strip().lower() == "true"
 CORS_ORIGINS = [origin.strip() for origin in os.environ.get(
     "CORS_ORIGINS",
     "http://127.0.0.1:5050,http://localhost:5050,http://127.0.0.1:3000,http://localhost:3000",
 ).split(",") if origin.strip()]
 RATE_LIMIT_STORAGE_URI = os.environ.get("RATE_LIMIT_STORAGE_URI", "memory://").strip()
-if IS_PRODUCTION and RATE_LIMIT_STORAGE_URI == "memory://":
+if IS_HOSTED and RATE_LIMIT_STORAGE_URI == "memory://":
     raise RuntimeError("RATE_LIMIT_STORAGE_URI must use shared Redis storage in production")
-if IS_PRODUCTION:
+if IS_HOSTED:
     parsed_redis = urlparse(RATE_LIMIT_STORAGE_URI)
     if parsed_redis.scheme not in {"redis", "rediss"}:
         raise RuntimeError("RATE_LIMIT_STORAGE_URI must use redis:// or rediss:// in production")
@@ -140,7 +141,7 @@ if DISPATCH_PHONE and not re.fullmatch(r"\+[1-9]\d{7,14}", DISPATCH_PHONE):
     raise RuntimeError("DISPATCH_PHONE must use E.164 format, for example +14165551234")
 
 _configured_pii_key = os.environ.get("PII_ENCRYPTION_KEY", "").strip()
-if IS_PRODUCTION and not _configured_pii_key:
+if IS_HOSTED and not _configured_pii_key:
     raise RuntimeError("Required environment variable 'PII_ENCRYPTION_KEY' is not set in production")
 if not _configured_pii_key:
     _configured_pii_key = base64.urlsafe_b64encode(
@@ -155,8 +156,8 @@ UPLOAD_DIR = ROOT_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 (UPLOAD_DIR / "paystubs").mkdir(exist_ok=True)
 (UPLOAD_DIR / "attachments").mkdir(exist_ok=True)
-storage = ObjectStorage(UPLOAD_DIR, IS_PRODUCTION)
-malware_scanner = MalwareScanner(IS_PRODUCTION)
+storage = ObjectStorage(UPLOAD_DIR, IS_HOSTED)
+malware_scanner = MalwareScanner(IS_HOSTED)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 ALLOWED_UPLOAD_TYPES = {
     "image/jpeg", "image/png", "image/webp", "image/heic",
@@ -968,7 +969,7 @@ class OnboardingAgreementsIn(OnboardingInput):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
-        await schedules.configure(IS_PRODUCTION)
+        await schedules.configure(IS_HOSTED)
         await ensure_indexes()
         logger.info("Database indexes ensured")
         await backfill_reminders(db)
@@ -985,9 +986,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=f"{COMPANY['display']} Ops API",
     lifespan=lifespan,
-    docs_url=None if IS_PRODUCTION else "/docs",
+    docs_url=None if IS_HOSTED else "/docs",
     redoc_url=None,
-    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+    openapi_url=None if IS_HOSTED else "/openapi.json",
 )
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -1114,13 +1115,13 @@ async def health():
         if redis_client is not None:
             await asyncio.wait_for(redis_client.ping(), timeout=4)
             dependencies["redis"] = "connected"
-        elif IS_PRODUCTION:
+        elif IS_HOSTED:
             raise RuntimeError("Shared Redis is not configured")
 
         dead_jobs, worker_age, held_jobs = await collect_delivery_metrics()
         dependencies["notification_dead_jobs"] = dead_jobs
         dependencies["notification_held_jobs"] = held_jobs
-        if IS_PRODUCTION and held_jobs:
+        if IS_HOSTED and held_jobs:
             raise RuntimeError("Restored notifications require review")
 
         if worker_age is not None:
@@ -1129,7 +1130,7 @@ async def health():
         else:
             dependencies["notification_worker"] = "missing"
 
-        if IS_PRODUCTION and dependencies["notification_worker"] != "connected":
+        if IS_HOSTED and dependencies["notification_worker"] != "connected":
             raise RuntimeError("Notification worker heartbeat is unavailable or stale")
         return {"status": "ok", "dependencies": dependencies}
     except Exception as exc:
@@ -2932,7 +2933,7 @@ async def require_control_panel(request: Request):
     actor_name = request.headers.get("x-disptchr-actor-name", "Ds Panel").strip()[:360]
 
     if not all((signature, timestamp_text, nonce, supplied_body_digest)):
-        if IS_PRODUCTION or request.url.path.startswith("/api/control/notification-failures"):
+        if IS_HOSTED or request.url.path.startswith("/api/control/notification-failures"):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Signed control request required")
     else:
         try:

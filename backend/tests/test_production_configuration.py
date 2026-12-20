@@ -129,3 +129,35 @@ def test_worker_health_rejects_bad_clock_values():
     for invalid in [None, "", "wrong", now.replace(tzinfo=None).isoformat(), (now + timedelta(days=1)).isoformat()]:
         assert heartbeat_age({"heartbeat_at": invalid}, now) is None
     assert heartbeat_age({"heartbeat_at": (now - timedelta(seconds=12)).isoformat()}, now) == 12
+
+
+def test_hosted_trial_requires_secure_auth_without_delivery_credentials():
+    environment = production_environment()
+    environment["APP_ENV"] = "staging"
+    for key in list(environment):
+        if key.startswith(("TWILIO_", "SENDGRID_", "DISPATCH_PHONE")):
+            del environment[key]
+    result = import_server(environment)
+    assert result.returncode == 0, result.stderr
+    environment["SESSION_COOKIE_SECURE"] = "false"
+    result = import_server(environment)
+    assert result.returncode != 0 and "SESSION_COOKIE_SECURE" in result.stderr
+
+
+def test_hosted_trial_suppresses_delivery_even_with_credentials():
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import asyncio
+import job_worker as worker
+assert not worker.notif.EMAIL_ENABLED and not worker.notif.SMS_ENABLED
+for kind in ("email", "sms", "push", "password_reset"):
+    try:
+        asyncio.run(worker.deliver({"kind": kind}, None))
+    except worker.Suppressed:
+        continue
+    raise AssertionError(kind)
+"""],
+        cwd=BACKEND, env={**production_environment(), "APP_ENV": "staging"},
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert result.returncode == 0, result.stderr

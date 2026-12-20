@@ -97,7 +97,7 @@ def test_restored_jobs_require_exact_review_before_resume(replica, monkeypatch):
         assert await job_worker.claim_job(db) is None
         assert await server.collect_delivery_metrics() == (0, None, 4)
         assert server.NOTIFICATION_HELD_JOBS._value.get() == 4
-        monkeypatch.setattr(server, "IS_PRODUCTION", True)
+        monkeypatch.setattr(server, "IS_HOSTED", True)
         monkeypatch.setattr(server, "redis_client", AsyncMock())
         monkeypatch.setattr(server.storage, "healthcheck", AsyncMock())
         monkeypatch.setattr(server.malware_scanner, "healthcheck", AsyncMock())

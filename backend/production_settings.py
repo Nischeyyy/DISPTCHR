@@ -6,8 +6,8 @@ from urllib.parse import urlsplit
 
 def environment_name(env):
     name = env.get("APP_ENV", "development").strip().lower()
-    if name not in {"development", "test", "production"}:
-        raise RuntimeError("APP_ENV must be development, test or production")
+    if name not in {"development", "test", "staging", "production"}:
+        raise RuntimeError("APP_ENV must be development, test, staging or production")
     return name
 
 

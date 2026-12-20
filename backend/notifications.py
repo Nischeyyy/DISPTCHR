@@ -22,7 +22,9 @@ from production_settings import channel_errors, environment_name
 
 load_dotenv(Path(__file__).with_name(".env"))
 COMPANY = company_identity(os.environ)
-if environment_name(os.environ) == "production":
+APP_ENV = environment_name(os.environ)
+STAGING = APP_ENV == "staging"
+if APP_ENV == "production":
     errors = channel_errors(os.environ)
     if errors:
         raise RuntimeError(", ".join(errors))
@@ -32,20 +34,20 @@ logger = logging.getLogger("skyhawk.notifications")
 # ── SendGrid ──────────────────────────────────────────────────────────────────
 SENDGRID_API_KEY  = os.environ.get("SENDGRID_API_KEY", "")
 SENDGRID_FROM     = os.environ.get("SENDGRID_FROM_EMAIL", "")
-EMAIL_ENABLED     = bool(SENDGRID_API_KEY and SENDGRID_FROM)
+EMAIL_ENABLED     = not STAGING and bool(SENDGRID_API_KEY and SENDGRID_FROM)
 
 # ── Twilio ────────────────────────────────────────────────────────────────────
 TWILIO_SID    = os.environ.get("TWILIO_ACCOUNT_SID", "")
 TWILIO_TOKEN  = os.environ.get("TWILIO_AUTH_TOKEN", "")
 TWILIO_FROM   = os.environ.get("TWILIO_FROM_NUMBER", "")
-SMS_ENABLED   = bool(TWILIO_SID and TWILIO_TOKEN and TWILIO_FROM)
+SMS_ENABLED   = not STAGING and bool(TWILIO_SID and TWILIO_TOKEN and TWILIO_FROM)
 
 def log_status() -> None:
     """Log which notification channels are active at startup."""
     logger.info(
         "Notification channels: email=%s sms=%s",
-        "enabled" if EMAIL_ENABLED else "disabled (SENDGRID_API_KEY missing)",
-        "enabled" if SMS_ENABLED else "disabled (TWILIO_* vars missing)",
+        "enabled" if EMAIL_ENABLED else "disabled",
+        "enabled" if SMS_ENABLED else "disabled",
     )
 
 

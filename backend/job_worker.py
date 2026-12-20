@@ -305,6 +305,9 @@ async def deliver_announcement(db, job, push_client):
 
 
 async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
+    # Hosted trials keep the inbox, but never contact external recipients.
+    if notif.STAGING and (job["kind"] not in PREFERENCE_BY_KIND or job.get("phase") == "receipts"):
+        raise Suppressed()
     if job.get("phase") == "receipts":
         return await check_receipts(job, push_client, db)
     payload = job["payload"]
@@ -320,6 +323,8 @@ async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
             **notice, "id": job["id"], "user_id": payload["recipients"][0],
             "created_at": iso(datetime.now(timezone.utc)), "read": False,
         }}, upsert=True)
+        if notif.STAGING:
+            raise Suppressed()
         return await send_push_batches(job, push_client, db)
     if job["kind"] == "password_reset":
         return await deliver_reset(db, payload)
