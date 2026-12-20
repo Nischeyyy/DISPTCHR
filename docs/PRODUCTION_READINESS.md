@@ -58,6 +58,8 @@ Release the updated guard client with the API. In Guard Settings, turning off Sh
 
 Deploy the matching Guard app and API together. Break and clock-out requests require the active `timeclock_id` and `expected_revision` from clock-in or status. Update older clients before the cutover and arrange coverage for anyone already on duty. Missing fields are rejected (422), and stale or closed entries cannot be changed (409). After a connection failure the Guard app checks status without repeating the write. Only a matching closed record confirms clock-out. If the guard cannot reconnect, contact dispatch to verify the saved record before making a manual correction. No offline payroll hours are inferred.
 
+Release the updated Guard client with the workforce API. Acknowledging a scheduled shift requires the `instructions_revision` from its detail view as `expected_revision`. Older clients without a revision receive 422 and require an update. A change to the instructions, assignment, or shift status invalidates the acknowledgement. A duplicate submission for the same version keeps the original time. Dashboard refresh limits follow the authenticated account across sessions so guards sharing a site network have separate budgets.
+
 Location updates must include the active timeclock ID. Older clients without this field cannot send live positions. For a project shift, only managers with access to that project and the Live Locations permission can see the position. For a site-only shift, site assignment controls access. Verify native tracking stops on clock-out and logout, including when background permission is still pending.
 
 ### Director and manager sign-in

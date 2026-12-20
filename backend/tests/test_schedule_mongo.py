@@ -222,8 +222,11 @@ def test_swap_conflict_rollback_and_open_claim_transfer(replica, monkeypatch):
         assert await db.shifts.find_one({"id": shift_id, "user_id": "a"})
         assert await db.shift_swaps.find_one({"id": swap["id"], "status": "accepted"})
         await server.admin_delete_shift(blocking["id"], ADMIN)
+        await server.acknowledge_instructions(shift_id, server.ShiftAcknowledgementIn(expected_revision=0), {"id": "a"})
         await server.admin_swap_decision(swap["id"], approve, ADMIN)
-        assert await db.shifts.find_one({"id": shift_id, "user_id": "b"})
+        moved = await db.shifts.find_one({"id": shift_id, "user_id": "b"})
+        assert moved["instructions_revision"] == 1 and not moved["instructions_acknowledged"]
+        assert "instructions_acknowledged_at" not in moved
         assert await db.open_shifts.find_one({"claimed_by": ["b"], "waitlist": []})
         await server.cancel_claim(source["id"], {"id": "b"})
         assert await db.shifts.count_documents({}) == 0
@@ -1037,3 +1040,65 @@ def test_incident_retries_and_atomic_review(replica, monkeypatch):
         assert job["kind"] == "push" and job["payload"] == {"recipients": ["a"]}
 
     exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_acknowledgement_tracks_current_shift_and_guard(replica, monkeypatch):
+    async def scenario(db):
+        sid = (await assign("a"))["id"]
+        await db.shifts.update_one({"id": sid}, {"$unset": {"instructions_revision": ""}})
+        assert (await server.get_shift(sid, {"id": "a"}))["instructions_revision"] == 0
+
+        def ack(revision, uid="a"):
+            return server.acknowledge_instructions(
+                sid, server.ShiftAcknowledgementIn(expected_revision=revision), {"id": uid})
+
+        async def edit(**changes):
+            return await server.admin_update_shift(sid, server.AdminUpdateShiftIn(**changes), ADMIN)
+
+        first, retry = await asyncio.gather(ack(0), ack(0))
+        assert first == retry and first["acknowledged_at"]
+        updated = await edit(notes="Use north gate")
+        assert updated["instructions_revision"] == 1 and not updated["instructions_acknowledged"]
+        assert "instructions_acknowledged_at" not in updated
+        with pytest.raises(HTTPException) as stale:
+            await ack(0)
+        assert stale.value.status_code == 409
+        result, updated = await asyncio.gather(ack(1), edit(notes="Use east gate"), return_exceptions=True)
+        assert isinstance(result, dict) or isinstance(result, HTTPException) and result.status_code == 409
+        current = await server.get_shift(sid, {"id": "a"})
+        assert current["instructions_revision"] == 2 and not current["instructions_acknowledged"]
+        assert "instructions_acknowledged_at" not in current
+        await ack(2)
+        assert (await edit(notes="Use east gate"))["instructions_acknowledged"]
+        await edit(user_id="b")
+        with pytest.raises(HTTPException) as reassigned:
+            await ack(3)
+        assert reassigned.value.status_code == 404
+        await ack(3, "b")
+        cancelled = await edit(status="cancelled")
+        assert "instructions_acknowledged_at" not in cancelled
+        with pytest.raises(HTTPException) as conflict:
+            await ack(cancelled["instructions_revision"], "b")
+        assert conflict.value.status_code == 409
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_dashboard_refresh_budget_is_per_account(replica, monkeypatch):
+    from slowapi.errors import RateLimitExceeded
+    from starlette.requests import Request
+
+    async def scenario(db):
+        async def refresh(uid):
+            request = Request({"type": "http", "method": "GET", "path": "/api/dashboard", "headers": [],
+                               "client": ("127.0.0.1", 1234), "app": server.app})
+            request.state.authenticated_user_id = uid
+            request.state.session_id = uuid.uuid4().hex
+            await server.dashboard(request, user={"id": uid})
+
+        uid = uuid.uuid4().hex
+        for _ in range(60):
+            await refresh(uid)
+        with pytest.raises(RateLimitExceeded):
+            await refresh(uid)
+        await refresh(uuid.uuid4().hex)
+    exercise(replica, monkeypatch, scenario)

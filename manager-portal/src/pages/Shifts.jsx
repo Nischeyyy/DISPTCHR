@@ -129,7 +129,14 @@ export default function Shifts() {
                       <td className="table-cell text-xs text-gray-600">{s.start ? format(parseISO(s.start), 'MMM d, HH:mm') : '—'}</td>
                       <td className="table-cell text-xs text-gray-600">{s.end ? format(parseISO(s.end), 'MMM d, HH:mm') : '—'}</td>
                       <td className="table-cell text-xs text-gray-500 uppercase tracking-wide">{s.role}</td>
-                      <td className="table-cell"><Badge status={s.status} /></td>
+                      <td className="table-cell">
+                        <Badge status={s.status} />
+                        {s.status === 'scheduled' && (
+                          <p className="mt-1 text-xs text-gray-600">
+                            {s.instructions_acknowledged ? 'Instructions acknowledged' : 'Awaiting acknowledgement'}
+                          </p>
+                        )}
+                      </td>
                       <td className="table-cell text-right">
                         <div className="flex gap-1 justify-end">
                           <button onClick={() => openEdit(s)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>

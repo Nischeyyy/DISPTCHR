@@ -489,11 +489,17 @@ class TestSchedule:
         shifts = r.json()["shifts"]
         if not shifts:
             pytest.fail("Disposable setup did not provide a shift")
-        sid = shifts[0]["id"]
+        sid = next(s["id"] for s in shifts if s["status"] == "scheduled")
         r = session.get(f"{BASE_URL}/api/shifts/{sid}", headers=guard_headers)
         assert r.status_code == 200
         assert r.json()["id"] == sid
-        r2 = session.post(f"{BASE_URL}/api/shifts/{sid}/acknowledge-instructions", headers=guard_headers)
+        url = f"{BASE_URL}/api/shifts/{sid}/acknowledge-instructions"
+        revision = r.json()["instructions_revision"]
+        assert session.post(url, headers=guard_headers).status_code == 422
+        assert session.post(url, headers=guard_headers, json={"expected_revision": revision + 1}).status_code == 409
+        body = {"expected_revision": revision}
+        r2 = session.post(url, headers=guard_headers, json=body)
+        assert r2.json() == session.post(url, headers=guard_headers, json=body).json()
         assert r2.status_code == 200
         assert r2.json()["acknowledged"] is True
         r3 = session.get(f"{BASE_URL}/api/shifts/{sid}", headers=guard_headers)

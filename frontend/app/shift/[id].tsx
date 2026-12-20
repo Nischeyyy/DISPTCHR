@@ -32,6 +32,7 @@ export default function ShiftDetail() {
   const router = useRouter();
   const [s, setS] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [ackError, setAckError] = useState("");
   const [acking, setAcking] = useState(false);
   const [swapModal, setSwapModal] = useState(false);
   const [swapReason, setSwapReason] = useState("");
@@ -42,6 +43,7 @@ export default function ShiftDetail() {
   const load = useCallback(async () => {
     setLoading(true);
     setLoadError("");
+    setAckError("");
     try {
       const d: any = await api(`/shifts/${id}`);
       setS(d);
@@ -54,12 +56,21 @@ export default function ShiftDetail() {
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
   const ackInstructions = async () => {
+    if (acking || s?.id !== id || s.status !== "scheduled") return;
     setAcking(true);
+    setAckError("");
     try {
-      await api(`/shifts/${id}/acknowledge-instructions`, { method: "POST" });
-      setS((prev: any) => ({ ...prev, instructions_acknowledged: true }));
+      await api(`/shifts/${id}/acknowledge-instructions`, {
+        method: "POST", body: { expected_revision: s.instructions_revision },
+      });
+      setS((prev: any) => prev === s ? { ...prev, instructions_acknowledged: true } : prev);
     } catch (error) {
-      Alert.alert("Acknowledgement failed", errorMessage(error, "Unable to acknowledge these instructions."));
+      if (error instanceof Error && "status" in error && (error.status === 409 || error.status === 404)) {
+        await load();
+        setAckError("This shift changed. Review the updated details before confirming.");
+      } else {
+        setAckError(errorMessage(error, "Unable to acknowledge these instructions. Please try again."));
+      }
     } finally {
       setAcking(false);
     }
@@ -179,6 +190,7 @@ export default function ShiftDetail() {
 
         {!s.instructions_acknowledged && s.status === "scheduled" ? (
           <View style={{ marginTop: 14 }}>
+            {ackError ? <Text accessibilityRole="alert" style={styles.notesText}>{ackError}</Text> : null}
             <Button testID="ack-instructions" label={acking ? "…" : "Acknowledge Instructions"} onPress={ackInstructions} disabled={acking} />
           </View>
         ) : s.instructions_acknowledged ? (

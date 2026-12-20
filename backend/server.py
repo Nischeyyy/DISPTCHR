@@ -715,6 +715,7 @@ async def _session_user(user_id: str, session_id: Optional[str], request: Option
         raise HTTPException(401, "Unknown account role")
     if request is not None:
         request.state.session_id = session_id
+        request.state.authenticated_user_id = user_id
     return user
 
 
@@ -1307,7 +1308,7 @@ async def register(request: Request, body: RegisterIn):
     user = {
         "id": user_id,
         "email": body.email.lower(),
-        "hashed_password": hash_password(body.password),
+        "hashed_password": await asyncio.to_thread(hash_password, body.password),
         "full_name": body.full_name,
         "phone": body.phone,
         "role": "employee",
@@ -1351,7 +1352,7 @@ async def login_still_current(user):
 @limiter.limit("10/minute")
 async def login(request: Request, response: Response, body: LoginIn):
     user = await db.users.find_one({"email": body.email.lower()})
-    if not user or not verify_password(body.password, user["hashed_password"]):
+    if not user or not await asyncio.to_thread(verify_password, body.password, user["hashed_password"]):
         raise HTTPException(401, "Invalid email or password")
     if user.get("access_status", "active") != "active":
         raise HTTPException(403, "This account has been disabled by company administration")
@@ -1373,7 +1374,7 @@ async def login(request: Request, response: Response, body: LoginIn):
 @limiter.limit("10/minute")
 async def manager_login(request: Request, response: Response, body: LoginIn):
     user = await db.users.find_one({"email": body.email.lower(), "role": "admin"})
-    if not user or not verify_password(body.password, user["hashed_password"]):
+    if not user or not await asyncio.to_thread(verify_password, body.password, user["hashed_password"]):
         raise HTTPException(401, "Invalid email, password, or verification code")
     if user.get("access_status", "active") != "active":
         raise HTTPException(403, "This account has been disabled by company administration")
@@ -1492,7 +1493,7 @@ async def me(user=Depends(get_current_user)):
 @limiter.limit("5/minute")
 async def change_password(request: Request, body: ChangePasswordIn, user=Depends(get_current_user)):
     full_user = await db.users.find_one({"id": user["id"]})
-    if not full_user or not verify_password(body.current_password, full_user["hashed_password"]):
+    if not full_user or not await asyncio.to_thread(verify_password, body.current_password, full_user["hashed_password"]):
         raise HTTPException(400, "Current password is incorrect")
     hashed = await asyncio.to_thread(hash_password, body.new_password)
     async def change(session):
@@ -1886,8 +1887,16 @@ async def download_file(
 # ============================================================
 # DASHBOARD
 # ============================================================
+def dashboard_rate_key(request: Request) -> str:
+    # Guards often share a site network. Only trust the validated session identity.
+    uid = getattr(request.state, "authenticated_user_id", None)
+    if uid:
+        return "dashboard-user:" + hashlib.sha256(uid.encode()).hexdigest()
+    return "dashboard-ip:" + get_remote_address(request)
+
+
 @api.get("/dashboard")
-@limiter.limit("60/minute")
+@limiter.limit("60/minute", key_func=dashboard_rate_key)
 async def dashboard(request: Request, user=Depends(get_current_user), time_zone: str = "UTC"):
     now = now_utc()
     uid = user["id"]
@@ -2040,18 +2049,35 @@ async def get_shift(shift_id: str, user=Depends(get_current_user)):
     if not s:
         raise HTTPException(404, "Shift not found")
     await add_guard_locations(db, [s])
+    s.setdefault("instructions_revision", 0)
     return s
 
 
+class ShiftAcknowledgementIn(BaseModel):
+    expected_revision: int = Field(ge=0, le=2**63 - 1, strict=True)
+
+
 @api.post("/shifts/{shift_id}/acknowledge-instructions")
-async def acknowledge_instructions(shift_id: str, user=Depends(get_current_user)):
-    r = await db.shifts.update_one(
-        {"id": shift_id, "user_id": user["id"]},
+async def acknowledge_instructions(shift_id: str, body: ShiftAcknowledgementIn, user=Depends(get_current_user)):
+    owner = {"id": shift_id, "user_id": user["id"]}
+    # Shifts created before revision tracking start at zero. A retry must preserve
+    # the first acknowledgement time, even when two devices submit together.
+    current = {**owner, "status": "scheduled",
+               "instructions_revision": body.expected_revision or {"$in": [None, 0]}}
+    fields = {"_id": 0, "instructions_acknowledged_at": 1}
+    result = await db.shifts.find_one_and_update(
+        {**current, "instructions_acknowledged": {"$ne": True}},
         {"$set": {"instructions_acknowledged": True, "instructions_acknowledged_at": iso(now_utc())}},
+        projection=fields, return_document=ReturnDocument.AFTER,
     )
-    if r.matched_count == 0:
-        raise HTTPException(404, "Shift not found")
-    return {"acknowledged": True}
+    if result is None:
+        result = await db.shifts.find_one({**current, "instructions_acknowledged": True}, fields)
+        if result is None:
+            if not await db.shifts.find_one(owner, {"_id": 1}):
+                raise HTTPException(404, "Shift not found")
+            raise HTTPException(409, "The shift changed. Review the latest details before acknowledging.")
+    return {"acknowledged": True, "instructions_revision": body.expected_revision,
+            "acknowledged_at": result.get("instructions_acknowledged_at")}
 
 
 # ============================================================
@@ -3056,7 +3082,7 @@ async def control_create_manager(body: ControlManagerCreateIn, control_actor=Dep
     manager = {
         "id": str(uuid.uuid4()),
         "email": email,
-        "hashed_password": hash_password(body.password),
+        "hashed_password": await asyncio.to_thread(hash_password, body.password),
         "full_name": body.full_name.strip(),
         "phone": body.phone,
         "role": "admin",
@@ -3145,7 +3171,7 @@ async def control_create_employee(body: ControlEmployeeCreateIn, control_actor=D
     employee = {
         "id": str(uuid.uuid4()),
         "email": email,
-        "hashed_password": hash_password(body.password),
+        "hashed_password": await asyncio.to_thread(hash_password, body.password),
         "full_name": body.full_name.strip(),
         "phone": body.phone,
         "role": "employee",
@@ -3218,7 +3244,7 @@ async def control_reset_employee_password(
     changed_at = iso(now_utc())
     await db.users.update_one(
         {"id": employee_id, "role": "employee"},
-        {"$set": {"hashed_password": hash_password(body.new_password), "access_updated_at": changed_at,
+        {"$set": {"hashed_password": await asyncio.to_thread(hash_password, body.new_password), "access_updated_at": changed_at,
                   "password_version": str(uuid.uuid4())}},
     )
     await db.refresh_tokens.update_many(
@@ -3264,7 +3290,7 @@ async def control_reset_manager_password(
         raise HTTPException(404, "Manager not found")
     await db.users.update_one(
         {"id": manager_id, "role": "admin"},
-        {"$set": {"hashed_password": hash_password(body.new_password), "access_updated_at": iso(now_utc()),
+        {"$set": {"hashed_password": await asyncio.to_thread(hash_password, body.new_password), "access_updated_at": iso(now_utc()),
                   "password_version": str(uuid.uuid4())}},
     )
     await db.manager_sessions.delete_many({"user_id": manager_id})
@@ -3797,7 +3823,7 @@ async def admin_create_guard(body: AdminCreateGuardIn, admin=Depends(require_adm
     user_id = str(uuid.uuid4())
     guard = {
         "id": user_id, "email": body.email.lower(),
-        "hashed_password": hash_password(body.password),
+        "hashed_password": await asyncio.to_thread(hash_password, body.password),
         "full_name": body.full_name, "phone": body.phone, "role": "employee",
         "access_status": "active",
         "employee_number": body.employee_number or f"SH-{str(uuid.uuid4())[:4].upper()}",
@@ -3857,7 +3883,7 @@ async def admin_update_guard(guard_id: str, body: AdminUpdateGuardIn, admin=Depe
     update = {k: v for k, v in body.model_dump().items() if v is not None}
     new_password = update.pop("password", None)
     if new_password:
-        update["hashed_password"] = hash_password(new_password)
+        update["hashed_password"] = await asyncio.to_thread(hash_password, new_password)
         update["password_version"] = str(uuid.uuid4())
     if not update:
         raise HTTPException(400, "No fields to update")
@@ -3967,7 +3993,7 @@ async def admin_create_shift(body: AdminCreateShiftIn, admin=Depends(require_adm
     await require_manager_assignment_access(admin, body.site_id, body.project_id)
     shift = {
         **body.model_dump(), "id": str(uuid.uuid4()), "start": start, "end": end,
-        "status": "scheduled", "instructions_acknowledged": False,
+        "status": "scheduled", "instructions_acknowledged": False, "instructions_revision": 0,
         "created_by": admin["id"], "created_at": iso(now_utc()),
     }
 
@@ -4019,11 +4045,13 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
                       for field in ("user_id", "site_id", "project_id", "start", "end", "role", "pay_rate", "notes"))
         if changed or merged.get("status") != "scheduled":
             await schedules.cancel_swaps(shift_id, session)
-        if changed:
-            changes["instructions_acknowledged"] = False
         mutation = {"$set": changes}
+        if changed or merged.get("status") != current.get("status"):
+            changes["instructions_acknowledged"] = False
+            mutation["$inc"] = {"instructions_revision": 1}
+            mutation["$unset"] = {"instructions_acknowledged_at": ""}
         if cancelled:
-            mutation["$unset"] = {"claimed_from_open": ""}
+            mutation.setdefault("$unset", {})["claimed_from_open"] = ""
         result = await db.shifts.find_one_and_update(
             {"id": shift_id}, mutation, projection={"_id": 0}, session=session,
             return_document=ReturnDocument.AFTER,
@@ -5327,7 +5355,9 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
             await db.shifts.update_one(
                 {"id": current["id"]},
                 {"$set": {"user_id": swap["volunteer_id"], "swapped_from": swap["requester_id"],
-                          "instructions_acknowledged": False}}, session=session,
+                          "instructions_acknowledged": False},
+                 "$inc": {"instructions_revision": 1}, "$unset": {"instructions_acknowledged_at": ""}},
+                session=session,
             )
             await schedule_reminder(db, {**current, "user_id": swap["volunteer_id"]}, session)
         await db.shift_swaps.update_one(

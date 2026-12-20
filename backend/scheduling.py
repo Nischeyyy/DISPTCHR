@@ -139,7 +139,7 @@ class ScheduleStore:
             "id": str(uuid.uuid4()), "user_id": guard, "site_id": source.get("site_id"),
             "project_id": source.get("project_id"), "start": start, "end": end,
             "role": source["role"], "pay_rate": source["pay_rate"], "status": "scheduled",
-            "claimed_from_open": source["id"], "instructions_acknowledged": False,
+            "claimed_from_open": source["id"], "instructions_acknowledged": False, "instructions_revision": 0,
         }
         await self.db.shifts.insert_one(shift, session=session)
         await schedule_reminder(self.db, shift, session)
