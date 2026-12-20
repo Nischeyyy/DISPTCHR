@@ -515,7 +515,7 @@ export default function Community() {
                         testID={`attachment-${p.id}-${i}`}
                         style={styles.attachmentCard}
                         onPress={() => openAttachment(a.url)}
-                        accessibilityLabel={`Open ${a.name}`}
+                        accessibilityLabel={`Open ${a.name} ${(a.kind || "file").toUpperCase()} · ${a.size_label || (a.size ? Math.ceil(a.size / 1024) + " KB" : "")}`}
                         accessibilityRole="button"
                       >
                         <View style={styles.attachmentIcon}>
@@ -523,14 +523,14 @@ export default function Community() {
                         </View>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.attachmentName} numberOfLines={1}>{a.name}</Text>
-                          <Text style={styles.attachmentSub}>{(a.kind || "file").toUpperCase()} · {a.size_label}</Text>
+                          <Text style={styles.attachmentSub}>{(a.kind || "file").toUpperCase()} · {a.size_label || (a.size ? Math.ceil(a.size / 1024) + " KB" : "")}</Text>
                         </View>
                         <Ionicons name="download-outline" size={18} color={C.textSecondary} />
                       </Pressable>
                     ))}
 
                     <View style={styles.postFooter}>
-                      <Pressable testID={`like-${p.id}`} disabled={!!reacting} onPress={() => toggleLike(p.id)} style={styles.footerBtn} hitSlop={6} accessibilityLabel={p.liked_by_me ? "Unlike" : "Like"} accessibilityRole="button">
+                      <Pressable testID={`like-${p.id}`} disabled={!!reacting} onPress={() => toggleLike(p.id)} style={styles.footerBtn} hitSlop={6} accessibilityLabel={`${p.liked_by_me ? "Unlike" : "Like"}, ${p.like_count} ${p.like_count === 1 ? "like" : "likes"}`} accessibilityRole="button">
                         <Ionicons name={p.liked_by_me ? "heart" : "heart-outline"} size={17} color={p.liked_by_me ? "#E13B3B" : C.textSecondary} />
                         <Text style={styles.footerCount}>{p.like_count}</Text>
                       </Pressable>
@@ -539,7 +539,7 @@ export default function Community() {
                         onPress={() => setOpenComments(showComments ? null : p.id)}
                         style={styles.footerBtn}
                         hitSlop={6}
-                        accessibilityLabel={showComments ? "Hide comments" : "Show comments"}
+                        accessibilityLabel={`${showComments ? "Hide comments" : "Show comments"}, ${p.comment_count} ${p.comment_count === 1 ? "reply" : "replies"}`}
                         accessibilityRole="button"
                       >
                         <Ionicons name="chatbubble-outline" size={16} color={C.textSecondary} />
