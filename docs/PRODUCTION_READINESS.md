@@ -9,7 +9,7 @@
 
 Use `APP_ENV=staging` for the web trial. It enforces hosted authentication, storage, scanning, database transactions and worker readiness. It suppresses external email, SMS and push delivery even if credentials are supplied. Test real providers in a separate, restricted environment using production settings and approved recipients. Never promote the trial by changing the mode with pending delivery jobs.
 
-Trial SOS alerts stay in the portal. Guards see whether a supervisor is assigned, and managers can acknowledge and resolve the alert. Announcements stay in the inbox. Password reset requests return the same trial limitation for every email address.
+Trial SOS alerts stay in the portal. Guards see whether a supervisor is assigned, and managers can acknowledge and resolve the alert. Announcements stay in the inbox. Password reset requests return the same trial limitation for every email address. Trial deployments skip direct email, SMS and push jobs at the source, including payroll and swap notices. Only shift reminders and community replies need background work to create inbox items.
 
 Deploy the API and notification worker together. Readiness requires a worker heartbeat from the same environment. Before upgrading an existing installation, stop writes and check the queue for unmarked pending jobs, including future reminders and outstanding receipts. Drain or reconcile them with the current worker first. A production worker refuses jobs without a production origin. Jobs from a different environment go directly to the director's delivery review queue with message contents and tickets removed. Review the environment settings and contact the recipient through an approved channel when necessary. Never change an origin tag to force a retry.
 

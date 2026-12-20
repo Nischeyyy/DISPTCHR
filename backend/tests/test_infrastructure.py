@@ -93,6 +93,18 @@ def test_notification_job_is_persisted_without_logging_payload():
     assert document["payload"]["to"] == "guard@example.com"
 
 
+def test_trial_enqueues_only_inbox_work(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "staging")
+    database = FakeDatabase()
+    for kind in ("email", "sms", "push", "password_reset", "unknown"):
+        assert asyncio.run(enqueue(database, kind, {"private": "sentinel"})) is None
+    assert database.notification_jobs.documents == []
+    for kind in ("community_reply", "shift_reminder"):
+        assert asyncio.run(enqueue(database, kind, {"recipients": ["guard"]}))
+    assert [job["kind"] for job in database.notification_jobs.documents] == ["community_reply", "shift_reminder"]
+    assert all(job["delivery_environment"] == "staging" for job in database.notification_jobs.documents)
+
+
 def test_worker_delivers_email(monkeypatch):
     delivered = []
 

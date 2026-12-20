@@ -13,6 +13,8 @@ from guard_schedule import parse_datetime_utc
 from production_settings import environment_name
 
 REMINDER_LEAD = timedelta(hours=1)
+# These workers also create inbox records. Direct sends have no trial work.
+PREFERENCE_BY_KIND = {"shift_reminder": "shift_reminders", "community_reply": "community_notifications"}
 
 
 def reminder_job(shift, now):
@@ -89,7 +91,9 @@ def job_document(kind: str, payload: dict, idempotency_key: Optional[str] = None
     return document
 
 
-async def enqueue(db, kind: str, payload: dict, idempotency_key: Optional[str] = None, *, session=None) -> str:
+async def enqueue(db, kind: str, payload: dict, idempotency_key: Optional[str] = None, *, session=None) -> Optional[str]:
+    if environment_name(os.environ) == "staging" and kind not in PREFERENCE_BY_KIND:
+        return None
     document = job_document(kind, payload, idempotency_key)
     job_id = document["id"]
     try:

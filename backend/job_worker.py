@@ -14,7 +14,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument
 
 import notifications as notif
-from jobs import REMINDER_LEAD
+from jobs import PREFERENCE_BY_KIND, REMINDER_LEAD
 from guard_schedule import parse_datetime_utc
 from worker_status import record_heartbeat as heartbeat
 
@@ -69,9 +69,6 @@ async def checkpoint(db, job, changes):
     )
     if not result.matched_count:
         raise LostLease()
-
-
-PREFERENCE_BY_KIND = {"shift_reminder": "shift_reminders", "community_reply": "community_notifications"}
 
 
 async def active_devices(db, recipients, preference=None):

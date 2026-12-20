@@ -9,7 +9,7 @@ import pytest
 from motor.motor_asyncio import AsyncIOMotorClient
 
 import job_worker as worker
-from jobs import enqueue
+from jobs import enqueue, job_document
 
 pytestmark = pytest.mark.skipif(not os.getenv("DISPTCHR_TEST_MONGO_PORT"), reason="Disposable MongoDB required")
 
@@ -204,8 +204,11 @@ def test_foreign_worker_cannot_deliver_or_report_ready(monkeypatch):
         monkeypatch.setattr(server, "db", db)
         monkeypatch.setenv("APP_ENV", "staging")
         await worker.heartbeat(db)
-        await enqueue(db, "email", {"to": "private@example.invalid", "subject": "notice", "html": "private"})
-        await enqueue(db, "push", {"recipients": ["guard"]})
+        # Simulate existing records from an older deployment or a restore.
+        await db.notification_jobs.insert_many([
+            job_document("email", {"to": "private@example.invalid", "subject": "notice", "html": "private"}),
+            job_document("push", {"recipients": ["guard"]}),
+        ])
         await db.notification_jobs.update_one({"kind": "push"}, {"$set": {
             "phase": "receipts", "tickets": [{"ticket": "private"}]}})
         assert await db.notification_jobs.count_documents({"delivery_environment": "staging"}) == 2
