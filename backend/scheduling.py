@@ -9,6 +9,7 @@ from pymongo.write_concern import WriteConcern
 
 from guard_schedule import parse_datetime_utc, valid_shift_rate
 from jobs import schedule_reminder
+from payroll_records import serialize_clock
 from notifications import shift_notice, swap_notice
 
 
@@ -96,6 +97,8 @@ class ScheduleStore:
         await self.cancel_swaps(shift["id"], session)
 
     async def update_clock(self, entry, update, session):
+        if "hours_worked" in update:
+            await serialize_clock(self.db, entry["user_id"], session)
         result = await self.db.timeclock.update_one(
             {"id": entry["id"], "revision": entry.get("revision"), "clock_out": entry.get("clock_out")},
             {"$set": update, "$inc": {"revision": 1}}, session=session,

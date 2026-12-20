@@ -183,6 +183,15 @@ export const api = {
   createPayroll: (body) => request('POST', '/admin/payroll', body),
   updatePayroll: (id, body) => request('PUT', `/admin/payroll/${id}`, body),
   calculatePayroll: (body) => request('POST', '/admin/payroll/calculate', body),
+  refreshPayrollHours: async (id, revision) => {
+    const row = await request('POST', '/admin/payroll/' + encodeURIComponent(id) + '/refresh-hours',
+      { expected_revision: revision });
+    if (row?.id !== id || row.revision !== revision + 1 || !Array.isArray(row.line_items) ||
+        !row.line_items.length || ![row.hours_regular, row.hours_overtime, row.net].every(Number.isFinite)) {
+      throw new Error('Refresh unconfirmed. Reopen the saved draft to check the hours.');
+    }
+    return row;
+  },
   parseTimesheet: (formData, params = '') => request('POST', `/admin/payroll/parse-timesheet${params ? `?${params}` : ''}`, null, formData),
   bulkCreatePayroll: (entries) => request('POST', '/admin/payroll/bulk-create', entries),
   deletePayroll: (id, revision) => request('DELETE', `/admin/payroll/${id}?expected_revision=${revision}`),

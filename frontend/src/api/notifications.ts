@@ -34,7 +34,10 @@ export function notificationTarget(item: AppNotification) {
     }
     return { pathname: '/announcements' } as const;
   }
-  if (item.category === 'payroll') return { pathname: '/payroll' } as const;
+  if (item.category === 'payroll') {
+    const match = /^\/payroll\/([a-zA-Z0-9_-]{1,100})$/.exec(item.link ?? '');
+    return match ? { pathname: '/payroll', params: { periodId: match[1] } } as const : { pathname: '/payroll' } as const;
+  }
   if (item.category === 'swap') {
     return item.link === '/shift-swaps/offers'
       ? { pathname: '/shift-swaps', params: { view: 'offers' } } as const

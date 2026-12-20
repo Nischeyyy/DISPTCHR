@@ -128,3 +128,15 @@ test('manager swaps verify paging and bind a review to its displayed volunteer o
   fetch.mockResolvedValueOnce(Response.json({ swaps: [] }));
   await expect(api.swaps({ page: 1, size: 25 })).rejects.toThrow('queue');
 });
+
+test('a saved payroll refresh must match its draft and advance the version', async () => {
+  const row = { id: 'run', revision: 4, line_items: [{ hours: 7.75 }], hours_regular: 7.75, hours_overtime: 0, net: 155 };
+  fetch.mockResolvedValueOnce(Response.json(row));
+  await expect(api.refreshPayrollHours('run', 3)).resolves.toEqual(row);
+  expect(fetch.mock.calls[0][0]).toBe('/api/admin/payroll/run/refresh-hours');
+  expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ expected_revision: 3 });
+  for (const invalid of [{ revision: 3 }, { id: 'other' }, { line_items: [] }, { net: null }]) {
+    fetch.mockResolvedValueOnce(Response.json({ ...row, ...invalid }));
+    await expect(api.refreshPayrollHours('run', 3)).rejects.toThrow('unconfirmed');
+  }
+});

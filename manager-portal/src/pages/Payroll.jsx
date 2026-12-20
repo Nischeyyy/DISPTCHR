@@ -2,7 +2,7 @@ import { RangeFilter } from '@/components/ui/dual-range-slider';
 import OrbitCta from '@/components/ui/orbit-cta';
 import ToggleSwitch from "@/components/ui/toggle-switch-glass";
 import FloatingLabelInput from "@/components/ui/floating-label-input";
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import { api } from '../api/client.js';
 import { importGrossCents, importSelection } from '../domain/payroll.js';
 import { calculationBody, canChange, locked, payrollBody, preview, statusOptions, totalHours, summarizePayroll } from '../domain/payroll.js';
@@ -48,6 +48,9 @@ export default function Payroll() {
   const [calcGuardId, setCalcGuardId] = useState('');
   const [calcProgress, setCalcProgress] = useState(null); // null | { done, total, errors }
   const [saving, setSaving] = useState(false);
+  const [refreshed, setRefreshed] = useState('');
+  const listRequest = useRef(0);
+  const refreshing = useRef(false);
   const [error, setError] = useState('');
   const [preferenceError, setPreferenceError] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
@@ -222,30 +225,55 @@ export default function Payroll() {
   }
 
   async function load() {
+    const request = ++listRequest.current;
     try {
       const [pd, gd, preferences] = await Promise.all([
         api.payroll(filterStatus ? `?status=${filterStatus}` : ''),
         api.payrollGuards(),
         api.payrollPreferences(),
       ]);
+      if (request !== listRequest.current) return;
+      if (!Array.isArray(pd?.periods) || !Array.isArray(gd?.guards)) throw new Error('Incomplete payroll records. Try again.');
       setSelectedIds(new Set());
       setHours(null);
-      setEntries(pd.periods || pd.entries || []);
-      setGuards(gd.guards || []);
+      setEntries(pd.periods);
+      setGuards(gd.guards);
       setFeatures({ ...DEFAULT_FEATURES, ...(preferences.features || {}) });
       setColSettings({ ...COL_DEFAULTS, ...(preferences.columns || {}) });
       setTsSettings({ ...TS_DEFAULTS, ...(preferences.timesheet_columns || {}) });
       setLoadError('');
     } catch (reason) {
-      setLoadError(reason?.message || 'Payroll information could not be loaded.');
+      if (request === listRequest.current) setLoadError(reason?.message || 'Payroll information could not be loaded.');
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   }
   useEffect(() => { setLoading(true); load(); }, [filterStatus]);
 
   function openCreate() { setForm(EMPTY); setEditing(null); setError(''); setModal('entry'); }
+  async function refreshHours() {
+    if (saving || refreshing.current || !editing?.line_items?.length || locked(editing)) return;
+    if (!window.confirm('Replace the saved hours with completed time entries and recalculate overtime? Other unsaved edits stay in this form.')) return;
+    refreshing.current = true;
+    setSaving(true);
+    setError('');
+    setRefreshed('');
+    try {
+      const updated = await api.refreshPayrollHours(editing.id, editing.revision);
+      setEditing(updated);
+      setForm(previous => ({ ...previous, hours_regular: updated.hours_regular, hours_overtime: updated.hours_overtime }));
+      setRefreshed('Saved ' + totalHours(updated).toFixed(2) + ' hours. Review the updated breakdown before approval.');
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      refreshing.current = false;
+      setSaving(false);
+    }
+  }
+
   function openEdit(e) {
+    setRefreshed('');
     setForm({
       user_id: e.user_id || '',
       period_start: e.period_start?.slice(0,10) || '',
@@ -266,7 +294,9 @@ export default function Payroll() {
   }
 
   async function handleSave(e) {
-    e.preventDefault(); setSaving(true); setError('');
+    e.preventDefault();
+    if (saving || refreshing.current) return;
+    setSaving(true); setError(''); setRefreshed('');
     try {
       const body = payrollBody(form, editing);
       editing ? await api.updatePayroll(editing.id, body) : await api.createPayroll(body);
@@ -841,7 +871,7 @@ export default function Payroll() {
                             {e.period_start ? format(parseISO(e.period_start), 'MMM d') : '—'} – {e.period_end ? format(parseISO(e.period_end), 'MMM d') : '—'}
                           </td>
                         )}
-                        {colSettings.hours      !== false && <td className="table-cell text-sm font-mono">{hrs?.toFixed(1) ?? '—'}h</td>}
+                        {colSettings.hours      !== false && <td className="table-cell text-sm font-mono">{hrs?.toFixed(2) ?? '—'}h</td>}
                         {colSettings.rate       !== false && <td className="table-cell text-sm font-mono">${rate?.toFixed(2) ?? '—'}</td>}
                         {colSettings.gross      !== false && <td className="table-cell text-sm text-gray-700 font-mono">${gross?.toFixed(2) ?? '—'}</td>}
                         {colSettings.deductions !== false && <td className="table-cell text-sm font-mono text-red-600">{totalDed > 0 ? `−${totalDed.toFixed(2)}` : <span className="text-gray-300">—</span>}</td>}
@@ -966,11 +996,36 @@ export default function Payroll() {
       )}
 
       {modal === 'entry' && (
-        <Modal title={editing ? 'Edit Payroll Entry' : 'Add Payroll Entry'} onClose={() => setModal(null)} size="lg">
+        <Modal title={editing ? 'Edit Payroll Entry' : 'Add Payroll Entry'} onClose={() => { if (!saving) setModal(null); }} size="lg">
           <form aria-label="Payroll entry" onSubmit={handleSave} className="space-y-5">
             {error && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
 
-            <fieldset disabled={Boolean(locked(editing))} className="space-y-4">
+            {editing?.line_items?.length > 0 && (
+              <section aria-label="Timeclock hours" className="rounded-xl bg-gray-50 border border-gray-200 p-4 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-semibold">{totalHours(editing).toFixed(2)} saved hours · {editing.line_items.length} time entries</h3>
+                    <p className="text-gray-600 text-xs mt-1">{editing.time_zone} · Overtime after {editing.overtime_threshold} hours</p>
+                  </div>
+                  {!locked(editing) && <button type="button" className="btn-secondary" onClick={refreshHours} disabled={saving}>
+                    Refresh hours
+                  </button>}
+                </div>
+                <details className="mt-3">
+                  <summary className="cursor-pointer text-gray-700">Review time entries</summary>
+                  <ul className="max-h-44 overflow-auto mt-2 divide-y divide-gray-200">
+                    {editing.line_items.map((item, index) => (
+                      <li key={index} className="flex justify-between py-2">
+                        <span>{format(parseISO(item.date), 'EEE, MMM d, yyyy')}</span>
+                        <span className="tabular-nums">{item.hours.toFixed(2)}h</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+                {refreshed && <p role="status" className="text-emerald-800 mt-2">{refreshed}</p>}
+              </section>
+            )}
+            <fieldset disabled={Boolean(locked(editing)) || saving} className="space-y-4">
             {/* Guard */}
             <div>
               <label className="label">Guard</label>
@@ -1129,7 +1184,7 @@ export default function Payroll() {
             )}
 
             <div className="flex justify-end gap-3 pt-4 border-t border-gray-100">
-              <button type="button" className="btn-secondary" onClick={() => setModal(null)}>Cancel</button>
+              <button type="button" className="btn-secondary" disabled={saving} onClick={() => setModal(null)}>Cancel</button>
               <button type="submit" className="btn-primary" disabled={saving}>{saving ? 'Saving…' : 'Save Entry'}</button>
             </div>
           </form>
@@ -1548,7 +1603,7 @@ export default function Payroll() {
         const gross = de.gross ?? de.gross_pay ?? (regGross + otGross);
         const deductions = de.deductions || [];
         const totalDed = de.total_deductions ?? deductions.reduce((s, d) => s + (d.amount || 0), 0);
-        const net = de.net ?? (gross - totalDed);
+        const net = de.net ?? (gross - totalDed - (de.tax_withheld ?? 0));
         const isUnlinked = de.user_id?.startsWith('ext:');
 
         // Parse projects from notes if not stored separately
@@ -1560,6 +1615,7 @@ export default function Payroll() {
           submitted:    'text-yellow-700',
           under_review: 'text-purple-600',
           approved:     'text-green-600',
+          released:     'text-indigo-700',
           paid:         'text-emerald-700',
           cancelled:    'text-gray-400',
         };
@@ -1629,9 +1685,6 @@ export default function Payroll() {
                               {format(parseISO(d), 'EEE, MMM d yyyy')}
                             </span>
                           </div>
-                          <span className="text-xs text-gray-400 font-mono">
-
-                          </span>
                         </div>
                       ))}
                     </div>
@@ -1659,7 +1712,7 @@ export default function Payroll() {
                     <div className="flex items-center justify-between px-4 py-3 border-b border-gray-50">
                       <span className="text-gray-600">Regular hours</span>
                       <div className="text-right">
-                        <span className="text-gray-400 text-xs mr-2">{hrs.toFixed(1)}h × ${rate.toFixed(2)}/hr</span>
+                        <span className="text-gray-400 text-xs mr-2">{hrs.toFixed(2)}h × ${rate.toFixed(2)}/hr</span>
                         <span className="text-gray-900 font-medium">${regGross.toFixed(2)}</span>
                       </div>
                     </div>
@@ -1668,7 +1721,7 @@ export default function Payroll() {
                       <div className="flex items-center justify-between px-4 py-3 border-b border-gray-50">
                         <span className="text-gray-600">Overtime hours</span>
                         <div className="text-right">
-                          <span className="text-gray-400 text-xs mr-2">{otHrs.toFixed(1)}h × ${(rate * (de.overtime_multiplier ?? 1.5)).toFixed(2)}/hr</span>
+                          <span className="text-gray-400 text-xs mr-2">{otHrs.toFixed(2)}h × ${(rate * (de.overtime_multiplier ?? 1.5)).toFixed(2)}/hr</span>
                           <span className="text-gray-900 font-medium">${otGross.toFixed(2)}</span>
                         </div>
                       </div>
@@ -1691,7 +1744,7 @@ export default function Payroll() {
                       </div>
                     ) : (
                       <div className="flex items-center justify-between px-4 py-3 border-b border-gray-50">
-                        <span className="text-gray-400 text-xs">No deductions</span>
+                        <span className="text-gray-500 text-xs">{de.tax_withheld ? "No other deductions" : "No deductions"}</span>
                         <span className="text-gray-300 text-xs">—</span>
                       </div>
                     )}

@@ -1064,7 +1064,11 @@ class TestPayroll:
         assert r.status_code == 200
         d = r.json()
         assert isinstance(d["periods"], list) and len(d["periods"]) > 0
-        assert d["current"] is not None
+        assert d["current"] == d["periods"][0]
+        page = session.get(f"{BASE_URL}/api/payroll?limit=1", headers=guard_headers)
+        assert page.status_code == 200 and page.json()["periods"] == [d["current"]]
+        assert page.json()["next_cursor"] == (d["current"]["id"] if len(d["periods"]) > 1 else None)
+        assert not {"notes", "comments", "history", "clock_entry_ids", "import_shift_keys"} & set(d["current"])
         stages = {p["status"] for p in d["periods"]}
         assert stages.issubset({"submitted", "under_review", "approved", "released", "paid"})
         assert isinstance(d["total_hours"], (int, float))

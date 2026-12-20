@@ -40,7 +40,8 @@ import scheduling
 from scheduling import ScheduleStore, validate_shift_interval
 from timesheet_import import parse_workbook
 from payroll_records import (
-    FINAL, GUARD_FIELDS, check_transition, guard_period, pay_amounts, payroll_window, revision_filter,
+    FINAL, GUARD_FIELDS, GUARD_SUMMARY, check_transition, guard_period, pay_amounts, revision_filter,
+    check_clock_hours, check_clock_source, clock_amounts, clock_source,
 )
 from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period, parse_datetime_utc, valid_shift_rate
 from dotenv import load_dotenv
@@ -1218,6 +1219,8 @@ async def ensure_indexes():
     await db.payroll.create_index("id", unique=True)
     await db.payroll.create_index("period_key", unique=True, sparse=True)
     await db.payroll.create_index("import_shift_keys", unique=True, sparse=True)
+    await db.payroll.create_index("clock_entry_ids", unique=True, sparse=True)
+    await db.payroll.create_index([("user_id", 1), ("period_end", -1), ("id", -1)])
     await db.payroll_previews.create_index("expires_at", expireAfterSeconds=0)
     # Legacy push_tokens have no session binding and must never be used for delivery.
     await db.push_devices.create_index([("user_id", 1), ("family_id", 1)])
@@ -2013,7 +2016,7 @@ async def dashboard(request: Request, user=Depends(get_current_user), time_zone:
 
     # Latest payroll status
     latest_payroll = guard_period(await db.payroll.find_one(
-        {"user_id": uid, "status": {"$ne": "cancelled"}}, GUARD_FIELDS, sort=[("period_end", -1)]
+        {"user_id": uid, "status": {"$ne": "cancelled"}}, GUARD_SUMMARY, sort=[("period_end", -1), ("id", -1)]
     ))
 
     # Licence expiry
@@ -2771,15 +2774,23 @@ async def get_incident_photo(inc_id: str, photo_id: str, user=Depends(get_curren
 # PAYROLL
 # ============================================================
 @api.get("/payroll")
-async def payroll(user=Depends(get_current_user)):
-    periods = await db.payroll.find(
-        {"user_id": user["id"], "status": {"$ne": "cancelled"}}, GUARD_FIELDS
-    ).sort("period_end", -1).to_list(None)
+async def payroll(user=Depends(get_current_user), limit: InboxLimit = 50, before: InboxCursor = None):
+    audience = {"user_id": user["id"], "status": {"$ne": "cancelled"}}
+    periods, cursor = await inbox.page(db.payroll, audience, "period_end", limit, before, GUARD_SUMMARY)
     periods = [guard_period(period) for period in periods]
     current = periods[0] if periods else None
-    total_hours = sum(p.get("hours_regular", 0) + p.get("hours_overtime", 0) for p in periods)
-    total_gross = sum(p.get("gross", 0) for p in periods)
-    return {"periods": periods, "current": current, "total_hours": total_hours, "total_gross": total_gross}
+    if before:
+        current = guard_period(await db.payroll.find_one(
+            audience, GUARD_SUMMARY, sort=[("period_end", -1), ("id", -1)]))
+    totals = await db.payroll.aggregate([
+        {"$match": audience},
+        {"$group": {"_id": None, "gross": {"$sum": "$gross"}, "hours": {"$sum": {"$add": [
+            {"$ifNull": ["$hours_regular", "$hours_worked", 0]}, {"$ifNull": ["$hours_overtime", 0]},
+        ]}}}},
+    ]).to_list(1)
+    amounts = totals[0] if totals else {"hours": 0, "gross": 0}
+    return {"periods": periods, "current": current, "next_cursor": cursor,
+            "total_hours": round(amounts["hours"], 2), "total_gross": round(amounts["gross"], 2)}
 
 
 # ============================================================
@@ -4635,7 +4646,7 @@ async def admin_list_payroll(
     q: dict = {}
     if user_id: q["user_id"] = user_id
     if payroll_status: q["status"] = payroll_status
-    periods = await db.payroll.find(q, {"_id": 0, "import_shift_keys": 0}).sort("period_end", -1).to_list(None)
+    periods = await db.payroll.find(q, {"_id": 0, "import_shift_keys": 0, "clock_entry_ids": 0}).sort("period_end", -1).to_list(None)
     if periods:
         uids = list({p["user_id"] for p in periods})
         fields = {"_id": 0, "id": 1, "full_name": 1, "employee_number": 1, "licence_number": 1}
@@ -4918,6 +4929,10 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
     source = current["status"]
     target = merged["status"]
     revision = body.expected_revision + 1
+    if merged.get("line_items") and target != "cancelled" and any(
+        key in update and merged[key] != current.get(key) for key in ("hours_regular", "hours_overtime")
+    ):
+        check_clock_hours(merged)
     if source not in ("approved", "released"):
         amounts = pay_amounts(
             merged.get("hours_regular", merged.get("hours_worked", 0)), merged.get("hours_overtime", 0),
@@ -4952,15 +4967,20 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
         if target == "released" or not current.get("pay_stub_url"):
             update["user_name"] = guard["full_name"]
             update["employee_number"] = guard.get("employee_number")
+            update["company_name"] = COMPANY["name"]
             generated = await _generate_pay_stub_pdf({**merged, **update})
             update["pay_stub_url"] = generated
 
     async def commit(session):
         mutation = {"$set": update}
         if target == "cancelled":
-            mutation["$unset"] = {"import_shift_keys": ""}
+            mutation["$unset"] = {"import_shift_keys": "", "clock_entry_ids": ""}
+        elif merged.get("line_items") and target in ("approved", "released") and target != source:
+            latest = await clock_source(db, merged, session)
+            check_clock_source(merged, latest)
+            mutation["$set"] = {**update, "clock_entry_ids": latest["clock_entry_ids"]}
         updated = await db.payroll.find_one_and_update(
-            revision_filter(current), mutation, projection={"_id": 0, "import_shift_keys": 0},
+            revision_filter(current), mutation, projection={"_id": 0, "import_shift_keys": 0, "clock_entry_ids": 0},
             return_document=ReturnDocument.AFTER, session=session,
         )
         if not updated:
@@ -4972,11 +4992,11 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
             message = f"Pay for the period ending {updated['period_end'][:10]} is {target}."
             await enqueue_job(db, "push", {"recipients": [uid]}, key + ":push", session=session)
             if guard.get("email"):
-                html = notif.email_template(title, [message], cta_text="View Pay Stub", cta_link="disptchr://payroll")
+                html = notif.email_template(title, [message], cta_text="View Pay Stub", cta_link=f"disptchr://payroll?periodId={payroll_id}")
                 await enqueue_job(db, "email", {
                     "to": guard["email"], "subject": title, "html": html, "text": message,
                 }, key + ":email", session=session)
-            await notif.save_inapp(db, [uid], title, message, category="payroll",
+            await notif.save_inapp(db, [uid], title, message, category="payroll", link=f"/payroll/{payroll_id}",
                                    session=session, required=True)
         return updated
 
@@ -6039,41 +6059,64 @@ async def calculate_payroll(body: PayrollCalculateIn, admin=Depends(require_admi
         "period_end": {"$regex": f"^{re.escape(body.period_end[:10])}"},
     }, {"_id": 1}):
         raise HTTPException(409, "A payroll record already exists for this guard and period")
-    first, after, zone = payroll_window(body.period_start, body.period_end, body.time_zone)
-    entries = db.timeclock.find(
-        {"user_id": body.user_id, "clock_out": {"$ne": None},
-         "clock_in": {"$gte": iso(first), "$lt": iso(after)}},
-        {"_id": 0, "clock_in": 1, "hours_worked": 1, "shift_id": 1},
-    ).sort("clock_in", 1)
-    line_items = []
-    async for entry in entries:
-        if entry.get("hours_worked") is None or entry["hours_worked"] < 0:
-            raise HTTPException(409, "Correct incomplete timeclock hours before calculating pay")
-        line_items.append({
-            "date": parse_datetime_utc(entry["clock_in"]).astimezone(zone).date().isoformat(),
-            "hours": entry["hours_worked"], "shift_id": entry.get("shift_id"),
-        })
-    if not line_items:
-        raise HTTPException(422, "No completed timeclock entries for this period")
-    hours = round(sum(item["hours"] for item in line_items), 2)
-    regular = min(hours, body.overtime_threshold)
-    overtime = round(hours - regular, 2)
     record = {
         "id": str(uuid.uuid4()), "user_id": body.user_id, "period_key": period_key, "revision": 0,
         "user_name": user["full_name"], "employee_number": user.get("employee_number"),
         "period_start": body.period_start[:10], "period_end": body.period_end[:10],
         "pay_date": body.pay_date[:10], "time_zone": body.time_zone,
-        "hours_regular": regular, "hours_overtime": overtime, "overtime_threshold": body.overtime_threshold,
-        **pay_amounts(regular, overtime, body.hourly_rate, body.overtime_multiplier, body.tax_rate, []),
-        "status": "submitted", "line_items": line_items, "shifts_count": len(line_items),
-        "pay_stub_url": None, "created_at": iso(now_utc()), "created_by": admin["id"],
+        "overtime_threshold": body.overtime_threshold, "pay_rate": body.hourly_rate,
+        "overtime_multiplier": body.overtime_multiplier, "tax_rate": body.tax_rate,
+        "status": "submitted", "pay_stub_url": None, "created_at": iso(now_utc()), "created_by": admin["id"],
     }
+
+    async def calculate(session):
+        source = await clock_source(db, record, session)
+        calculated = {**record, **source, **clock_amounts(record, source)}
+        await db.payroll.insert_one(calculated, session=session)
+        calculated.pop("_id", None)
+        calculated.pop("clock_entry_ids")
+        return calculated
+
     try:
-        await db.payroll.insert_one(record)
+        return await schedules.run(calculate)
     except DuplicateKeyError as exc:
-        raise HTTPException(409, "A payroll record already exists for this guard and period") from exc
-    record.pop("_id", None)
-    return record
+        raise HTTPException(409, "A payroll run already includes this period or one of its time entries.") from exc
+
+
+class RefreshPayrollIn(BaseModel):
+    expected_revision: int = Field(ge=0, strict=True)
+
+
+@api.post("/admin/payroll/{payroll_id}/refresh-hours")
+async def refresh_payroll_hours(payroll_id: str, body: RefreshPayrollIn, admin=Depends(require_admin)):
+    async def refresh(session):
+        current = await db.payroll.find_one({"id": payroll_id}, session=session)
+        if not current:
+            raise HTTPException(404, "Payroll record not found")
+        if body.expected_revision != current.get("revision", 0):
+            raise HTTPException(409, "Payroll changed. Reopen the entry before refreshing.")
+        if current["status"] not in ("submitted", "under_review") or not current.get("line_items"):
+            raise HTTPException(409, "Only calculated payroll drafts can refresh their hours.")
+        source = await clock_source(db, current, session)
+        amounts = clock_amounts(current, source)
+        changed = iso(now_utc())
+        audit = {"action": "refresh_hours", "at": changed, "by": admin["id"],
+                 "previous": {key: current.get(key) for key in
+                              ("hours_regular", "hours_overtime", "gross", "net", "shifts_count")},
+                 "revision": body.expected_revision + 1}
+        result = await db.payroll.find_one_and_update(
+            revision_filter(current),
+            {"$set": {**source, **amounts, "updated_at": changed, "updated_by": admin["id"]},
+             "$inc": {"revision": 1}, "$push": {"history": audit}},
+            projection={"_id": 0, "clock_entry_ids": 0}, return_document=ReturnDocument.AFTER, session=session)
+        if not result:
+            raise HTTPException(409, "Payroll changed. Refresh before editing.")
+        return result
+
+    try:
+        return await schedules.run(refresh)
+    except DuplicateKeyError as exc:
+        raise HTTPException(409, "Another payroll run includes one of the time entries.") from exc
 
 
 @api.get("/payroll/{period_id}/stub")
@@ -6085,10 +6128,14 @@ async def payroll_stub(period_id: str, user=Depends(get_current_user)):
         q["user_id"] = user["id"]
         q["status"] = {"$ne": "cancelled"}
     employee = user["role"] != "admin"
-    period = await db.payroll.find_one(q, GUARD_FIELDS if employee else {"_id": 0})
+    period = await db.payroll.find_one(q, GUARD_FIELDS if employee else {"_id": 0, "clock_entry_ids": 0, "import_shift_keys": 0})
     if not period:
         raise HTTPException(404, "Payroll period not found")
-    return guard_period(period) if employee else period
+    if employee:
+        if period.get("status") not in FINAL:
+            period["company_name"] = COMPANY["name"]
+        return guard_period(period)
+    return period
 
 
 # ============================================================

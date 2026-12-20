@@ -1851,3 +1851,118 @@ def test_swap_concurrency_receipts_and_rollback(replica, monkeypatch):
         assert await db.notifications.find_one({"user_id": "c", "link": "/shift-swaps/offers",
                                                 "body": {"$regex": "assignment changed"}})
     exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def payroll_draft(**overrides):
+    return server.PayrollCalculateIn(**{
+        "user_id": "a", "period_start": "2024-12-01", "period_end": "2024-12-15", "pay_date": "2024-12-16",
+        "time_zone": "America/Toronto", "hourly_rate": 25, "overtime_threshold": 8, "overtime_multiplier": 1.5,
+        "tax_rate": 0.1, **overrides,
+    })
+
+
+def payroll_clock():
+    return {"id": "clock", "shift_id": "duty", "site_id": "site", "user_id": "a", "revision": 0,
+            "clock_in": "2024-12-10T13:00:00+00:00", "clock_out": "2024-12-10T21:00:00+00:00",
+            "hours_worked": 8}
+
+
+def test_payroll_overlapping_windows_claim_once_and_cancel_releases_time(replica, monkeypatch):
+    async def scenario(db):
+        await db.timeclock.insert_one(payroll_clock())
+        values = [payroll_draft(), payroll_draft(period_start="2024-12-10")]
+        results = await asyncio.gather(*(server.calculate_payroll(v, ADMIN) for v in values), return_exceptions=True)
+        winner, = (result for result in results if isinstance(result, dict))
+        other, = (result for result in results if isinstance(result, HTTPException))
+        assert other.status_code == 409 and "overlapping" in other.detail
+        assert await db.payroll.count_documents({}) == 1 and "clock_entry_ids" not in winner
+        await server.admin_update_payroll(winner["id"], server.AdminUpdatePayrollIn(expected_revision=0, status="cancelled"), ADMIN)
+        replacement = await server.calculate_payroll(values[0], ADMIN)
+        assert replacement["hours_regular"] == 8
+        await db.payroll.update_one({"id": replacement["id"]}, {"$unset": {"clock_entry_ids": ""}})
+        with pytest.raises(HTTPException, match="overlapping"):
+            await server.calculate_payroll(values[1], ADMIN)
+        await server.admin_delete_payroll(replacement["id"], 0, ADMIN)
+        assert (await server.calculate_payroll(values[1], ADMIN))["net"] == 180
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_payroll_refresh_rechecks_source_at_approval_and_release(replica, monkeypatch):
+    async def scenario(db):
+        objects = {}
+        async def put(key, data, _content_type):
+            objects[key] = data
+        async def delete(key):
+            objects.pop(key, None)
+        monkeypatch.setattr(server.storage, "put", put)
+        monkeypatch.setattr(server.storage, "delete", delete)
+        await db.timeclock.insert_one(payroll_clock())
+        draft = await server.calculate_payroll(payroll_draft(), ADMIN)
+        key = draft["id"]
+
+        async def update(revision, **changes):
+            return await server.admin_update_payroll(key, server.AdminUpdatePayrollIn(
+                expected_revision=revision, **changes), ADMIN)
+
+        async def refresh(revision):
+            return await server.refresh_payroll_hours(key, server.RefreshPayrollIn(expected_revision=revision), ADMIN)
+
+        for status in ("under_review", "approved"):
+            with pytest.raises(HTTPException, match="add up"):
+                await update(0, status=status, hours_regular=7)
+        await update(0, status="under_review", notes="private", deductions=[{"label": "Item", "amount": 1}])
+        await server.admin_update_timeclock("clock", server.AdminUpdateTimeclockIn(
+            expected_revision=0, notes="Correction", hours_worked=7.75), ADMIN)
+        with pytest.raises(HTTPException, match="Timeclock hours changed"):
+            await update(1, status="approved")
+        latest = await refresh(1)
+        assert latest["hours_regular"] == 7.75 and latest["net"] == 173.37
+        assert latest["history"][-1]["previous"]["gross"] == 200 and latest["revision"] == 2
+        with pytest.raises(HTTPException, match="Payroll changed"):
+            await refresh(1)
+        await update(2, status="approved")
+        with pytest.raises(HTTPException, match="drafts"):
+            await refresh(3)
+        await db.timeclock.insert_one({**payroll_clock(), "id": "extra", "shift_id": None,
+                                       "clock_in": "2024-12-11T09:00:00-05:00", "hours_worked": 1})
+        with pytest.raises(HTTPException, match="Timeclock hours changed"):
+            await update(3, status="released")
+        assert not objects and not await db.stored_files.count_documents({})
+        assert not await db.notifications.count_documents({"category": "payroll"})
+        await update(3, status="under_review")
+        result = await refresh(4)
+        assert result["hours_overtime"] == 0.75 and result["gross"] == 228.13
+        await update(5, status="approved")
+        released = await update(6, status="released")
+        assert released["company_name"] == server.COMPANY["name"] and len(objects) == 1
+        assert await db.notifications.find_one({"user_id": "a", "link": "/payroll/" + key})
+        guard = {"id": "a", "role": "employee"}
+        info = await server.payroll_stub(key, guard)
+        assert info["net"] == released["net"] and info["company_name"] == released["company_name"]
+        assert all(set(item) == {"hours", "date"} for item in info["line_items"])
+        assert not {"clock_entry_ids", "notes", "history", "comments", "created_by"} & set(info)
+        with pytest.raises(HTTPException) as denied:
+            await server.payroll_stub(key, {"id": "b", "role": "employee"})
+        assert denied.value.status_code == 404
+    exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_payroll_history_scopes_cursors_and_keeps_summary_across_pages(replica, monkeypatch):
+    async def scenario(db):
+        base = {"user_id": "a", "status": "paid", "period_end": "2024-01-01", "gross": 13.45,
+                "hours_regular": 1.25, "hours_overtime": 0.50, "notes": "private"}
+        await db.payroll.insert_many([dict(base, id=f"row{i:03}") for i in range(101)] + [
+            dict(base, id="private", user_id="b"), dict(base, id="cancel", status="cancelled")])
+        first = await server.payroll({"id": "a"}, limit=50)
+        second = await server.payroll({"id": "a"}, limit=50, before=first["next_cursor"])
+        last = await server.payroll({"id": "a"}, limit=50, before=second["next_cursor"])
+        assert last["next_cursor"] is None and last["current"]["id"] == "row100"
+        rows = first["periods"] + second["periods"] + last["periods"]
+        assert [item["id"] for item in rows] == [f"row{i:03}" for i in reversed(range(101))]
+        assert all("notes" not in item for item in rows)
+        assert last["total_hours"] == 176.75 and last["total_gross"] == 1358.45
+        for cursor in ("private", "cancel"):
+            with pytest.raises(HTTPException) as denied:
+                await server.payroll({"id": "a"}, before=cursor)
+            assert denied.value.status_code == 404
+    exercise(replica, monkeypatch, scenario)

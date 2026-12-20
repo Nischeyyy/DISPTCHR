@@ -101,3 +101,13 @@ test("swap receipts open the right guard tab and ignore arbitrary message URLs",
   assert.equal(client.notificationTarget({ category: "swap", link: "/shift-swaps/offers" }).params.view, "offers");
   assert.equal(client.notificationTarget({ category: "swap", link: "https://example.org/" }).params.view, "mine");
 });
+
+test("payroll alerts route to a local period and ignore unrelated or malformed links", () => {
+  const { notificationTarget } = loadNotifications();
+  const target = link => notificationTarget({ category: "payroll", link });
+  assert.equal(target("/payroll/period-1").params.periodId, "period-1");
+  for (const link of [null, "/payroll", "/payroll/../private", "https://example.invalid/payroll/123"]) {
+    assert.equal(target(link).pathname, "/payroll");
+    assert.equal(target(link).params, undefined);
+  }
+});
