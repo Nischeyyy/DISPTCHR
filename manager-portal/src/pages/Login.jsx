@@ -47,8 +47,8 @@ export default function Login({ company, monogram }) {
         <p>Manager access</p>
         <WorkspaceNames names={workspaceNames(NAV_GROUPS)} />
         <form onSubmit={handleSubmit} className="loginForm">
-          <FloatingLabelInput label="Email address" name="email" type="email" autoComplete="username" value={email} onChange={e => setEmail(e.target.value)} required />
-          <FloatingLabelInput label="Password" name="password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} required />
+          <FloatingLabelInput label="Email address" name="email" type="email" autoComplete="username" value={email} onChange={e => setEmail(e.target.value)} readOnly={loading} required />
+          <FloatingLabelInput label="Password" name="password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} readOnly={loading} required />
           <ManagerVerification value={mfaCode} onChange={setMfaCode} pending={loading} />
           <button type="submit" disabled={loading}>
             {loading ? 'Signing in…' : 'Sign in'}<ArrowRight size={17} aria-hidden />

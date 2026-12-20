@@ -1,6 +1,7 @@
+import { Alert } from "@/src/components/ui/alert";
 import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useState } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, Alert } from "react-native";
+import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -17,8 +18,8 @@ const C = {
   text: "#0B0B0C",
   textSecondary: "#6C6C70",
   textTertiary: "#AEAEB2",
-  accent: "#0A84FF",
-  red: "#E13B3B",
+  accent: "#151515",
+  red: "#B42318",
 };
 
 export default function ChangePassword() {
@@ -30,12 +31,12 @@ export default function ChangePassword() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const canSubmit = currentPassword.length > 0 && newPassword.length >= 12 && newPassword.length <= 128 && newPassword === confirmPassword;
-
   const submit = async () => {
+    if (submitting) return;
     setError(null);
     if (!currentPassword) { setError("Enter your current password"); return; }
     if (newPassword.length < 12) { setError("New password must be at least 12 characters"); return; }
+    if (newPassword.length > 128) { setError("New password must be at most 128 characters"); return; }
     if (newPassword !== confirmPassword) { setError("New passwords do not match"); return; }
     setSubmitting(true);
     try {
@@ -55,17 +56,21 @@ export default function ChangePassword() {
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
       <View style={styles.header}>
-        <Pressable testID="back-btn" onPress={() => router.back()} hitSlop={12} style={{ paddingRight: 12 }}>
+        <Pressable testID="back-btn" accessibilityRole="button" accessibilityLabel="Back" disabled={submitting}
+          onPress={() => router.canGoBack() ? router.back() : router.replace("/settings")}
+          style={{ width: 44, height: 44, justifyContent: "center" }}>
           <Ionicons name="chevron-back" size={26} color={C.text} />
         </Pressable>
         <Text style={styles.title}>Change Password</Text>
       </View>
 
-      <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
+        <Text style={styles.hint}>Use 12 to 128 characters. You’ll sign in again after changing your password.</Text>
         <View style={styles.card}>
           <View style={[styles.field, styles.fieldBorder]}>
             <FloatingLabelInput label="Current password"
               testID="current-password-input"
+              autoComplete="current-password" autoCapitalize="none" autoCorrect={false} editable={!submitting}
               value={currentPassword}
               onChangeText={setCurrentPassword}
               secureTextEntry
@@ -76,6 +81,7 @@ export default function ChangePassword() {
           <View style={[styles.field, styles.fieldBorder]}>
             <FloatingLabelInput label="New password"
               testID="new-password-input"
+              autoComplete="new-password" autoCapitalize="none" autoCorrect={false} editable={!submitting}
               value={newPassword}
               onChangeText={setNewPassword}
               secureTextEntry
@@ -86,6 +92,8 @@ export default function ChangePassword() {
           <View style={styles.field}>
             <FloatingLabelInput label="Confirm new password"
               testID="confirm-password-input"
+              autoComplete="new-password" autoCapitalize="none" autoCorrect={false} editable={!submitting}
+              returnKeyType="go" onSubmitEditing={submit}
               value={confirmPassword}
               onChangeText={setConfirmPassword}
               secureTextEntry
@@ -95,13 +103,14 @@ export default function ChangePassword() {
           </View>
         </View>
 
-        {error && <Text style={styles.error}>{error}</Text>}
+        {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
 
         <Pressable
           testID="submit-password-btn"
           onPress={submit}
-          disabled={!canSubmit || submitting}
-          style={[styles.submitBtn, (!canSubmit || submitting) && styles.submitBtnDisabled]}
+          accessibilityRole="button" accessibilityLabel="Update Password" accessibilityState={{ busy: submitting, disabled: submitting }}
+          disabled={submitting}
+          style={[styles.submitBtn, submitting && styles.submitBtnDisabled]}
         >
           {submitting
             ? <ActivityIndicator color="#FFFFFF" />
@@ -114,7 +123,9 @@ export default function ChangePassword() {
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: C.bg },
-  header: { flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingTop: 8, paddingBottom: 12 },
+  header: { alignSelf: "center", width: "100%", maxWidth: 520, flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingTop: 8, paddingBottom: 12 },
+  content: { alignSelf: "center", width: "100%", maxWidth: 520, paddingHorizontal: 20, paddingBottom: 40 },
+  hint: { fontSize: 14, lineHeight: 21, color: "#52565D" },
   title: { color: C.text, fontSize: 20, fontWeight: "600" },
 
   card: { backgroundColor: C.card, borderRadius: 14, paddingHorizontal: 16, marginTop: 12, marginBottom: 16, shadowColor: "#000", shadowOpacity: 0.04, shadowRadius: 4, shadowOffset: { width: 0, height: 1 } },
@@ -124,6 +135,6 @@ const styles = StyleSheet.create({
   error: { color: C.red, fontSize: 13, marginBottom: 12, paddingHorizontal: 4 },
 
   submitBtn: { backgroundColor: C.accent, borderRadius: 14, paddingVertical: 15, alignItems: "center" },
-  submitBtnDisabled: { backgroundColor: C.border },
+  submitBtnDisabled: { opacity: 0.7 },
   submitBtnText: { color: "#FFFFFF", fontSize: 15, fontWeight: "600" },
 });

@@ -30,7 +30,7 @@ export const FloatingLabelInput = forwardRef<HTMLInputElement, FloatingLabelInpu
             "peer h-14 w-full rounded-xl border bg-background px-4 pt-5 pb-1.5 text-[15px] outline-none transition-[border-color,box-shadow]",
             "focus:border-foreground/40 focus:ring-4 focus:ring-ring/15",
             error && "border-red-500 focus:border-red-500 focus:ring-red-500/15",
-            isPassword && "pr-12",
+            isPassword && "pr-14",
           )} />
         <label htmlFor={inputId} className={cn(
           "pointer-events-none absolute top-1/2 left-4 origin-left -translate-y-1/2 text-[15px] text-muted-foreground transition-all duration-200 motion-reduce:transition-none",
@@ -40,7 +40,7 @@ export const FloatingLabelInput = forwardRef<HTMLInputElement, FloatingLabelInpu
         {isPassword && (
           <button type="button" disabled={props.disabled} onClick={() => setShow(s => !s)}
             aria-label={show ? "Hide password" : "Show password"} aria-controls={inputId}
-            className="absolute top-1/2 right-3 inline-flex size-8 -translate-y-1/2 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground">
+            className="absolute top-1/2 right-1.5 inline-flex size-11 -translate-y-1/2 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground">
             {show ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
           </button>
         )}

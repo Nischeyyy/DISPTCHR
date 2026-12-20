@@ -26,7 +26,7 @@ export function ManagerVerification({ value, onChange, pending }: VerificationPr
           {recovery ? "Recovery code" : "Authenticator code"}
         </label>
         <button type="button" disabled={pending} onClick={switchMethod}
-          className="min-h-7 text-xs font-medium text-neutral-600 underline decoration-neutral-400 underline-offset-3 hover:text-foreground">
+          className="min-h-11 text-xs font-medium text-neutral-600 underline decoration-neutral-400 underline-offset-3 hover:text-foreground">
           {recovery ? "Use authenticator app" : "Use recovery code"}
         </button>
       </div>

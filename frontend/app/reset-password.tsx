@@ -1,7 +1,7 @@
 import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useState } from "react";
-import { ScrollView, StyleSheet, Text, Pressable, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { StyleSheet, Text, Pressable, View } from "react-native";
+import { AuthFrame } from "@/src/components/ui/auth-frame";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/auth/AuthContext";
@@ -51,8 +51,7 @@ function ResetForm({ initial }: { initial: string }) {
   };
 
   return (
-    <SafeAreaView style={styles.safe}>
-      <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
+    <AuthFrame>
       <View style={styles.card}>
         <Text accessibilityRole="header" style={styles.title}>Reset Password</Text>
         {complete ? (
@@ -75,17 +74,14 @@ function ResetForm({ initial }: { initial: string }) {
           <Text style={styles.back}>{user ? "Return to app" : "Return to Sign In"}</Text>
         </Pressable>
       </View>
-      </ScrollView>
-    </SafeAreaView>
+    </AuthFrame>
   );
 }
 
 const styles = StyleSheet.create({
-  scroll: { flexGrow: 1, justifyContent: "center" },
   returnButton: { minHeight: 44, justifyContent: "center" },
   back: { color: "#135FAE", fontWeight: "600", textAlign: "center", padding: 10 },
-  safe: { flex: 1, backgroundColor: "#F2F2F7", justifyContent: "center", padding: 24 },
-  card: { backgroundColor: "white", borderRadius: 18, padding: 24, gap: 14 },
+  card: { gap: 14 },
   title: { fontSize: 27, fontWeight: "700", color: "#111" },
   body: { fontSize: 15, lineHeight: 22, color: "#5B5B60" },
   error: { color: "#C62828", fontSize: 13 },

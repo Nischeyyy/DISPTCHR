@@ -4,24 +4,19 @@ import {
   View,
   Text,
   StyleSheet,
-  KeyboardAvoidingView,
-  Platform,
-  ScrollView,
   Pressable,
   Image,
   type TextInputInstance,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { AuthFrame } from "@/src/components/ui/auth-frame";
 import { useAuth } from "@/src/auth/AuthContext";
 import { useRouter } from "expo-router";
 import { api } from "@/src/api/client";
 
 // ── Light-theme palette (auth screens only) ───────────────────────────────────
 const W = {
-  bg: "#FFFFFF",
-  border: "#E5E5EA",
   text: "#000000",
-  textSecondary: "#6C6C70",
+  textSecondary: "#575C65",
   textTertiary: "#AEAEB2",
   danger: "#B42318",
 };
@@ -51,6 +46,7 @@ export default function Login() {
   }, []);
 
   const requestPasswordReset = async () => {
+    if (busy) return;
     setError(null);
     setResetMessage(null);
     if (!email.trim()) {
@@ -71,6 +67,7 @@ export default function Login() {
   const submit = async () => {
     if (!canSignIn) return;
     setError(null);
+    setResetMessage(null);
     clearSessionExpired();
     setLoading(true);
     try {
@@ -83,143 +80,113 @@ export default function Login() {
   };
 
   return (
-    <SafeAreaView style={styles.safe}>
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
-        style={{ flex: 1 }}
-      >
-        <ScrollView
-          contentContainerStyle={styles.container}
-          keyboardShouldPersistTaps="handled"
-        >
-          {/* ── Brand ── */}
-          <View style={styles.brandWrap}>
-            <Image
-              accessible={false}
-              source={require("../../assets/images/disptchr-hawk.png")}
-              style={styles.logo}
-              resizeMode="contain"
-            />
-            <Text accessibilityRole="header" style={styles.wordmark}>{company || "disptchr"}</Text>
-          </View>
+    <AuthFrame>
+      <View style={styles.brandWrap}>
+        <Image
+          accessible={false}
+          source={require("../../assets/images/disptchr-hawk.png")}
+          style={styles.logo}
+          resizeMode="contain"
+        />
+        <Text style={styles.wordmark}>{company || "DISPTCHR"}</Text>
+      </View>
 
-          {/* ── Context ── */}
-          <Text style={styles.context}>
-            Access your shifts, payroll and credentials.
+      <Text accessibilityRole="header" style={styles.title}>Guard sign in</Text>
+      <Text style={styles.context}>
+        View your shifts, pay and credentials.
+      </Text>
+
+      {/* ── Session expired ── */}
+      {sessionExpired && (
+        <View style={styles.sessionBanner}>
+          <Text accessibilityRole="alert" style={styles.sessionText}>
+            Your session expired. Please sign in again.
           </Text>
+        </View>
+      )}
 
-          {/* ── Session expired ── */}
-          {sessionExpired && (
-            <View style={styles.sessionBanner}>
-              <Text accessibilityRole="alert" style={styles.sessionText}>
-                Your session expired. Please sign in again.
-              </Text>
-            </View>
-          )}
+      {/* ── Form ── */}
+      <View style={styles.form}>
+        <View style={styles.fieldGroup}>
+          <FloatingLabelInput label="Email"
+            testID="login-email-input"
+            value={email}
+            onChangeText={setEmail}
+            autoCapitalize="none"
+            autoCorrect={false}
+            autoComplete="username"
+            keyboardType="email-address"
+            returnKeyType="next"
+            onSubmitEditing={() => passwordInput.current?.focus()}
+            editable={!busy}
+            placeholder="you@example.com"
+            placeholderTextColor={W.textTertiary}
+          />
+        </View>
 
-          {/* ── Form ── */}
-          <View style={styles.form}>
-            <View style={styles.fieldGroup}>
-              <FloatingLabelInput label="Email"
-                testID="login-email-input"
-                value={email}
-                onChangeText={setEmail}
-                autoCapitalize="none"
-                autoCorrect={false}
-                autoComplete="username"
-                keyboardType="email-address"
-                returnKeyType="next"
-                onSubmitEditing={() => passwordInput.current?.focus()}
-                editable={!busy}
-                placeholder="you@example.com"
-                placeholderTextColor={W.textTertiary}
-              />
-            </View>
-
-            <View style={styles.fieldGroup}>
-              <FloatingLabelInput label="Password"
-                ref={passwordInput}
-                testID="login-password-input"
-                value={password}
-                onChangeText={setPassword}
-                secureTextEntry
-                autoCapitalize="none"
-                autoComplete="current-password"
-                autoCorrect={false}
-                returnKeyType="go"
-                onSubmitEditing={submit}
-                editable={!busy}
-                placeholder="••••••••"
-                placeholderTextColor={W.textTertiary}
-              />
-              <View style={styles.resetActions}>
-                <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={() => router.push("/reset-password")} disabled={busy}>
-                  <Text style={styles.forgotText}>Enter reset code</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" accessibilityState={{ busy: requestingCode }} style={styles.forgotWrap} onPress={requestPasswordReset} disabled={busy}>
-                  <Text style={styles.forgotText}>{requestingCode ? "Requesting…" : "Forgot Password?"}</Text>
-                </Pressable>
-              </View>
-            </View>
-
-            {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
-            {resetMessage && <Text accessibilityLiveRegion="polite" role="status" style={styles.resetMessage}>{resetMessage}</Text>}
+        <View style={styles.fieldGroup}>
+          <FloatingLabelInput label="Password"
+            ref={passwordInput}
+            testID="login-password-input"
+            value={password}
+            onChangeText={setPassword}
+            secureTextEntry
+            autoCapitalize="none"
+            autoComplete="current-password"
+            autoCorrect={false}
+            returnKeyType="go"
+            onSubmitEditing={submit}
+            editable={!busy}
+            placeholder="••••••••"
+            placeholderTextColor={W.textTertiary}
+          />
+          <View style={styles.resetActions}>
+            <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={() => router.push("/reset-password")} disabled={busy}>
+              <Text style={styles.forgotText}>Enter reset code</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" accessibilityState={{ busy: requestingCode }} style={styles.forgotWrap} onPress={requestPasswordReset} disabled={busy}>
+              <Text style={styles.forgotText}>{requestingCode ? "Requesting…" : "Forgot Password?"}</Text>
+            </Pressable>
           </View>
+        </View>
 
-          {/* ── Sign In button ── */}
-          <Pressable
-            testID="login-submit-button"
-            accessibilityRole="button"
-            accessibilityState={{ disabled: !canSignIn, busy: loading }}
-            onPress={submit}
-            disabled={!canSignIn}
-            style={({ pressed }) => [
-              styles.signInBtn,
-              !canSignIn && styles.signInBtnDisabled,
-              pressed && styles.signInBtnPressed,
-            ]}
-          >
-            <Text style={[styles.signInLabel, !canSignIn && styles.signInLabelDisabled]}>
-              {loading ? "Signing in…" : "Sign In"}
-            </Text>
-          </Pressable>
+        {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
+        {resetMessage && <Text accessibilityLiveRegion="polite" role="status" style={styles.resetMessage}>{resetMessage}</Text>}
+      </View>
 
-          <View style={styles.footer}>
-            <View style={styles.divider} />
-            <Text style={styles.footerLabel}>Need an account? Contact your manager.</Text>
-          </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
-    </SafeAreaView>
+      {/* ── Sign In button ── */}
+      <Pressable
+        testID="login-submit-button"
+        accessibilityRole="button"
+        accessibilityState={{ disabled: !canSignIn, busy: loading }}
+        onPress={submit}
+        disabled={!canSignIn}
+        style={({ pressed }) => [
+          styles.signInBtn,
+          !canSignIn && styles.signInBtnDisabled,
+          pressed && styles.signInBtnPressed,
+        ]}
+      >
+        <Text style={[styles.signInLabel, !canSignIn && styles.signInLabelDisabled]}>
+          {loading ? "Signing in…" : "Sign in"}
+        </Text>
+      </Pressable>
+
+      <View style={styles.footer}>
+        <View style={styles.divider} />
+        <Text style={styles.footerLabel}>Need an account? Contact your manager.</Text>
+      </View>
+    </AuthFrame>
   );
 }
 
 const styles = StyleSheet.create({
   resetActions: { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8 },
-  safe: { flex: 1, backgroundColor: W.bg },
-  container: { paddingHorizontal: 28, paddingTop: 56, paddingBottom: 48 },
-
-  // Brand
-  brandWrap: { alignItems: "center", marginBottom: 18 },
-  logo: { width: 120, height: 120 },
-  wordmark: {
-    textAlign: "center",
-    color: W.text,
-    fontSize: 32,
-    fontWeight: "700",
-    letterSpacing: -0.8,
-    marginTop: 8,
-  },
-
-  // Context
-  context: {
-    color: W.textSecondary,
-    fontSize: 15,
-    textAlign: "center",
-    lineHeight: 22,
-    marginBottom: 36,
-    paddingHorizontal: 8,
-  },
+  brandWrap: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, marginBottom: 12 },
+  logo: { width: 54, height: 54, marginLeft: -12 },
+  wordmark: { flexShrink: 1, fontSize: 13, color: W.text, fontWeight: "700", letterSpacing: 1.3, textTransform: "uppercase" },
+  title: { textAlign: "center", color: W.text, fontSize: 30, fontWeight: "700", letterSpacing: -1.2, marginBottom: 6 },
+  context: { color: W.textSecondary, fontSize: 14, textAlign: "center", lineHeight: 20, marginBottom: 24 },
 
   // Session banner
   sessionBanner: {
@@ -233,7 +200,7 @@ const styles = StyleSheet.create({
   sessionText: { color: W.danger, fontSize: 13, textAlign: "center" },
 
   // Form
-  form: { gap: 16, marginBottom: 28 },
+  form: { gap: 16, marginBottom: 10 },
   fieldGroup: { gap: 0 },
   forgotWrap: { minHeight: 44, justifyContent: "center" },
   forgotText: { color: W.textSecondary, fontSize: 13 },
@@ -248,8 +215,8 @@ const styles = StyleSheet.create({
   // Sign In button — black, monochrome
   signInBtn: {
     backgroundColor: "#000000",
-    borderRadius: 14,
-    minHeight: 56,
+    borderRadius: 11,
+    minHeight: 48,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -259,11 +226,11 @@ const styles = StyleSheet.create({
   signInLabel: { color: "#FFFFFF", fontSize: 16, fontWeight: "600" },
 
   // Footer
-  footer: { alignItems: "center", marginTop: 48, gap: 10 },
+  footer: { alignItems: "center", marginTop: 24, gap: 10 },
   divider: {
     width: 48,
     height: 1,
-    backgroundColor: W.border,
+    backgroundColor: "#E5E5EA",
     marginBottom: 6,
   },
   footerLabel: { color: W.textSecondary, fontSize: 13, textAlign: "center" },
