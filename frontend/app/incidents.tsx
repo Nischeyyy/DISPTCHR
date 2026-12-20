@@ -1,11 +1,12 @@
 import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useCallback, useRef, useState } from "react";
-import { Image, View, Text, StyleSheet, ScrollView, Pressable, TextInput, KeyboardAvoidingView, Platform } from "react-native";
+import { ActivityIndicator, Image, View, Text, StyleSheet, ScrollView, Pressable, TextInput, KeyboardAvoidingView, Platform } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import { Ionicons } from "@expo/vector-icons";
 import { theme } from "@/src/theme";
+import { InboxPager } from "@/src/components/InboxPager";
 import { Button } from "@/src/ui";
 import { createIncidentAttempt, photoPayload } from "@/src/api/incidents";
 import { api } from "@/src/api/client";
@@ -78,6 +79,10 @@ export default function Incidents() {
   const [tab, setTab] = useState<"new" | "history">(selectedId ? "history" : "new");
   const sending = useRef(false);
   const [retry, setRetry] = useState<ReturnType<typeof createIncidentAttempt>>();
+  const [history, setHistory] = useState<string[]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const before = history[history.length - 1];
   const historyVersion = useRef(0);
   const [type, setType] = useState("incident");
   const [description, setDescription] = useState("");
@@ -96,15 +101,20 @@ export default function Incidents() {
   const loadHistory = useCallback(async () => {
     const version = ++historyVersion.current;
     setHistoryError("");
+    setHistoryLoading(true);
     try {
-      const reports = selectedId
-        ? [await api(`/incidents/${selectedId}`)]
-        : (await api("/incidents")).incidents;
-      if (version === historyVersion.current) setItems(reports);
+      const page = selectedId
+        ? { incidents: [await api("/incidents/" + encodeURIComponent(selectedId))], next_cursor: null }
+        : await api("/incidents?limit=20" + (before ? "&before=" + encodeURIComponent(before) : ""));
+      if (version !== historyVersion.current) return;
+      setItems(page.incidents);
+      setNext(page.next_cursor);
     } catch (loadFailure) {
       if (version === historyVersion.current) setHistoryError(errorMessage(loadFailure, "Unable to load incident history."));
+    } finally {
+      if (version === historyVersion.current) setHistoryLoading(false);
     }
-  }, [selectedId]);
+  }, [selectedId, before]);
   useFocusEffect(useCallback(() => {
     if (tab === "history") void loadHistory();
     return () => { historyVersion.current++; };
@@ -158,6 +168,7 @@ export default function Incidents() {
         throw reason;
       }
       setRetry(undefined);
+      setHistory([]);
       setSelectedId(undefined);
       hapticSuccess();
       setToast("Report submitted");
@@ -267,10 +278,16 @@ export default function Incidents() {
           </ScrollView>
         </KeyboardAvoidingView>
       ) : (
-        historyError ? <LoadError message={historyError} onRetry={loadHistory} /> : <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+        historyLoading ? <ActivityIndicator accessibilityLabel="Loading reports" color={theme.colors.text} /> :
+        historyError ? <View>
+          <LoadError message={historyError} onRetry={loadHistory} />
+          {(selectedId || before) && <Pressable accessibilityRole="button" onPress={() => { setSelectedId(undefined); setHistory([]); }}>
+            <Text style={styles.reportLink}>View latest reports</Text>
+          </Pressable>}
+        </View> : <ScrollView key={selectedId ? "report-" + selectedId : before || "latest"} contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
           {selectedId && (
             <Pressable accessibilityRole="button" onPress={() => setSelectedId(undefined)}>
-              <Text style={styles.label}>View all reports</Text>
+              <Text style={styles.reportLink}>View all reports</Text>
             </Pressable>
           )}
           {items.length === 0 && <Text style={styles.empty}>No incident reports</Text>}
@@ -290,27 +307,33 @@ export default function Incidents() {
               <View style={{ flex: 1 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 4 }}>
                   <View style={[styles.severityDot, { backgroundColor: severityColor }]} />
-                  <Text style={styles.histType}>{i.type.replace(/_/g, " ")}</Text>
+                  <Text style={styles.histType}>{(i.type || "Incident").replace(/_/g, " ")}</Text>
                 </View>
                 <Text style={styles.histDesc} numberOfLines={selectedId ? undefined : 2}>{i.description}</Text>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 6 }}>
-                  <Text style={styles.histMeta}>{relativeTime(i.created_at)}</Text>
+                  <Text style={styles.histMeta}>{i.created_at ? selectedId ? new Date(i.created_at).toLocaleString() : relativeTime(i.created_at) : "Date unavailable"}</Text>
                   <View style={[styles.statusChip, { borderColor: statusColor }]}>
                     <Text style={[styles.statusChipText, { color: statusColor }]}>
-                      {i.status.replace(/_/g, " ")}
+                      {(i.status || "Unknown").replace(/_/g, " ")}
                     </Text>
                   </View>
                 </View>
                 {i.audit_trail?.slice(selectedId ? 0 : -1).map((event: { ts: string; by: string; status: string; note?: string }, index: number) => (
                   <Text key={index} style={styles.lastUpdate}>
-                    {event.by} · {relativeTime(event.ts)} · {event.status.replace(/_/g, " ")}
+                    {event.by} · {relativeTime(event.ts)} · {(event.status || "Update").replace(/_/g, " ")}
                     {event.note ? " — " + event.note : ""}
                   </Text>
                 ))}
+                {selectedId ? i.attestation?.statement && <Text style={styles.histDesc}>{i.attestation.statement}</Text> : (
+                  <Pressable accessibilityRole="button" onPress={() => setSelectedId(i.id)}>
+                    <Text style={styles.reportLink}>View report</Text>
+                  </Pressable>
+                )}
               </View>
             </View>
             );
           })}
+          {!selectedId && <InboxPager dark history={history} next={next} navigate={setHistory} />}
         </ScrollView>
       )}
       {toast && (
@@ -345,6 +368,7 @@ const styles = StyleSheet.create({
   sigPadSigned: { borderWidth: 1, borderColor: theme.colors.text },
   sigText: { color: theme.colors.textSecondary, fontSize: 14 },
   error: { color: theme.colors.error, textAlign: "center", marginTop: 10, fontSize: 13 },
+  reportLink: { color: theme.colors.text, fontSize: 14, fontWeight: "600", paddingVertical: 14 },
   histRow: { paddingVertical: 16 },
   histRowBorder: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.divider },
   histType: { color: theme.colors.text, fontSize: 15, fontWeight: "500", textTransform: "capitalize" },

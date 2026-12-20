@@ -1008,6 +1008,12 @@ class TestIncidents:
             assert "storage_key" not in str(report) and "photo_media" not in report
             photo_id, = report["photo_ids"]
             url = f"{BASE_URL}/api/incidents/{d['id']}"
+            expect(media_manager.get(f"{BASE_URL}/api/admin/incidents?limit=201"), 422)
+            expect(session.get(f"{BASE_URL}/api/incidents?limit=0", headers=guard_headers), 422)
+            assert "description" not in report and "review_notes" not in report
+            opened = expect(media_manager.get(url), 200)
+            assert opened["description"] == d["description"]
+            assert all(set(person) <= {"id", "full_name"} for person in opened["reviewers"])
             photo_url = f"{url}/photos/{photo_id}"
             assert session.get(photo_url).status_code == 401
             second_guard = expect(session.post(f"{BASE_URL}/api/auth/login", json={

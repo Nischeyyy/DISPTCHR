@@ -1383,3 +1383,75 @@ def test_timeclock_corrections_preserve_breaks_notify_and_lock(replica, monkeypa
         assert await db.master_approvals.count_documents({}) == 1
         assert await db.notifications.count_documents({"user_id": "a", "timeclock_id": "clock"}) == 2
     exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_incident_pages_and_reviewer_privacy(replica, monkeypatch):
+    async def scenario(db):
+        manager = {**ADMIN, "role": "admin", "manager_permissions": ["incidents.manage"],
+                   "full_name": "Reviewer", "access_status": "active", "email": "m@example.invalid"}
+        other = {**manager, "id": "other", "email": "o@example.invalid"}
+        guard = {"id": "a", "role": "employee", "full_name": "Guard A"}
+        await db.users.insert_many([manager.copy(), other.copy()])
+        await db.projects.insert_one({"id": "event", "name": "Event", "site_id": "site",
+                                      "assignment_scope": "selected", "manager_ids": ["manager"]})
+        base = {"user_id": "a", "site_id": "site", "status": "open", "created_at": START, "severity": "high"}
+        await db.incidents.insert_many([{**base, "id": f"i{i:03}"} for i in range(201)] +
+                                       [{**base, "id": "private", "project_id": "event", "review_notes": "Earlier note"}])
+        page = await server.admin_list_incidents(other, "unresolved", severity="high", search="Site")
+        assert len(page["incidents"]) == 200
+        last = await server.admin_list_incidents(other, "unresolved", before=page["next_cursor"])
+        assert [row["id"] for row in last["incidents"]] == ["i000"] and not last["next_cursor"]
+        with pytest.raises(HTTPException) as denied:
+            await server.admin_list_incidents(other, before="private")
+        assert denied.value.status_code == 404
+        first = await server.list_incidents(guard)
+        second = await server.list_incidents(guard, before=first["next_cursor"])
+        assert len(first["incidents"]) == len(second["incidents"]) == 50
+        assert not {row["id"] for row in first["incidents"]}.intersection(row["id"] for row in second["incidents"])
+        with pytest.raises(HTTPException) as denied:
+            await server.list_incidents({"id": "b"}, before=first["next_cursor"])
+        assert denied.value.status_code == 404
+        detail = await server.get_incident("private", manager)
+        assert detail["reviewers"] == [{"id": "manager", "full_name": "Reviewer"}]
+        review = server.IncidentStatusIn(status="open", expected_revision=0, internal_note="Private review",
+                                         assigned_to="other")
+        with pytest.raises(HTTPException) as denied:
+            await server.apply_incident_review("private", review, manager)
+        assert denied.value.status_code == 409
+        record = await server.apply_incident_review("private", review.model_copy(update={"assigned_to": "manager"}), manager)
+        assert [event["note"] for event in record["internal_history"]] == ["Earlier note", "Private review"]
+        assert await db.notifications.count_documents({}) == 0
+        mine = await server.admin_list_incidents(manager, mine=True, search="Event")
+        assert [row["id"] for row in mine["incidents"]] == ["private"]
+        assert "Private review" not in str(mine)
+        for response in (await server.get_incident("private", guard), await server.list_incidents(guard)):
+            assert "Private review" not in str(response) and "Earlier note" not in str(response)
+            assert "assigned_to" not in str(response)
+        await server.apply_incident_review("private", server.IncidentStatusIn(
+            status="resolved", note="Completed", assigned_to=None, expected_revision=1), manager)
+        assert not (await server.admin_list_incidents(manager, mine=True))["incidents"]
+        assert (await server.get_incident("private", guard))["audit_trail"][0]["note"] == "Completed"
+        assert await db.notifications.count_documents({"user_id": "a"}) == 1
+
+    exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_sos_details_stay_out_of_incident_reports(replica, monkeypatch):
+    async def scenario(db):
+        manager = {**ADMIN, "role": "admin", "manager_permissions": ["incidents.manage"]}
+        guard = {"id": "a", "role": "employee", "full_name": "Guard A"}
+        alert = await server.trigger_sos(server.SOSIn(request_id=uuid.uuid4(), latitude=43.321,
+                                                     longitude=-79.456, message="Private SOS message"), guard)
+        report = await db.incidents.find_one({"sos_alert_id": alert["id"]})
+        assert "Private SOS message" not in str(report) and "43.321" not in str(report)
+        assert await db.sos_alerts.find_one({"id": alert["id"], "message": "Private SOS message", "latitude": 43.321})
+        await db.incidents.update_one({"id": report["id"]}, {"$set": {
+            "description": "SOS ALERT triggered by A. GPS: 43.321. Private SOS message", "latitude": 43.321}})
+        for response in (await server.get_incident(report["id"], manager), await server.list_incidents(guard),
+                         await server.admin_list_incidents(manager), await server.get_incident(report["id"], guard),
+                         await server.apply_incident_review(report["id"], server.IncidentStatusIn(
+                             status="under_review", expected_revision=0), manager)):
+            assert "Private SOS message" not in str(response) and "43.321" not in str(response)
+            assert "sos_alert_id" not in str(response)
+
+    exercise(replica, monkeypatch, scenario, real_inbox=True)

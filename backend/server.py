@@ -836,7 +836,8 @@ class IncidentStatusIn(BaseModel):
     status: str = Field(max_length=30)
     expected_revision: int = Field(ge=0)
     note: Optional[str] = Field(default=None, max_length=2000)
-    assigned_to: Optional[str] = Field(default=None, max_length=100)
+    assigned_to: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    internal_note: Optional[str] = Field(default=None, max_length=2000)
 
 
 class LocationPingIn(BaseModel):
@@ -1156,6 +1157,8 @@ async def ensure_indexes():
     await db.announcements.create_index([("recipient_ids", 1), ("posted_at", -1), ("id", -1)])
     await db.announcements.create_index([("posted_at", -1), ("id", -1)])
     await db.incidents.create_index("id", unique=True)
+    for field in ("user_id", "assigned_to", "site_id", "project_id", "status"):
+        await db.incidents.create_index([(field, 1), ("created_at", -1), ("id", -1)])
     # SOS and pre-upgrade incidents have no client submission key.
     await db.incidents.create_index(
         [("user_id", 1), ("request_id", 1)], unique=True,
@@ -2542,7 +2545,30 @@ async def ack_announcement(ann_id: str, user=Depends(get_current_user)):
 # ============================================================
 _INCIDENT_LIST = {"_id": 0, "photos": 0, "signature_base64": 0, "request_id": 0, "request_digest": 0}
 _INCIDENT_DETAIL = {**_INCIDENT_LIST, "photo_media": 0}
-_GUARD_INCIDENT = {**_INCIDENT_DETAIL, "review_notes": 0}
+_GUARD_INCIDENT = {**_INCIDENT_DETAIL, "review_notes": 0, "internal_history": 0, "assigned_to": 0,
+                   "assigned_name": 0, "last_updated_by": 0, "reviewed_by": 0, "reviewed_at": 0}
+_OPEN_INCIDENTS = ("submitted", "open", "under_review", "escalated")
+_SOS_INCIDENT_DESCRIPTION = "Emergency alert recorded. Authorized supervisors can review the details in SOS Alerts."
+
+
+def protect_sos_details(incident):
+    # Old generated reports embedded the message and GPS fix in plain text.
+    # Never expose those copies through the incident permission or guard history.
+    if (incident.get("sos_alert_id") or (incident.get("attestation") or {}).get("source") == "sos"
+            or (not incident.get("attestation") and str(incident.get("description", "")).startswith("SOS ALERT triggered by ")
+                and ". GPS:" in str(incident.get("description", "")))):
+        incident["description"] = _SOS_INCIDENT_DESCRIPTION
+        for field in ("location_description", "latitude", "longitude", "message", "sos_alert_id"):
+            incident.pop(field, None)
+    return incident
+
+
+async def incident_reviewers(incident, session=None):
+    managers = await managers_with_permission_for_assignment(
+        "incidents.manage", {"_id": 0, "id": 1, "full_name": 1},
+        incident.get("site_id"), incident.get("project_id"), session=session,
+    )
+    return sorted(managers, key=lambda row: (row.get("full_name") or "").casefold())
 
 
 @api.post("/incidents")
@@ -2555,7 +2581,7 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
         record = await db.incidents.find_one(key, replay_projection)
         if record and record.pop("request_digest", None) != digest:
             raise HTTPException(409, "This submission ID has already been used for a different report.")
-        return record
+        return protect_sos_details(record) if record else None
 
     # A retry after clock-out must still find the original assignment and evidence.
     existing = await existing_report()
@@ -2626,12 +2652,16 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
 
 
 @api.get("/incidents")
-async def list_incidents(user=Depends(get_current_user)):
-    items = await db.incidents.find(
-        {"user_id": user["id"]},
-        _GUARD_INCIDENT,
-    ).sort("created_at", -1).to_list(50)
-    return {"incidents": items}
+async def list_incidents(user=Depends(get_current_user), limit: InboxLimit = 50,
+                         before: InboxCursor = None):
+    items, cursor = await inbox.page(
+        db.incidents, {"user_id": user["id"]}, "created_at", limit, before,
+        {**_GUARD_INCIDENT, "witness_name": 0, "witness_contact": 0},
+    )
+    for item in items:
+        protect_sos_details(item)
+        item["audit_trail"] = (item.get("audit_trail") or [])[-1:]
+    return {"incidents": items, "next_cursor": cursor}
 
 
 @api.get("/incidents/{inc_id}/photos/{photo_id}")
@@ -3826,7 +3856,7 @@ async def admin_dashboard(admin=Depends(require_admin), time_zone: str = "UTC"):
         })
     if "incidents.manage" in permissions:
         result["open_incidents"] = await db.incidents.count_documents({
-            **unassigned_incident_filter, "status": {"$in": ["submitted", "open", "under_review", "escalated"]},
+            **unassigned_incident_filter, "status": {"$in": _OPEN_INCIDENTS},
         })
         result["recent_incidents"] = await db.incidents.find(
             unassigned_incident_filter,
@@ -4312,19 +4342,43 @@ async def admin_delete_announcement(ann_id: str, admin=Depends(require_admin)):
 @api.get("/admin/incidents")
 async def admin_list_incidents(
     admin=Depends(require_admin),
-    inc_status: Optional[str] = Query(None, alias="status"),
+    inc_status: Annotated[Optional[str], Query(alias="status", max_length=30)] = None,
+    severity: Optional[Literal["low", "medium", "high", "critical"]] = None,
+    mine: bool = False,
+    search: Annotated[Optional[str], Query(max_length=120)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+    before: InboxCursor = None,
 ):
     assigned_sites = await assigned_site_ids(admin, include_inactive=True)
     assigned_projects = await assigned_project_ids(admin, include_inactive=True)
-    q = manager_record_filter(assigned_sites, assigned_projects, allow_unassigned=True)
-    if inc_status: q["status"] = inc_status
-    items = await db.incidents.find(
-        q, _INCIDENT_LIST,
-    ).sort("created_at", -1).to_list(200)
+    audience = manager_record_filter(assigned_sites, assigned_projects, allow_unassigned=True)
+    filters = {}
+    if inc_status == "unresolved":
+        filters["status"] = {"$in": _OPEN_INCIDENTS}
+    elif inc_status:
+        if inc_status not in _INCIDENT_STATUSES:
+            raise HTTPException(422, "Unknown incident status")
+        filters["status"] = inc_status
+    if severity:
+        filters["severity"] = severity
+    if mine:
+        filters["assigned_to"] = admin["id"]
+    if search and search.strip():
+        term = {"$regex": re.escape(search.strip()), "$options": "i"}
+        sites = await db.sites.distinct("id", {"id": {"$in": assigned_sites}, "name": term})
+        projects = await db.projects.distinct("id", {"id": {"$in": assigned_projects}, "name": term})
+        filters["$or"] = [{"id": search.strip()}, {"user_name": term}, {"type": term},
+                          {"site_id": {"$in": sites}}, {"project_id": {"$in": projects}}]
+    # Full witness, attestation and review details load only when a manager opens the report.
+    summary = {"_id": 0, **dict.fromkeys((
+        "id", "user_id", "user_name", "type", "severity", "site_id", "project_id", "status",
+        "created_at", "revision", "assigned_to", "assigned_name", "photo_media.id",
+    ), 1)}
+    items, cursor = await inbox.page(db.incidents, audience, "created_at", limit, before, summary, filters)
     for inc in items:
         inc["photo_ids"] = [m["id"] for m in inc.pop("photo_media", None) or [] if m.get("id")]
     await attach_assignment_names(items, assigned_sites)
-    return {"incidents": items}
+    return {"incidents": items, "next_cursor": cursor}
 
 
 @api.put("/admin/incidents/{inc_id}")
@@ -5074,7 +5128,7 @@ async def record_sos(body, user, request_id, session):
         "type": "incident",
         "site_id": site_id,
         "project_id": project_id,
-        "description": f"SOS ALERT triggered by {user['full_name']}. GPS: {location_text}. {body.message or ''}".strip(),
+        "description": _SOS_INCIDENT_DESCRIPTION,
         "severity": "critical",
         "witness_name": None,
         "witness_contact": None,
@@ -5221,7 +5275,7 @@ async def resolve_sos(alert_id: str, admin=Depends(require_admin)):
 # INCIDENT LIFECYCLE
 # ============================================================
 
-_INCIDENT_STATUSES = {"submitted", "open", "under_review", "escalated", "resolved", "closed"}
+_INCIDENT_STATUSES = {*_OPEN_INCIDENTS, "resolved", "closed"}
 
 
 @api.patch("/incidents/{inc_id}/status")
@@ -5241,59 +5295,88 @@ async def apply_incident_review(inc_id: str, body: IncidentStatusIn, admin: dict
     await require_manager_record_access(
         admin, inc.get("site_id"), inc.get("project_id"), allow_unassigned=True,
     )
-    now = now_utc()
-    update: dict = {"status": body.status, "updated_at": iso(now), "last_updated_by": admin["id"]}
-    update.update({"reviewed_by": admin["id"], "reviewed_at": iso(now)})
-    if review_notes:
-        update["review_notes"] = review_notes
-    if body.assigned_to:
-        update["assigned_to"] = body.assigned_to
-    note_entry = {"ts": iso(now), "by": admin["full_name"], "status": body.status, "note": body.note}
     revision = inc.get("revision", 0)
     if body.expected_revision != revision:
         raise HTTPException(409, "The incident changed. Reopen the report before reviewing it.")
+    note = (body.note or "").strip()
+    private = (review_notes or body.internal_note or "").strip()
+    reassign = "assigned_to" in body.model_fields_set and body.assigned_to != inc.get("assigned_to")
+    publish = body.status != inc.get("status") or bool(note)
+    if not publish and not reassign and not private:
+        raise HTTPException(422, "Choose a change or enter a note.")
+    stamp = iso(now_utc())
+    actor = admin.get("full_name") or "Manager"
 
     async def review(session):
+        await require_manager_record_access(
+            admin, inc.get("site_id"), inc.get("project_id"), allow_unassigned=True, session=session,
+        )
+        update = {"status": body.status, "updated_at": stamp, "last_updated_by": admin["id"],
+                  "reviewed_by": admin["id"], "reviewed_at": stamp}
+        internal = {"ts": stamp, "by": actor, "by_id": admin["id"], "revision": revision + 1}
+        if private:
+            update["review_notes"] = private
+            internal["note"] = private
+        if reassign:
+            name = None
+            if body.assigned_to:
+                eligible = await incident_reviewers(inc, session)
+                manager = next((item for item in eligible if item["id"] == body.assigned_to), None)
+                if not manager:
+                    raise HTTPException(409, "Choose an active reviewer with access to this assignment.")
+                name = manager.get("full_name") or "Manager"
+            update.update(assigned_to=body.assigned_to, assigned_name=name)
+            internal.update(previous_owner=inc.get("assigned_to"), assigned_to=body.assigned_to, assigned_name=name)
+        events = {}
+        if private or reassign:
+            history = [internal]
+            if inc.get("review_notes") and not inc.get("internal_history"):
+                history.insert(0, {"ts": inc.get("reviewed_at"), "by": "Previous reviewer",
+                                   "note": inc["review_notes"], "revision": revision})
+            events["internal_history"] = {"$each": history}
+        if publish:
+            events["audit_trail"] = {"ts": stamp, "by": actor, "status": body.status, "note": note or None}
         result = await db.incidents.find_one_and_update(
             {"id": inc_id, "revision": inc.get("revision")},
-            {"$set": update, "$push": {"audit_trail": note_entry}, "$inc": {"revision": 1}},
+            {"$set": update, "$push": events, "$inc": {"revision": 1}},
             projection=_INCIDENT_DETAIL, return_document=ReturnDocument.AFTER, session=session,
         )
         if not result:
             raise HTTPException(409, "The incident changed. Reopen the report before reviewing it.")
-        label = body.status.replace("_", " ")
-        await notif.save_inapp(
-            db, [inc["user_id"]], f"Incident {label.title()}",
-            f"Your report is now {label}. {body.note or ''}".strip(),
-            category="incident", link=f"/incidents/{inc_id}", session=session, required=True,
-        )
-        if body.status == "resolved":
-            await enqueue_job(db, "push", {"recipients": [inc["user_id"]]},
-                              f"incident:{inc_id}:review:{revision + 1}", session=session)
-        return result
+        if publish:
+            label = body.status.replace("_", " ")
+            await notif.save_inapp(
+                db, [inc["user_id"]], f"Incident {label.title()}",
+                f"Your report is now {label}. {note}".strip(),
+                category="incident", link=f"/incidents/{inc_id}", session=session, required=True,
+            )
+            if body.status == "resolved" and inc.get("status") != "resolved":
+                await enqueue_job(db, "push", {"recipients": [inc["user_id"]]},
+                                  f"incident:{inc_id}:review:{revision + 1}", session=session)
+        return protect_sos_details(result)
 
     return await schedules.run(review)
 
 
 @api.get("/incidents/{inc_id}")
 async def get_incident(inc_id: str, user=Depends(get_current_user)):
+    manager = user["role"] == "admin"
     q: dict = {"id": inc_id}
-    if user["role"] == "admin":
+    if manager:
         enforce_manager_permission(user, "incidents.manage")
     else:
         q["user_id"] = user["id"]
-    inc = await db.incidents.find_one(
-        q, _INCIDENT_DETAIL,
-    )
+    inc = await db.incidents.find_one(q, _INCIDENT_LIST if manager else _GUARD_INCIDENT)
     if not inc:
         raise HTTPException(404, "Incident not found")
-    if user["role"] == "admin":
+    if manager:
         await require_manager_record_access(
             user, inc.get("site_id"), inc.get("project_id"), allow_unassigned=True,
         )
-    else:
-        inc.pop("review_notes", None)
-    return inc
+        inc["photo_ids"] = [m["id"] for m in inc.pop("photo_media", None) or [] if m.get("id")]
+        inc["reviewers"] = await incident_reviewers(inc)
+        await attach_assignment_names([inc], await assigned_site_ids(user, include_inactive=True))
+    return protect_sos_details(inc)
 
 
 # ============================================================

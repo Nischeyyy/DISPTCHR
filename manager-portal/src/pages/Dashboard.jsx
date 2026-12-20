@@ -56,7 +56,7 @@ export default function Dashboard() {
 function DashboardContent({ data, user }) {
   const navigate = useNavigate();
   const can = key => hasManagerPermission(user, MANAGER_PERMISSIONS[key]);
-  const action = (key, label) => can(key) ? { label, run: () => navigate('/' + key) } : undefined;
+  const action = (key, label, path = '/' + key) => can(key) ? { label, run: () => navigate(path) } : undefined;
   const series = (data.shift_activity ?? []).map(day => ({
     date: day.date, first: day.sites, second: day.projects,
   }));
@@ -72,7 +72,7 @@ function DashboardContent({ data, user }) {
     {
       title: 'Clocked in', icon: Clock, value: data.active_clocked, caption: 'Active timeclock entries',
       action: action('timeclock', 'Open timeclock'),
-      chips: incidents ? [{ label: 'Open incidents', value: data.open_incidents, action: action('incidents', 'Open incidents') }] : [],
+      chips: incidents ? [{ label: 'Open incidents', value: data.open_incidents, action: action('incidents', 'Open incidents', '/incidents?status=unresolved') }] : [],
     },
     {
       title: 'Guards', icon: Users, value: data.total_guards, caption: 'Guards on assigned shifts',
@@ -106,7 +106,7 @@ function DashboardContent({ data, user }) {
           const status = (incident.status || 'Unknown').replaceAll('_', ' ').replace(/^./, s => s.toUpperCase());
           return {
             id: incident.id, status, order: Date.parse(incident.created_at) || 0,
-            cells: [<Link key={incident.id} to="/incidents">{incident.title || incident.type}</Link>,
+            cells: [<Link key={incident.id} to={'/incidents?report=' + encodeURIComponent(incident.id)}>{incident.title || incident.type}</Link>,
               <span key="status" className="forest-status">{status}</span>,
               incident.created_at ? format(new Date(incident.created_at), 'MMM d, HH:mm') : '—'],
           };
