@@ -87,3 +87,11 @@ test("inbox history encodes scoped cursors and announcement links only open app 
   assert.equal(client.notificationTarget({ category: "swap" }).pathname, "/shift-swaps");
   assert.equal(client.notificationTarget({ category: "payroll" }).pathname, "/payroll");
 });
+
+test("attendance links open only the selected record within the guard app", () => {
+  const { notificationTarget } = loadNotifications();
+  const notice = { category: "timeclock", timeclock_id: "record-1", link: "https://example.invalid" };
+  assert.equal(notificationTarget(notice).pathname, "/time-history");
+  assert.equal(notificationTarget(notice).params.entryId, "record-1");
+  assert.equal(notificationTarget({ ...notice, timeclock_id: "../other" }), null);
+});

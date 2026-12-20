@@ -4,8 +4,9 @@ export type AppNotification = {
   id: string;
   title: string;
   body: string;
-  category: 'sos' | 'shift' | 'payroll' | 'announcement' | 'swap' | 'incident' | 'general' | 'community';
+  category: 'timeclock' | 'sos' | 'shift' | 'payroll' | 'announcement' | 'swap' | 'incident' | 'general' | 'community';
   announcement_id?: string;
+  timeclock_id?: string;
   sos_alert_id?: string;
   shift_id?: string;
   shift_start?: string;
@@ -22,6 +23,10 @@ export function notificationTarget(item: AppNotification) {
   if (item.category === 'sos' && item.sos_alert_id &&
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.sos_alert_id)) {
     return { pathname: '/sos', params: { alertId: item.sos_alert_id } } as const;
+  }
+  if (item.category === 'timeclock' && item.timeclock_id &&
+      /^[a-zA-Z0-9_-]{1,100}$/.test(item.timeclock_id)) {
+    return { pathname: '/time-history', params: { entryId: item.timeclock_id } } as const;
   }
   if (item.category === 'announcement') {
     if (item.announcement_id && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.announcement_id)) {

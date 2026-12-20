@@ -1162,6 +1162,10 @@ async def ensure_indexes():
         partialFilterExpression={"request_id": {"$type": "string"}},
     )
     await db.timeclock.create_index("id", unique=True)
+    for key in ("user_id", "site_id", "project_id"):
+        await db.timeclock.create_index([(key, 1), ("clock_in", -1), ("id", -1)])
+    await db.timeclock_adjustments.create_index([("entry_id", 1), ("revision", 1)], unique=True)
+    await db.timeclock_adjustments.create_index([("entry_id", 1), ("changed_at", -1), ("id", -1)])
     await db.master_approvals.create_index("sequence", unique=True)
     await db.master_approvals.create_index("entry_id", unique=True)
     await db.timeclock.create_index([("shift_id", 1), ("clock_out", 1)])
@@ -1572,6 +1576,12 @@ async def reset_password(request: Request, body: ResetPasswordIn):
 # The live map is the only manager view that can expose duty pings.
 DUTY_PING_FIELDS = ("last_ping_lat", "last_ping_lng", "last_ping_accuracy_m", "last_ping_ts")
 NO_DUTY_PINGS = dict.fromkeys(DUTY_PING_FIELDS, 0)
+# Attendance history must never return location fixes, media, internal notes or actor IDs.
+GUARD_CLOCK_FIELDS = {"_id": 0, **dict.fromkeys((
+    "id", "shift_id", "site_id", "project_id", "revision", "clock_in", "clock_out", "breaks",
+    "hours_worked", "manually_adjusted", "adjusted_at", "master_approved_at",
+), 1)}
+ACTIVE_CLOCK_FIELDS = {**GUARD_CLOCK_FIELDS, "geofence_ok": 1, "geofence_distance_m": 1, "late_clock_in": 1}
 
 
 @api.get("/settings")
@@ -1925,8 +1935,7 @@ async def dashboard(request: Request, user=Depends(get_current_user), time_zone:
     uid = user["id"]
     _, today_end = local_period(now, time_zone)
     active_clock = await db.timeclock.find_one(
-        {"user_id": uid, "clock_out": None},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+        {"user_id": uid, "clock_out": None}, ACTIVE_CLOCK_FIELDS,
     )
     # A clocked-in overnight assignment takes precedence over today's next start.
     today_shift = None
@@ -2053,8 +2062,7 @@ async def schedule_stats(user=Depends(get_current_user), time_zone: str = "UTC",
         "instructions_acknowledged": False, "start": {"$gte": iso(now)},
     })
     active_clock = await db.timeclock.find_one(
-        {"user_id": user["id"], "clock_out": None},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+        {"user_id": user["id"], "clock_out": None}, ACTIVE_CLOCK_FIELDS,
     )
     return {
         "week_hours": round(week_hours, 1),
@@ -2274,7 +2282,7 @@ async def timeclock_status(
 ):
     active = await db.timeclock.find_one(
         {"user_id": user["id"], "clock_out": None},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
+        {**ACTIVE_CLOCK_FIELDS, "clock_in_lat": 1, "clock_in_lng": 1},
     )
     if active:
         active.setdefault("revision", 0)
@@ -2437,12 +2445,32 @@ async def break_action(body: BreakIn, user=Depends(get_current_user)):
 
 
 @api.get("/timeclock/history")
-async def timeclock_history(user=Depends(get_current_user), limit: int = 20):
-    entries = await db.timeclock.find(
-        {"user_id": user["id"]},
-        {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
-    ).sort("clock_in", -1).to_list(limit)
-    return {"entries": entries}
+async def timeclock_history(user=Depends(get_current_user), limit: InboxLimit = 20,
+                            before: InboxCursor = None, entry_id: InboxCursor = None):
+    entries, cursor = await inbox.page(
+        db.timeclock, {"user_id": user["id"]}, "clock_in", limit, before, GUARD_CLOCK_FIELDS,
+        {"id": entry_id} if entry_id else None,
+    )
+    await attach_assignment_names(entries, [e["site_id"] for e in entries if e.get("site_id")])
+    return {"entries": entries, "next_cursor": cursor}
+
+
+async def adjustment_page(entry_id, before, *, manager=False):
+    fields = {"_id": 0, "id": 1, "revision": 1, "changed_at": 1, "before": 1, "after": 1}
+    if manager:
+        fields.update({"reason": 1, "changed_by_name": 1})
+    changes, cursor = await inbox.page(
+        db.timeclock_adjustments, {"entry_id": entry_id}, "changed_at", 20, before, fields,
+        None if manager else {"time_changed": True},
+    )
+    return {"changes": changes, "next_cursor": cursor}
+
+
+@api.get("/timeclock/history/{entry_id}/adjustments")
+async def guard_time_adjustments(entry_id: str, user=Depends(get_current_user), before: InboxCursor = None):
+    if not await db.timeclock.find_one({"id": entry_id, "user_id": user["id"]}, {"_id": 1}):
+        raise HTTPException(404, "Time entry not found")
+    return await adjustment_page(entry_id, before)
 
 
 # ============================================================
@@ -4733,22 +4761,56 @@ async def admin_list_timeclock(
     admin=Depends(require_admin),
     user_id: Optional[str] = None,
     active_only: bool = False,
+    state: Literal["all", "active", "pending", "approved"] = "all",
+    search: Annotated[Optional[str], Query(max_length=120)] = None,
+    before: InboxCursor = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
 ):
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
-    q = manager_record_filter(allowed_site_ids, allowed_project_ids)
-    if user_id: q["user_id"] = user_id
-    if active_only: q["clock_out"] = None
-    entries = await db.timeclock.find(
-        q, {**NO_DUTY_PINGS, "_id": 0, "selfie_in": 0, "selfie_out": 0},
-    ).sort("clock_in", -1).to_list(200)
+    audience = manager_record_filter(allowed_site_ids, allowed_project_ids)
+    filters = []
+    if user_id:
+        filters.append({"user_id": user_id})
+    if active_only or state == "active":
+        filters.append({"clock_out": None})
+    if state == "pending":
+        filters.append({"clock_out": {"$ne": None}, "master_approved_at": None})
+    elif state == "approved":
+        filters.append({"master_approved_at": {"$ne": None}})
+    if search and search.strip():
+        term = {"$regex": re.escape(search.strip()), "$options": "i"}
+        guards = await db.users.distinct("id", {"role": "employee", "full_name": term})
+        sites = await db.sites.distinct("id", {"id": {"$in": allowed_site_ids}, "name": term})
+        projects = await db.projects.distinct("id", {"id": {"$in": allowed_project_ids}, "name": term})
+        filters.append({"$or": [{"user_id": {"$in": guards}}, {"site_id": {"$in": sites}},
+                                {"project_id": {"$in": projects}}]})
+    entries, cursor = await inbox.page(
+        db.timeclock, audience, "clock_in", limit, before,
+        {**GUARD_CLOCK_FIELDS, "user_id": 1, "notes": 1, "selfie_in_media": 1, "selfie_out_media": 1},
+        {"$and": filters} if filters else None,
+    )
     for entry in entries:
         entry["selfie_captures"] = [
             capture for field, capture in (("selfie_in_media", "clock-in"), ("selfie_out_media", "clock-out"))
             if entry.pop(field, None)
         ]
     await attach_assignment_names(entries, allowed_site_ids, include_guard=True)
-    return {"entries": entries}
+    return {"entries": entries, "next_cursor": cursor}
+
+
+@api.get("/admin/timeclock/{entry_id}/adjustments")
+async def manager_time_adjustments(entry_id: str, admin=Depends(require_admin), before: InboxCursor = None):
+    entry = await db.timeclock.find_one({"id": entry_id}, {"site_id": 1, "project_id": 1})
+    if not entry:
+        raise HTTPException(404, "Time entry not found")
+    await require_manager_record_access(admin, entry.get("site_id"), entry.get("project_id"))
+    return await adjustment_page(entry_id, before, manager=True)
+
+
+async def notify_attendance(entry, title, session):
+    await notif.save_inapp(db, [entry["user_id"]], title, "Open your time record to review the hours.",
+                           category="timeclock", timeclock_id=entry["id"], session=session, required=True)
 
 
 class ApproveTimeIn(BaseModel):
@@ -4776,6 +4838,7 @@ async def approve_time(entry_id: str, body: ApproveTimeIn, admin=Depends(require
     approved_at = iso(now_utc())
 
     async def approve(session):
+        await require_manager_record_access(admin, entry.get("site_id"), entry.get("project_id"), session=session)
         result = await db.timeclock.update_one(
             {"id": entry_id, "revision": entry.get("revision"), "master_approved_at": None},
             {"$set": {"master_approved_at": approved_at}, "$inc": {"revision": 1}}, session=session)
@@ -4792,6 +4855,8 @@ async def approve_time(entry_id: str, body: ApproveTimeIn, admin=Depends(require
             "project": (project or site or {}).get("name"), "clock_in": entry["clock_in"],
             "clock_out": entry["clock_out"], "hours": entry["hours_worked"],
         }, session=session)
+
+        await notify_attendance(entry, "Hours approved", session)
 
     await schedules.run(approve)
     return {"approved_at": approved_at}
@@ -4839,48 +4904,78 @@ async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, ad
     await require_manager_record_access(admin, current.get("site_id"), current.get("project_id"))
     if current.get("master_approved_at"):
         raise HTTPException(409, "Approved time is locked. Submit corrections through the Master Timesheet.")
-    if expected_revision is not None and expected_revision != current.get("revision", 0):
+    if expected_revision != current.get("revision", 0):
         raise HTTPException(409, "Time entry changed. Reopen the latest entry.")
-    merged = {**current, **update}
+    reason = (update.get("notes") or "").strip()
+    if not reason:
+        raise HTTPException(422, "Enter the reason for this adjustment.")
+    update["notes"] = reason
+    if "hours_worked" in update and ("clock_in" in update or "clock_out" in update):
+        raise HTTPException(422, "Adjust the clock times or the worked hours separately.")
+    if "hours_worked" in update and not current.get("clock_out"):
+        raise HTTPException(422, "Clock out before adjusting worked hours.")
+
+    def snapshot(record):
+        return {key: record.get(key) for key in ("clock_in", "clock_out", "hours_worked", "breaks")}
+
+    before = snapshot(current)
+    now = now_utc()
     if "clock_in" in update or "clock_out" in update:
+        merged = {**current, **update}
         try:
-            clock_in_at = parse_datetime_utc(merged["clock_in"])
-            clock_out_at = parse_datetime_utc(merged["clock_out"]) if merged.get("clock_out") else None
+            start = parse_datetime_utc(merged["clock_in"])
+            end = parse_datetime_utc(merged["clock_out"]) if merged.get("clock_out") else None
             if "clock_in" in update:
-                update["clock_in"] = iso(clock_in_at)
+                update["clock_in"] = iso(start)
             if "clock_out" in update:
-                if not clock_out_at:
+                if not end:
                     raise HTTPException(422, "Clock-out cannot be empty")
-                update["clock_out"] = iso(clock_out_at)
-        except (TypeError, ValueError):
-            raise HTTPException(422, "Clock-in and clock-out must be valid ISO 8601 dates")
-        if clock_out_at:
-            if clock_out_at <= clock_in_at:
+                update["clock_out"] = iso(end)
+            if start > now or (end and end > now):
+                raise HTTPException(422, "Recorded clock times cannot be in the future.")
+            if end and end <= start:
                 raise HTTPException(422, "Clock-out must be after clock-in")
+            breaks = [dict(br) for br in current.get("breaks") or []]
+            last_end = start
             break_seconds = 0.0
-            for item in merged.get("breaks") or []:
-                if not item.get("start"):
-                    continue
-                if not item.get("end"):
-                    item["end"] = iso(clock_out_at)
-                    update["breaks"] = merged["breaks"]
-                try:
-                    break_start = parse_datetime_utc(item["start"])
-                    break_end = parse_datetime_utc(item["end"])
-                except (TypeError, ValueError):
-                    continue
-                if break_start < clock_in_at or break_end > clock_out_at or break_end < break_start:
-                    raise HTTPException(422, "Recorded breaks must fall within the corrected time entry")
-                if break_end > break_start:
-                    break_seconds += (break_end - break_start).total_seconds()
-            elapsed_seconds = max(0.0, (clock_out_at - clock_in_at).total_seconds() - break_seconds)
-            update["hours_worked"] = round(elapsed_seconds / 3600, 2)
-    update.update({"manually_adjusted": True, "adjusted_by": admin["id"], "adjusted_at": iso(now_utc())})
-    await schedules.run(lambda session: schedules.update_clock(current, update, session))
-    return await db.timeclock.find_one(
-        {"id": entry_id},
-        {**NO_DUTY_PINGS, "_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
-    )
+            for br in breaks:
+                if not br.get("end") and end:
+                    br["end"] = iso(end)
+                    update["breaks"] = breaks
+                break_start = parse_datetime_utc(br["start"])
+                break_end = parse_datetime_utc(br["end"]) if br.get("end") else now
+                if break_start < last_end or break_end > (end or now) or break_end < break_start:
+                    raise HTTPException(422, "Breaks must be in order and within the corrected time entry.")
+                break_seconds += (break_end - break_start).total_seconds()
+                last_end = break_end
+            if end:
+                update["hours_worked"] = round(((end - start).total_seconds() - break_seconds) / 3600, 2)
+                if not 0 <= update["hours_worked"] <= 24:
+                    raise HTTPException(422, "Check the clock times and breaks. Worked hours must be between 0 and 24.")
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+            raise HTTPException(422, "Check the clock times and recorded breaks.")
+    after = snapshot({**current, **update})
+    time_changed = before != after
+    if not time_changed and current.get("notes") == reason:
+        raise HTTPException(422, "No changes to save.")
+    update.update({"manually_adjusted": True, "adjusted_by": admin["id"], "adjusted_at": iso(now)})
+
+    async def adjust(session):
+        await require_manager_record_access(admin, current.get("site_id"), current.get("project_id"), session=session)
+        await schedules.update_clock(current, update, session)
+        await db.timeclock_adjustments.insert_one({
+            "id": str(uuid.uuid4()), "entry_id": entry_id, "revision": expected_revision + 1,
+            "changed_by": admin["id"], "changed_by_name": admin.get("full_name") or "Manager",
+            "changed_at": iso(now), "reason": reason, "previous_note": current.get("notes"),
+            "time_changed": time_changed, "before": before, "after": after,
+        }, session=session)
+        if time_changed:
+            await notify_attendance(current, "Time entry adjusted", session)
+        return await db.timeclock.find_one(
+            {"id": entry_id}, {**GUARD_CLOCK_FIELDS, "user_id": 1, "notes": 1}, session=session,
+        )
+
+    return await schedules.run(adjust)
 
 
 @api.get("/admin/timeclock/{entry_id}/selfies/{capture}")

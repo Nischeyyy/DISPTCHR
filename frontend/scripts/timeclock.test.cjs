@@ -85,3 +85,16 @@ test("browser selfies use the same raw body as native and enforce the API limit 
   assert.throws(() => clockPhoto("data:text/plain;base64," + body), /read/);
   assert.throws(() => clockPhoto(null), /read/);
 });
+
+test("history pages and exact time entry links keep identifiers separate", async () => {
+  const paths = [];
+  const clock = setup(path => paths.push(path));
+  await clock.timeHistory(undefined, "item&2");
+  await clock.timeHistory("id&3", "old");
+  await clock.timeAdjustments("id&3", "edit#4");
+  assert.deepEqual(paths, [
+    "/timeclock/history?limit=15&before=item%262",
+    "/timeclock/history?limit=15&entry_id=id%263",
+    "/timeclock/history/id%263/adjustments?before=edit%234",
+  ]);
+});

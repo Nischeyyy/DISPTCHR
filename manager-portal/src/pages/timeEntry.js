@@ -17,3 +17,27 @@ export function timeEntryChanges(entry, form) {
   if ((entry.notes ?? '') !== form.notes) changes.notes = form.notes;
   return changes;
 }
+
+export function timeclockQuery(state, search, before) {
+  const params = new URLSearchParams({ limit: '25', state });
+  if (search.trim()) params.set('search', search.trim());
+  if (before) params.set('before', before);
+  return '?' + params.toString();
+}
+
+export function adjustmentPayload(entry, form) {
+  const notes = form.notes.trim();
+  if (!notes) throw new Error('Enter a reason for this adjustment.');
+  const changes = timeEntryChanges(entry, form);
+  if (form.override) {
+    if (!entry.clock_out || changes.clock_in || changes.clock_out) {
+      throw new Error('Adjust worked hours separately from the clock times after clock-out.');
+    }
+    const hours = Number(form.hours);
+    if (!String(form.hours).trim() || !Number.isFinite(hours) || hours < 0 || hours > 24) {
+      throw new Error('Enter worked hours between 0 and 24.');
+    }
+    changes.hours_worked = hours;
+  }
+  return { ...changes, notes, expected_revision: entry.revision ?? 0 };
+}

@@ -1289,3 +1289,97 @@ def test_announcement_publish_ack_withdraw_and_retry(replica, monkeypatch):
             await server.admin_create_announcement(body, ADMIN)
         assert err.value.status_code == 409
     exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_timeclock_beyond_first_200_entries_and_project_scope(replica, monkeypatch):
+    async def scenario(db):
+        await db.users.update_one({"id": "b"}, {"$set": {"full_name": "River (R.)"}})
+        await db.projects.insert_one({"id": "hidden", "name": "Hidden", "assignment_scope": "selected",
+                                      "site_id": "site", "manager_ids": ["other"]})
+        await db.timeclock.insert_many([{
+            "id": f"c{i:03}", "user_id": "b" if i == 0 else "a", "clock_in": START,
+            "clock_out": END, "hours_worked": 8, "site_id": "site",
+            "project_id": "hidden" if i == 7 else None,
+            "master_approved_at": END if i > 0 else None,
+            "selfie_in_media": {"storage_key": "private"}, "last_ping_lat": 42,
+            "clock_in_lat": 42, "notes": "internal reason", "adjusted_by": "manager",
+        } for i in range(254)])
+        page = await server.admin_list_timeclock(ADMIN)
+        assert len(page["entries"]) == 200 and page["next_cursor"]
+        older = await server.admin_list_timeclock(ADMIN, before=page["next_cursor"])
+        assert len(older["entries"]) == 53 and not older["next_cursor"]
+        seen = [e["id"] for e in page["entries"] + older["entries"]]
+        assert len(set(seen)) == 253 and "c007" not in seen
+        for query in [{"search": "river (r.)"}, {"state": "pending", "search": "Site"}, {"user_id": "b"}]:
+            result = await server.admin_list_timeclock(ADMIN, **query)
+            item, = result["entries"]
+            assert item["id"] == "c000" and item["selfie_captures"] == ["clock-in"]
+            assert "storage_key" not in str(item) and "clock_in_lat" not in item
+        assert not (await server.admin_list_timeclock(ADMIN, search=".*"))["entries"]
+        assert not (await server.admin_list_timeclock(ADMIN, search="Hidden"))["entries"]
+        with pytest.raises(HTTPException) as denied:
+            await server.admin_list_timeclock(ADMIN, before="c007")
+        assert denied.value.status_code == 404
+        with pytest.raises(HTTPException) as denied:
+            await server.manager_time_adjustments("c007", ADMIN)
+        assert denied.value.status_code == 403
+        guard = {"id": "a"}
+        first = await server.timeclock_history(guard, limit=3)
+        second = await server.timeclock_history(guard, limit=3, before=first["next_cursor"])
+        assert [e["id"] for e in first["entries"] + second["entries"]] == [f"c{i}" for i in range(253, 247, -1)]
+        assert not any(key in str(first) for key in ("storage_key", "notes", "adjusted_by", "lat", "selfie"))
+        assert not (await server.timeclock_history(guard, entry_id="c000"))["entries"]
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_timeclock_corrections_preserve_breaks_notify_and_lock(replica, monkeypatch):
+    async def scenario(db):
+        owner = {"id": "a"}
+        await db.timeclock.insert_one({"id": "clock", "user_id": "a", "site_id": "site", "shift_id": "duty",
+                                       "clock_in": "2024-12-10T13:00:00+00:00", "revision": 0,
+                                       "clock_out": "2024-12-10T21:00:00+00:00", "hours_worked": 7.5,
+                                       "breaks": [{"start": "2024-12-10T15:00:00+00:00",
+                                                   "end": "2024-12-10T15:30:00+00:00"}]})
+        await db.shifts.insert_one({"id": "duty", "user_id": "a", "status": "completed", "hours_worked": 7.5})
+        async def change(revision=0, reason="Signed log", **fields):
+            body = server.AdminUpdateTimeclockIn(expected_revision=revision, notes=reason, **fields)
+            return await server.admin_update_timeclock("clock", body, ADMIN)
+        for request in (change(reason="  ", hours_worked=7), change(clock_in="2024-12-10T16:00:00Z"),
+                        change(None, hours_worked=7), change(hours_worked=7, clock_out="2024-12-10T20:00:00Z")):
+            with pytest.raises(HTTPException) as err:
+                await request
+            assert err.value.status_code in (409, 422)
+        with monkeypatch.context() as patch:
+            patch.setattr(server.notif, "save_inapp", AsyncMock(side_effect=RuntimeError("offline")))
+            with pytest.raises(RuntimeError):
+                await change(hours_worked=7)
+        assert await db.timeclock_adjustments.count_documents({}) == 0
+        assert (await db.shifts.find_one({"id": "duty"}))["hours_worked"] == 7.5
+        result = await change(clock_out="2024-12-10T21:15:00Z")
+        assert result["hours_worked"] == 7.75 and result["revision"] == 1
+        await change(1, "Confirmed by dispatch")
+        assert await db.notifications.count_documents({"timeclock_id": "clock"}) == 1
+        assert len((await server.manager_time_adjustments("clock", ADMIN))["changes"]) == 2
+        change_row, = (await server.guard_time_adjustments("clock", owner))["changes"]
+        assert change_row["before"]["hours_worked"] == 7.5 and change_row["after"]["hours_worked"] == 7.75
+        assert "reason" not in change_row and "changed_by_name" not in change_row
+        with pytest.raises(HTTPException) as denied:
+            await server.guard_time_adjustments("clock", {"id": "b"})
+        assert denied.value.status_code == 404
+        approval = server.ApproveTimeIn(expected_revision=2)
+        with monkeypatch.context() as patch:
+            patch.setattr(server.notif, "save_inapp", AsyncMock(side_effect=RuntimeError("offline")))
+            with pytest.raises(RuntimeError):
+                await server.approve_time("clock", approval, ADMIN)
+        assert await db.master_approvals.count_documents({}) == 0
+        await server.approve_time("clock", approval, ADMIN)
+        assert not (await server.admin_list_timeclock(ADMIN, state="pending"))["entries"]
+        assert (await server.timeclock_history(owner))["entries"][0]["master_approved_at"]
+        assert (await db.master_approvals.find_one({"entry_id": "clock"}))["hours"] == 7.75
+        for request in (change(3, hours_worked=7), server.approve_time("clock", approval, ADMIN)):
+            with pytest.raises(HTTPException) as conflict:
+                await request
+            assert conflict.value.status_code == 409
+        assert await db.master_approvals.count_documents({}) == 1
+        assert await db.notifications.count_documents({"user_id": "a", "timeclock_id": "clock"}) == 2
+    exercise(replica, monkeypatch, scenario, real_inbox=True)

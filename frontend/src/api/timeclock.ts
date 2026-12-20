@@ -52,3 +52,38 @@ export function clockPhoto(value: string | null | undefined) {
   if (body.length > 500_000) throw new Error("The selfie is too large. Retake it at a lower resolution.");
   return body;
 }
+
+export type RecordedTimes = {
+  clock_in: string;
+  clock_out?: string | null;
+  hours_worked?: number | null;
+  breaks?: ActiveClock["breaks"] | null;
+};
+
+export type TimeRecord = RecordedTimes & {
+  id: string;
+  project?: { name: string } | null;
+  site?: { name: string } | null;
+  manually_adjusted?: boolean;
+  master_approved_at?: string;
+};
+
+export type TimeAdjustment = {
+  id: string;
+  changed_at: string;
+  before: RecordedTimes;
+  after: RecordedTimes;
+};
+
+export function timeHistory(entryId?: string, before?: string) {
+  const filter = entryId ? "&entry_id=" + encodeURIComponent(entryId)
+    : before ? "&before=" + encodeURIComponent(before) : "";
+  return api<{ entries: TimeRecord[]; next_cursor: string | null }>(
+    "/timeclock/history?limit=15" + filter, { timeoutMs: 10000 });
+}
+
+export function timeAdjustments(entryId: string, before?: string) {
+  return api<{ changes: TimeAdjustment[]; next_cursor: string | null }>(
+    "/timeclock/history/" + encodeURIComponent(entryId) + "/adjustments" +
+      (before ? "?before=" + encodeURIComponent(before) : ""), { timeoutMs: 10000 });
+}

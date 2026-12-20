@@ -36,6 +36,7 @@ const CATEGORY: Record<string, { icon: string; color: string; label: string }> =
   sos:          { icon: 'warning',         color: '#AC1C27', label: 'SOS' },
   shift:        { icon: 'calendar',        color: '#184BB0', label: 'Shift' },
   community:    { icon: 'chatbubbles',     color: '#095F57', label: 'Community' },
+  timeclock:    { icon: 'time-outline',    color: '#414149', label: 'Time clock' },
   payroll:      { icon: 'cash-outline',    color: '#056040', label: 'Payroll' },
   announcement: { icon: 'megaphone',       color: '#834300', label: 'Announcement' },
   swap:         { icon: 'repeat',          color: '#6433AD', label: 'Swap' },

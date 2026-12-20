@@ -127,7 +127,7 @@ async def save_inapp(
     link: Optional[str] = None,
     *, session=None, required: bool = False, sos_alert_id: Optional[str] = None,
     shift: Optional[dict] = None, former_start: Optional[str] = None,
-    announcement_id: Optional[str] = None,
+    announcement_id: Optional[str] = None, timeclock_id: Optional[str] = None,
 ) -> None:
     """Persist in-app notification records for one or more users."""
     if not user_ids:
@@ -141,6 +141,7 @@ async def save_inapp(
             "body": body,
             "category": category,
             "link": link,
+            **({"timeclock_id": timeclock_id} if timeclock_id else {}),
             **({"announcement_id": announcement_id} if announcement_id else {}),
             **({"sos_alert_id": sos_alert_id} if sos_alert_id else {}),
             **({"shift_id": shift["id"], "shift_start": shift["start"],

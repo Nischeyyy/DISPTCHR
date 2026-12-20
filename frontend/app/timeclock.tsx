@@ -320,6 +320,12 @@ export default function TimeClock() {
           <Ionicons name="chevron-back" size={26} color={theme.colors.text} />
         </Pressable>
         <Text style={styles.title}>Time Clock</Text>
+        {step === "idle" && !busy && !pending && (
+          <Pressable accessibilityRole="button" accessibilityLabel="Time history" onPress={() => router.push("/time-history")}
+            style={{ marginLeft: "auto", minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }}>
+            <Text style={{ color: theme.colors.text, fontWeight: "600" }}>History</Text>
+          </Pressable>
+        )}
       </View>
 
       {notice && <Text accessibilityLiveRegion="polite" style={styles.notice}>{notice}</Text>}

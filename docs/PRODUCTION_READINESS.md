@@ -76,6 +76,10 @@ For production Ds Panel, use a separate migration job with `DATABASE_DIRECT_URL`
 
 ### Master Timesheet recovery
 
+Manager Portal → Timeclock searches assigned records across all pages. The Awaiting approval filter includes closed entries until a manager approves them. A corrected clock interval recomputes worked hours from the recorded breaks. A separate manual hours adjustment preserves the clock times. Require a fresh revision and an internal reason for each adjustment. Production transactions record the previous and new values, update the shift, and notify the guard of time changes. Note-only edits are private. Stored approvals remain locked. Corrections after approval belong in the Master Timesheet.
+
+Guards can open their own records through Profile → Time history, Time Clock → History or an attendance alert. These show manager approvals, not subsequent director decisions or payroll status. Historical adjustments made before this release have no reconstructed change log. Back up and restore the timeclock_adjustments collection with the rest of the workforce database. Confirm manager authority for manual hours and the retention policy for adjustment evidence before launch.
+
 Deploy the workforce API before enabling synchronization on the paired panel release. The signed approval feed reads the sequence counter, latest record, prior approval and next page from one database snapshot. An ahead-of-source request returns 409. Missing records within the requested window or a counter mismatch return 503. After restoring either database, check the paired backup and approval sequence before accepting more work. Never reset the counter or delete approvals to clear a sync error.
 
 ### Scheduling consistency

@@ -845,10 +845,22 @@ class TestTimeClock:
             assert "storage_key" not in str(row)
             assert row["breaks"][-1]["end"] == row["clock_out"]
             adjust_url = f"{BASE_URL}/api/admin/timeclock/{row['id']}"
+            history_url = f"{BASE_URL}/api/timeclock/history"
+            expect(session.get(history_url + "?limit=0", headers=guard_headers), 422)
+            expect(media_manager.get(f"{BASE_URL}/api/admin/timeclock?limit=201"), 422)
+            expect(media_manager.put(adjust_url, json={"notes": "Missing revision"}), 409)
+            expect(media_manager.put(adjust_url, json={"expected_revision": row["revision"], "hours_worked": 6}), 422)
             adjustment = {"expected_revision": row["revision"], "notes": "Verified capture"}
             corrected = expect(media_manager.put(adjust_url, json=adjustment), 200)
             assert corrected["clock_in"] == row["clock_in"] and "storage_key" not in str(corrected)
             expect(media_manager.put(adjust_url, json=adjustment), 409)
+            changes = expect(media_manager.get(adjust_url + "/adjustments"), 200)["changes"]
+            assert changes[0]["reason"] == "Verified capture"
+            personal = expect(session.get(history_url, params={"entry_id": row["id"]}, headers=guard_headers), 200)
+            assert len(personal["entries"]) == 1 and personal["entries"][0]["id"] == row["id"]
+            assert "notes" not in personal["entries"][0] and "storage_key" not in str(personal)
+            edits = expect(session.get(history_url + "/" + row["id"] + "/adjustments", headers=guard_headers), 200)
+            assert not edits["changes"]
             if BOOTSTRAP_DISPOSABLE:
                 approve_url = f"{adjust_url}/approve"
                 revision = {"expected_revision": corrected["revision"]}
