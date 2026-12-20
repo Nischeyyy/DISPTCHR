@@ -20,6 +20,10 @@ export function notificationTarget(item: AppNotification) {
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.sos_alert_id)) {
     return { pathname: '/sos', params: { alertId: item.sos_alert_id } } as const;
   }
+  if (item.category === 'incident') {
+    const match = /^\/incidents\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.exec(item.link ?? '');
+    if (match) return { pathname: '/incidents', params: { reportId: match[1] } } as const;
+  }
   if (item.category === 'shift' && item.shift_id) {
     return { pathname: '/shift/[id]', params: { id: item.shift_id } } as const;
   }

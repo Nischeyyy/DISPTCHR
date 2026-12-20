@@ -972,3 +972,68 @@ def test_clock_action_cannot_follow_a_guard_into_another_shift(replica, monkeypa
         assert saved == await db.timeclock.find_one({"id": "first"})
 
     exercise(replica, monkeypatch, scenario)
+
+
+def test_incident_retries_and_atomic_review(replica, monkeypatch):
+    async def scenario(db):
+        await db.incidents.insert_many([{"id": "old", "user_id": "a"}, {"id": "sos", "user_id": "a"}])
+        guard = {"id": "a", "role": "employee", "full_name": "Guard A"}
+        manager = {**ADMIN, "full_name": "Manager"}
+        await db.timeclock.insert_one({"user_id": "a", "clock_out": None, "site_id": "site"})
+        body = server.IncidentIn(
+            request_id=uuid.uuid4(), type="incident", description="Gate needs repair", attested=True,
+            photos=["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="],
+        )
+        files = set()
+        both_uploaded = asyncio.Event()
+
+        async def store(path, data):
+            files.add(path)
+            if len(files) == 2:
+                both_uploaded.set()
+            await asyncio.wait_for(both_uploaded.wait(), timeout=5)
+            return {"id": "photo", "storage_key": path}
+
+        monkeypatch.setattr(server, "store_private_image", store)
+        monkeypatch.setattr(server.storage, "delete", AsyncMock(side_effect=files.remove))
+        monkeypatch.setattr(server, "scan_upload_or_reject", AsyncMock())
+        first, second = await asyncio.gather(*(server.create_incident(body, guard) for _ in range(2)))
+        assert first == second and first["site_id"] == "site"
+        assert not {"request_id", "request_digest", "photo_media"}.intersection(first)
+        report = first["id"]
+        assert files == {f"incidents/{report}"}
+        await db.timeclock.delete_many({})
+        assert await server.create_incident(body, guard) == first
+        with pytest.raises(HTTPException) as changed:
+            await server.create_incident(body.model_copy(update={"photos": []}), guard)
+        assert changed.value.status_code == 409
+        with pytest.raises(HTTPException) as wrong_site:
+            await server.create_incident(body.model_copy(update={"site_id": "site"}), {**guard, "id": "b"})
+        assert wrong_site.value.status_code == 403
+        other = await server.create_incident(body.model_copy(update={"photos": []}), {**guard, "id": "b"})
+        assert other["id"] != report
+        assert await db.incidents.count_documents({"request_id": str(body.request_id)}) == 2
+        review = server.IncidentStatusIn(status="resolved", note="Gate repaired", expected_revision=0)
+        with monkeypatch.context() as patch:
+            patch.setattr(server.notif, "save_inapp", AsyncMock(side_effect=RuntimeError("offline")))
+            with pytest.raises(RuntimeError, match="offline"):
+                await server.apply_incident_review(report, review, manager)
+        assert await server.get_incident(report, guard) == first
+        assert await db.notification_jobs.count_documents({}) == 0
+        results = await asyncio.gather(*(
+            server.apply_incident_review(report, review, manager, review_notes="Private note") for _ in range(2)
+        ), return_exceptions=True)
+        assert sum(isinstance(r, HTTPException) and r.status_code == 409 for r in results) == 1
+        saved, = [r for r in results if isinstance(r, dict)]
+        assert saved["revision"] == 1 and len(saved["audit_trail"]) == 1
+        assert "request_digest" not in saved and "request_id" not in saved
+        replay = await server.create_incident(body, guard)
+        assert replay == await server.get_incident(report, guard)
+        assert "Private note" not in str(replay)
+        notice, = await db.notifications.find({}).to_list(10)
+        assert notice["user_id"] == "a" and notice["link"] == f"/incidents/{report}"
+        assert "Gate repaired" in notice["body"] and "Private note" not in str(notice)
+        job, = await db.notification_jobs.find({}).to_list(10)
+        assert job["kind"] == "push" and job["payload"] == {"recipients": ["a"]}
+
+    exercise(replica, monkeypatch, scenario, real_inbox=True)

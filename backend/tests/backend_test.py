@@ -956,6 +956,7 @@ class TestIncidents:
     def test_create_and_list(self, session, guard_headers, media_manager):
         payload = {
             "type": "incident",
+            "request_id": str(uuid.uuid4()),
             "description": "TEST_incident description",
             "severity": "low",
             "photos": ["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="],
@@ -965,6 +966,11 @@ class TestIncidents:
         assert r.status_code == 200
         d = r.json()
         assert d["status"] == "submitted"
+        duplicate = expect(session.post(f"{BASE_URL}/api/incidents", headers=guard_headers, json=payload), 200)
+        assert duplicate == d
+        assert "request_id" not in d and "request_digest" not in d
+        expect(session.post(f"{BASE_URL}/api/incidents", headers=guard_headers,
+                            json={**payload, "severity": "high"}), 409)
         # Private media metadata must not be in the response.
         assert "photos" not in d
         assert "photo_media" not in d
@@ -1000,8 +1006,8 @@ class TestIncidents:
             expect(media_manager.patch(f"{url}/status", json=review), 200)
             expect(media_manager.patch(f"{url}/status", json=review), 409)
             legacy = f"{BASE_URL}/api/admin/incidents/{d['id']}"
-            expect(media_manager.put(legacy, json={"status": "invalid"}), 400)
-            expect(media_manager.put(legacy, json={"status": "closed", "notes": "Internal only"}), 200)
+            expect(media_manager.put(legacy, json={"status": "invalid", "expected_revision": 1}), 400)
+            expect(media_manager.put(legacy, json={"status": "closed", "expected_revision": 1, "notes": "Internal only"}), 200)
             detail = expect(session.get(url, headers=guard_headers), 200)
             assert "Internal only" not in str(detail)
             assert [event["status"] for event in detail["audit_trail"]] == ["under_review", "closed"]

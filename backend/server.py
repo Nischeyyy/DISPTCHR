@@ -42,7 +42,7 @@ from payroll_records import (
 )
 from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period, parse_datetime_utc, valid_shift_rate
 from dotenv import load_dotenv
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, StringConstraints
 import notification_reviews
 from pymongo import ReturnDocument
 from pymongo.errors import BulkWriteError, DuplicateKeyError, PyMongoError, ServerSelectionTimeoutError  # noqa: F401
@@ -803,10 +803,11 @@ class AckIn(BaseModel):
 _Photo = Annotated[str, Field(max_length=500_000)]  # ~375 KB per image
 
 class IncidentIn(BaseModel):
-    type: str = Field(max_length=50)  # incident|injury|lost_found|property_damage
+    request_id: uuid.UUID
+    type: Literal["incident", "injury", "lost_found", "property_damage"]
     site_id: Optional[str] = Field(default=None, max_length=100)
-    description: str = Field(min_length=5, max_length=5_000)
-    severity: str = Field(default="medium", max_length=20)  # low|medium|high|critical
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=5_000)]
+    severity: Literal["low", "medium", "high", "critical"] = "medium"
     witness_name: Optional[str] = Field(default=None, max_length=200)
     witness_contact: Optional[str] = Field(default=None, max_length=200)
     photos: List[_Photo] = Field(default=[], max_length=5)  # max 5 base64 images
@@ -836,7 +837,7 @@ class SOSIn(BaseModel):
 
 class IncidentStatusIn(BaseModel):
     status: str = Field(max_length=30)
-    expected_revision: Optional[int] = Field(default=None, ge=0)
+    expected_revision: int = Field(ge=0)
     note: Optional[str] = Field(default=None, max_length=2000)
     assigned_to: Optional[str] = Field(default=None, max_length=100)
 
@@ -1156,6 +1157,11 @@ async def ensure_indexes():
     )
     await db.announcements.create_index("id", unique=True)
     await db.incidents.create_index("id", unique=True)
+    # SOS and pre-upgrade incidents have no client submission key.
+    await db.incidents.create_index(
+        [("user_id", 1), ("request_id", 1)], unique=True,
+        partialFilterExpression={"request_id": {"$type": "string"}},
+    )
     await db.timeclock.create_index("id", unique=True)
     await db.master_approvals.create_index("sequence", unique=True)
     await db.master_approvals.create_index("entry_id", unique=True)
@@ -2458,8 +2464,34 @@ async def ack_announcement(ann_id: str, user=Depends(get_current_user)):
 # ============================================================
 # INCIDENTS
 # ============================================================
+_INCIDENT_LIST = {"_id": 0, "photos": 0, "signature_base64": 0, "request_id": 0, "request_digest": 0}
+_INCIDENT_DETAIL = {**_INCIDENT_LIST, "photo_media": 0}
+_GUARD_INCIDENT = {**_INCIDENT_DETAIL, "review_notes": 0}
+
+
 @api.post("/incidents")
 async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
+    key = {"user_id": user["id"], "request_id": str(body.request_id)}
+    digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+
+    async def existing_report():
+        replay_projection = {field: 0 for field in _GUARD_INCIDENT if field != "request_digest"}
+        record = await db.incidents.find_one(key, replay_projection)
+        if record and record.pop("request_digest", None) != digest:
+            raise HTTPException(409, "This submission ID has already been used for a different report.")
+        return record
+
+    # A retry after clock-out must still find the original assignment and evidence.
+    existing = await existing_report()
+    if existing:
+        return existing
+    active_timeclock = await db.timeclock.find_one(
+        {"user_id": user["id"], "clock_out": None},
+        {"_id": 0, "site_id": 1, "project_id": 1},
+    )
+    active_site_id = (active_timeclock or {}).get("site_id")
+    if body.site_id and body.site_id != active_site_id:
+        raise HTTPException(403, "The incident site does not match your active assignment")
     photo_bytes = [decode_image_base64(photo) for photo in body.photos]
     if any(photo is None for photo in photo_bytes):
         raise HTTPException(400, "Incident photos must be valid JPEG, PNG, WebP, or HEIC images")
@@ -2467,14 +2499,6 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
         scan_upload_or_reject(f"incident-photo-{index + 1}", photo)
         for index, photo in enumerate(photo_bytes) if photo is not None
     ))
-    active_timeclock = await db.timeclock.find_one(
-        {"user_id": user["id"], "clock_out": None},
-        {"_id": 0, "site_id": 1, "project_id": 1},
-    )
-    active_site_id = (active_timeclock or {}).get("site_id")
-    if body.site_id and active_site_id and body.site_id != active_site_id:
-        raise HTTPException(403, "The incident site does not match your active assignment")
-    incident_site_id = active_site_id or body.site_id
     incident_id = str(uuid.uuid4())
     stored_photos: list[dict] = []
     try:
@@ -2493,7 +2517,7 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
         "user_id": user["id"],
         "user_name": user["full_name"],
         "type": body.type,
-        "site_id": incident_site_id,
+        "site_id": active_site_id,
         "project_id": (active_timeclock or {}).get("project_id"),
         "description": body.description,
         "severity": body.severity,
@@ -2511,14 +2535,16 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
         "created_at": attested_at,
     }
     try:
-        await db.incidents.insert_one(inc)
+        await db.incidents.insert_one({**inc, **key, "request_digest": digest})
     except DuplicateKeyError:
         await asyncio.gather(
             *(storage.delete(photo["storage_key"]) for photo in stored_photos),
             return_exceptions=True,
         )
+        existing = await existing_report()
+        if existing:
+            return existing
         raise
-    inc.pop("_id", None)
     inc.pop("photo_media", None)
     return inc
 
@@ -2527,7 +2553,7 @@ async def create_incident(body: IncidentIn, user=Depends(get_current_user)):
 async def list_incidents(user=Depends(get_current_user)):
     items = await db.incidents.find(
         {"user_id": user["id"]},
-        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0, "review_notes": 0},
+        _GUARD_INCIDENT,
     ).sort("created_at", -1).to_list(50)
     return {"incidents": items}
 
@@ -3616,6 +3642,7 @@ class AdminCreateAnnouncementIn(BaseModel):
 
 class AdminUpdateIncidentIn(BaseModel):
     status: str
+    expected_revision: int = Field(ge=0)
     notes: Optional[str] = Field(default=None, max_length=2000)
 
 
@@ -4170,7 +4197,7 @@ async def admin_list_incidents(
     q = manager_record_filter(assigned_sites, assigned_projects, allow_unassigned=True)
     if inc_status: q["status"] = inc_status
     items = await db.incidents.find(
-        q, {"_id": 0, "photos": 0, "signature_base64": 0},
+        q, _INCIDENT_LIST,
     ).sort("created_at", -1).to_list(200)
     for inc in items:
         inc["photo_ids"] = [m["id"] for m in inc.pop("photo_media", None) or [] if m.get("id")]
@@ -4181,7 +4208,7 @@ async def admin_list_incidents(
 @api.put("/admin/incidents/{inc_id}")
 async def admin_update_incident(inc_id: str, body: AdminUpdateIncidentIn, admin=Depends(require_admin)):
     return await apply_incident_review(
-        inc_id, IncidentStatusIn(status=body.status), admin, review_notes=body.notes,
+        inc_id, IncidentStatusIn(status=body.status, expected_revision=body.expected_revision), admin, review_notes=body.notes,
     )
 
 
@@ -5018,7 +5045,7 @@ async def apply_incident_review(inc_id: str, body: IncidentStatusIn, admin: dict
         raise HTTPException(400, f"Invalid status. Must be one of: {', '.join(_INCIDENT_STATUSES)}")
     inc = await db.incidents.find_one(
         {"id": inc_id},
-        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+        _INCIDENT_DETAIL,
     )
     if not inc:
         raise HTTPException(404, "Incident not found")
@@ -5034,25 +5061,29 @@ async def apply_incident_review(inc_id: str, body: IncidentStatusIn, admin: dict
         update["assigned_to"] = body.assigned_to
     note_entry = {"ts": iso(now), "by": admin["full_name"], "status": body.status, "note": body.note}
     revision = inc.get("revision", 0)
-    if body.expected_revision is not None and body.expected_revision != revision:
+    if body.expected_revision != revision:
         raise HTTPException(409, "The incident changed. Reopen the report before reviewing it.")
-    result = await db.incidents.update_one(
-        {"id": inc_id, "revision": inc.get("revision")},
-        {"$set": update, "$push": {"audit_trail": note_entry}, "$inc": {"revision": 1}},
-    )
-    if not result.matched_count:
-        raise HTTPException(409, "The incident changed. Reopen the report before reviewing it.")
-    if body.status == "resolved":
-        msg = f"Your {inc['type'].replace('_', ' ')} report has been resolved. {body.note or ''}".strip()
-        await send_push([inc["user_id"]])
-        await notif.save_inapp(db, [inc["user_id"]], "Incident Resolved ✓", msg, category="incident")
-    elif body.status in ("escalated", "under_review"):
-        label = "Escalated" if body.status == "escalated" else "Under Review"
-        await notif.save_inapp(db, [inc["user_id"]], f"Incident {label}", f"Your report is now {body.status.replace('_',' ')}. {body.note or ''}".strip(), category="incident")
-    return await db.incidents.find_one(
-        {"id": inc_id},
-        {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
-    )
+
+    async def review(session):
+        result = await db.incidents.find_one_and_update(
+            {"id": inc_id, "revision": inc.get("revision")},
+            {"$set": update, "$push": {"audit_trail": note_entry}, "$inc": {"revision": 1}},
+            projection=_INCIDENT_DETAIL, return_document=ReturnDocument.AFTER, session=session,
+        )
+        if not result:
+            raise HTTPException(409, "The incident changed. Reopen the report before reviewing it.")
+        label = body.status.replace("_", " ")
+        await notif.save_inapp(
+            db, [inc["user_id"]], f"Incident {label.title()}",
+            f"Your report is now {label}. {body.note or ''}".strip(),
+            category="incident", link=f"/incidents/{inc_id}", session=session, required=True,
+        )
+        if body.status == "resolved":
+            await enqueue_job(db, "push", {"recipients": [inc["user_id"]]},
+                              f"incident:{inc_id}:review:{revision + 1}", session=session)
+        return result
+
+    return await schedules.run(review)
 
 
 @api.get("/incidents/{inc_id}")
@@ -5063,7 +5094,7 @@ async def get_incident(inc_id: str, user=Depends(get_current_user)):
     else:
         q["user_id"] = user["id"]
     inc = await db.incidents.find_one(
-        q, {"_id": 0, "photos": 0, "signature_base64": 0, "photo_media": 0},
+        q, _INCIDENT_DETAIL,
     )
     if not inc:
         raise HTTPException(404, "Incident not found")

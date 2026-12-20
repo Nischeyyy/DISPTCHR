@@ -51,3 +51,14 @@ test("guard SOS receipts open only the matching status screen", () => {
   assert.equal(notificationTarget({ ...receipt, sos_alert_id: "../../other" }), null);
   assert.equal(notificationTarget({ category: "sos" }), null);
 });
+
+test("incident updates open only a specific local report", () => {
+  const { notificationTarget } = loadNotifications();
+  const id = require("node:crypto").randomUUID();
+  const open = link => notificationTarget({ category: "incident", link });
+  assert.equal(open("/incidents/" + id).params.reportId, id);
+  assert.equal(open("/incidents/" + id).pathname, "/incidents");
+  assert.equal(open("https://example.invalid/incidents/" + id), null);
+  assert.equal(open("/incidents/../settings"), null);
+  assert.equal(open("/incidents/" + id + "?next=/"), null);
+});

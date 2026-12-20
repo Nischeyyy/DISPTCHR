@@ -139,9 +139,12 @@ def test_timeclock_selfie_must_be_a_real_supported_image():
 
 
 def test_incident_requires_explicit_true_attestation():
-    with pytest.raises(Exception):
-        server.IncidentIn(type="incident", description="A complete report", attested=False)
-    incident = server.IncidentIn(type="incident", description="A complete report", attested=True)
+    fields = {"request_id": server.uuid.uuid4(), "type": "incident", "description": "A complete report"}
+    for invalid in ({"attested": False}, {"request_id": None}, {"severity": "unknown"},
+                    {"description": "          "}, {"type": "sos"}):
+        with pytest.raises(ValueError):
+            server.IncidentIn(**{**fields, "attested": True, **invalid})
+    incident = server.IncidentIn(**fields, attested=True)
     assert incident.attested is True
 
 

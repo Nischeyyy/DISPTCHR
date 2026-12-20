@@ -1,12 +1,13 @@
 import FloatingLabelInput from "@/src/components/ui/floating-label-input";
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import { Image, View, Text, StyleSheet, ScrollView, Pressable, TextInput, KeyboardAvoidingView, Platform } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useFocusEffect, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import { Ionicons } from "@expo/vector-icons";
 import { theme } from "@/src/theme";
 import { Button } from "@/src/ui";
+import { createIncidentAttempt, photoPayload } from "@/src/api/incidents";
 import { api } from "@/src/api/client";
 import { relativeTime } from "@/src/utils/format";
 import { success as hapticSuccess } from "@/src/utils/haptics";
@@ -22,7 +23,14 @@ const SEVERITIES = ["low", "medium", "high", "critical"];
 
 export default function Incidents() {
   const router = useRouter();
-  const [tab, setTab] = useState<"new" | "history">("new");
+  const { reportId } = useLocalSearchParams<{ reportId?: string }>();
+  const [selectedId, setSelectedId] = useState(
+    typeof reportId === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(reportId) ? reportId : undefined
+  );
+  const [tab, setTab] = useState<"new" | "history">(selectedId ? "history" : "new");
+  const sending = useRef(false);
+  const [retry, setRetry] = useState<ReturnType<typeof createIncidentAttempt>>();
+  const historyVersion = useRef(0);
   const [type, setType] = useState("incident");
   const [description, setDescription] = useState("");
   const [severity, setSeverity] = useState("medium");
@@ -31,56 +39,85 @@ export default function Incidents() {
   const [photos, setPhotos] = useState<{ uri: string; base64: string }[]>([]);
   const [attested, setAttested] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const locked = submitting || !!retry;
   const [items, setItems] = useState<any[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState("");
 
   const loadHistory = useCallback(async () => {
+    const version = ++historyVersion.current;
     setHistoryError("");
     try {
-      const d = await api("/incidents");
-      setItems(d.incidents);
+      const reports = selectedId
+        ? [await api(`/incidents/${selectedId}`)]
+        : (await api("/incidents")).incidents;
+      if (version === historyVersion.current) setItems(reports);
     } catch (loadFailure) {
-      setHistoryError(errorMessage(loadFailure, "Unable to load incident history."));
+      if (version === historyVersion.current) setHistoryError(errorMessage(loadFailure, "Unable to load incident history."));
     }
-  }, []);
-  useFocusEffect(useCallback(() => { loadHistory(); }, [loadHistory]));
+  }, [selectedId]);
+  useFocusEffect(useCallback(() => {
+    if (tab === "history") void loadHistory();
+    return () => { historyVersion.current++; };
+  }, [loadHistory, tab]));
+
+  function edit(update: () => void) {
+    if (sending.current || locked) return;
+    setAttested(false);
+    setError(null);
+    update();
+  }
 
   const pickPhoto = async () => {
     setError(null);
     try {
       const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.4, base64: true });
       if (r.canceled) return;
-      const { uri, base64 } = r.assets[0];
+      const { uri } = r.assets[0];
+      const base64 = photoPayload(r.assets[0].base64 || "");
       if (!base64) { setError("Could not read this photo. Choose another image."); return; }
       if (base64.length > 500_000) { setError("This photo is too large. Choose a smaller image (up to 375 KB)."); return; }
-      setPhotos(prev => [...prev, { uri, base64 }].slice(0, 5));
-      setAttested(false);
+      edit(() => setPhotos(prev => [...prev, { uri, base64 }].slice(0, 5)));
     } catch (reason) {
       setError(errorMessage(reason, "Unable to open the photo library."));
     }
   };
 
   const submit = async () => {
+    if (sending.current) return;
     setError(null);
     if (description.trim().length < 10) { setError("Description too short (min 10 chars)"); return; }
     if (!attested) { setError("You must certify the report before submitting it."); return; }
+    sending.current = true;
     setSubmitting(true);
     try {
-      await api("/incidents", { method: "POST", body: {
+      const send = retry ?? createIncidentAttempt({
         type, description: description.trim(), severity,
         witness_name: witnessName || undefined, witness_contact: witnessPhone || undefined,
-        photos: photos.map(photo => photo.base64), attested: true,
-      } });
+        photos: photos.map(photo => photo.base64),
+      });
+      try {
+        await send();
+      } catch (reason) {
+        const status = (reason as { status?: number })?.status;
+        if (!status || status >= 500 || status === 408) {
+          setRetry(() => send);
+          setError("Submission unconfirmed. Check History or retry this same report.");
+          return;
+        }
+        setRetry(undefined);
+        throw reason;
+      }
+      setRetry(undefined);
+      setSelectedId(undefined);
       hapticSuccess();
       setToast("Report submitted");
       setTimeout(() => setToast(null), 2500);
       setDescription(""); setWitnessName(""); setWitnessPhone(""); setPhotos([]); setAttested(false);
       setTab("history");
-      await loadHistory();
-    } catch (e: any) { setError(e.message); }
-    finally { setSubmitting(false); }
+    } catch (reason) { setError(errorMessage(reason, "Could not submit this report.")); }
+    finally { sending.current = false; setSubmitting(false); }
   };
 
   return (
@@ -93,10 +130,10 @@ export default function Incidents() {
       </View>
 
       <View style={styles.segmented}>
-        <Pressable testID="tab-new" onPress={() => setTab("new")} style={[styles.segBtn, tab === "new" && styles.segActive]} accessibilityLabel="New incident" accessibilityRole="tab" accessibilityState={{ selected: tab === "new" }}>
+        <Pressable testID="tab-new" disabled={submitting} onPress={() => setTab("new")} style={[styles.segBtn, tab === "new" && styles.segActive]} accessibilityLabel="New incident" accessibilityRole="tab" accessibilityState={{ selected: tab === "new" }}>
           <Text style={[styles.segText, tab === "new" && styles.segTextActive]}>New</Text>
         </Pressable>
-        <Pressable testID="tab-history" onPress={() => setTab("history")} style={[styles.segBtn, tab === "history" && styles.segActive]} accessibilityLabel="Incident history" accessibilityRole="tab" accessibilityState={{ selected: tab === "history" }}>
+        <Pressable testID="tab-history" disabled={submitting} onPress={() => { if (tab === "history" && !selectedId) void loadHistory(); setSelectedId(undefined); setTab("history"); }} style={[styles.segBtn, tab === "history" && styles.segActive]} accessibilityLabel="Incident history" accessibilityRole="tab" accessibilityState={{ selected: tab === "history" }}>
           <Text style={[styles.segText, tab === "history" && styles.segTextActive]}>History · {items.length}</Text>
         </Pressable>
       </View>
@@ -107,7 +144,7 @@ export default function Incidents() {
             <Text style={styles.label}>Type</Text>
             <View style={styles.chipRow}>
               {TYPES.map((t) => (
-                <Pressable key={t.id} testID={`type-${t.id}`} onPress={() => setType(t.id)} style={[styles.chip, type === t.id && styles.chipActive]} accessibilityLabel={t.label} accessibilityRole="radio" accessibilityState={{ checked: type === t.id }}>
+                <Pressable key={t.id} testID={`type-${t.id}`} disabled={locked} onPress={() => edit(() => setType(t.id))} style={[styles.chip, type === t.id && styles.chipActive]} accessibilityLabel={t.label} accessibilityRole="radio" accessibilityState={{ checked: type === t.id }}>
                   <Text style={[styles.chipText, type === t.id && styles.chipTextActive]}>{t.label}</Text>
                 </Pressable>
               ))}
@@ -116,7 +153,7 @@ export default function Incidents() {
             <Text style={styles.label}>Severity</Text>
             <View style={styles.chipRow}>
               {SEVERITIES.map((s) => (
-                <Pressable key={s} testID={`sev-${s}`} onPress={() => setSeverity(s)} style={[styles.chip, severity === s && styles.chipActive]} accessibilityLabel={s[0].toUpperCase() + s.slice(1)} accessibilityRole="radio" accessibilityState={{ checked: severity === s }}>
+                <Pressable key={s} testID={`sev-${s}`} disabled={locked} onPress={() => edit(() => setSeverity(s))} style={[styles.chip, severity === s && styles.chipActive]} accessibilityLabel={s[0].toUpperCase() + s.slice(1)} accessibilityRole="radio" accessibilityState={{ checked: severity === s }}>
                   <Text style={[styles.chipText, severity === s && styles.chipTextActive]}>{s[0].toUpperCase() + s.slice(1)}</Text>
                 </Pressable>
               ))}
@@ -124,7 +161,7 @@ export default function Incidents() {
 
             <Text style={styles.label}>Description</Text>
             <TextInput
-              testID="incident-description" value={description} onChangeText={setDescription}
+              testID="incident-description" value={description} editable={!locked} maxLength={5000} onChangeText={value => edit(() => setDescription(value))}
               placeholder="What happened? Include location, time, involved parties…"
               placeholderTextColor={theme.colors.textTertiary}
               multiline numberOfLines={5}
@@ -132,8 +169,8 @@ export default function Incidents() {
             />
 
             <Text style={styles.label}>Witness (optional)</Text>
-            <FloatingLabelInput dark label="Name" testID="witness-name" value={witnessName} onChangeText={setWitnessName} placeholder="Name" placeholderTextColor={theme.colors.textTertiary} style={{ marginBottom: 8 }} />
-            <FloatingLabelInput dark label="Phone" testID="witness-phone" value={witnessPhone} onChangeText={setWitnessPhone} placeholder="Phone" placeholderTextColor={theme.colors.textTertiary} keyboardType="phone-pad" style={{ marginBottom: 8 }} />
+            <FloatingLabelInput dark label="Name" testID="witness-name" value={witnessName} editable={!locked} maxLength={200} onChangeText={value => edit(() => setWitnessName(value))} placeholder="Name" placeholderTextColor={theme.colors.textTertiary} style={{ marginBottom: 8 }} />
+            <FloatingLabelInput dark label="Phone" testID="witness-phone" value={witnessPhone} editable={!locked} maxLength={200} onChangeText={value => edit(() => setWitnessPhone(value))} placeholder="Phone" placeholderTextColor={theme.colors.textTertiary} keyboardType="phone-pad" style={{ marginBottom: 8 }} />
 
             <Text style={styles.label}>Photos ({photos.length}/5)</Text>
             <View style={styles.photoRow}>
@@ -141,32 +178,46 @@ export default function Incidents() {
                 <View key={i} testID={`photo-${i}`} style={styles.photoThumb}>
                   <Image source={{ uri: photo.uri }} style={styles.photoThumb} accessibilityLabel={`Photo ${i + 1}`} />
                   <Pressable accessibilityRole="button" accessibilityLabel={`Remove photo ${i + 1}`} hitSlop={6}
-                    disabled={submitting} style={{ position: "absolute", top: 0, right: 0, backgroundColor: theme.colors.card }}
+                    disabled={locked} style={{ position: "absolute", top: 0, right: 0, backgroundColor: theme.colors.card }}
                     onPress={() => { setPhotos(prev => prev.filter((_, index) => index !== i)); setAttested(false); }}>
                     <Ionicons name="close" size={22} color={theme.colors.text} />
                   </Pressable>
                 </View>
               ))}
-              {photos.length < 5 && <Pressable testID="add-photo-btn" disabled={submitting} onPress={pickPhoto} style={styles.addPhoto} accessibilityLabel="Add photo" accessibilityRole="button">
+              {photos.length < 5 && <Pressable testID="add-photo-btn" disabled={locked} onPress={pickPhoto} style={styles.addPhoto} accessibilityLabel="Add photo" accessibilityRole="button">
                 <Ionicons name="add" size={22} color={theme.colors.textSecondary} />
               </Pressable>}
             </View>
 
             <Text style={styles.label}>Certification</Text>
-            <Pressable testID="incident-attestation" onPress={() => setAttested((v) => !v)} style={[styles.sigPad, attested && styles.sigPadSigned]} accessibilityLabel={attested ? "Report certified. Tap to withdraw certification." : "Certify this incident report."} accessibilityRole="checkbox" accessibilityState={{ checked: attested }}>
+            <Pressable testID="incident-attestation" disabled={locked} onPress={() => setAttested((v) => !v)} style={[styles.sigPad, attested && styles.sigPadSigned]} accessibilityLabel={attested ? "Report certified. Tap to withdraw certification." : "Certify this incident report."} accessibilityRole="checkbox" accessibilityState={{ checked: attested }}>
               <Text style={[styles.sigText, attested && { color: theme.colors.text }]}>
                 {attested ? "✓ Certified as complete and accurate" : "I certify this report is complete and accurate to the best of my knowledge"}
               </Text>
             </Pressable>
 
-            {error && <Text style={styles.error}>{error}</Text>}
+            {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
+            {retry && !submitting && (
+              <Pressable accessibilityRole="button" onPress={() => {
+                setRetry(undefined);
+                setAttested(false);
+                setError("Edits create a new submission. Check History before certifying again.");
+              }}>
+                <Text style={styles.label}>Edit as a new report</Text>
+              </Pressable>
+            )}
             <View style={{ marginTop: 20 }}>
-              <Button testID="submit-incident-btn" label={submitting ? "Submitting…" : "Submit Report"} onPress={submit} disabled={submitting} />
+              <Button testID="submit-incident-btn" label={submitting ? "Submitting…" : retry ? "Retry report" : "Submit Report"} onPress={submit} disabled={submitting} />
             </View>
           </ScrollView>
         </KeyboardAvoidingView>
       ) : (
         historyError ? <LoadError message={historyError} onRetry={loadHistory} /> : <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+          {selectedId && (
+            <Pressable accessibilityRole="button" onPress={() => setSelectedId(undefined)}>
+              <Text style={styles.label}>View all reports</Text>
+            </Pressable>
+          )}
           {items.length === 0 && <Text style={styles.empty}>No incident reports</Text>}
           {items.map((i, idx) => {
             const statusColor =
@@ -186,7 +237,7 @@ export default function Incidents() {
                   <View style={[styles.severityDot, { backgroundColor: severityColor }]} />
                   <Text style={styles.histType}>{i.type.replace(/_/g, " ")}</Text>
                 </View>
-                <Text style={styles.histDesc} numberOfLines={2}>{i.description}</Text>
+                <Text style={styles.histDesc} numberOfLines={selectedId ? undefined : 2}>{i.description}</Text>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 6 }}>
                   <Text style={styles.histMeta}>{relativeTime(i.created_at)}</Text>
                   <View style={[styles.statusChip, { borderColor: statusColor }]}>
@@ -195,11 +246,12 @@ export default function Incidents() {
                     </Text>
                   </View>
                 </View>
-                {i.audit_trail && i.audit_trail.length > 0 && (
-                  <Text style={styles.lastUpdate}>
-                    {i.audit_trail[i.audit_trail.length - 1].by} — {i.audit_trail[i.audit_trail.length - 1].note || i.audit_trail[i.audit_trail.length - 1].status}
+                {i.audit_trail?.slice(selectedId ? 0 : -1).map((event: { ts: string; by: string; status: string; note?: string }, index: number) => (
+                  <Text key={index} style={styles.lastUpdate}>
+                    {event.by} · {relativeTime(event.ts)} · {event.status.replace(/_/g, " ")}
+                    {event.note ? " — " + event.note : ""}
                   </Text>
-                )}
+                ))}
               </View>
             </View>
             );
