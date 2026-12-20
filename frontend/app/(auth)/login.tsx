@@ -26,6 +26,7 @@ export default function Login() {
   const { login, sessionExpired, clearSessionExpired } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [passwordFieldKey, setPasswordFieldKey] = useState(0);
   const [loading, setLoading] = useState(false);
   const [requestingCode, setRequestingCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,6 +34,16 @@ export default function Login() {
   const passwordInput = useRef<TextInputInstance>(null);
   const busy = loading || requestingCode;
   const canSignIn = !busy && !!email.trim() && !!password;
+
+  function openReset() {
+    if (busy) return;
+    setPassword("");
+    // Remount the secure input so the previous visibility toggle is cleared too.
+    setPasswordFieldKey(key => key + 1);
+    setError(null);
+    setResetMessage(null);
+    router.push("/reset-password");
+  }
 
   const [company, setCompany] = useState("");
   useEffect(() => {
@@ -126,6 +137,7 @@ export default function Login() {
 
         <View style={styles.fieldGroup}>
           <FloatingLabelInput label="Password"
+            key={passwordFieldKey}
             ref={passwordInput}
             testID="login-password-input"
             value={password}
@@ -141,7 +153,7 @@ export default function Login() {
             placeholderTextColor={W.textTertiary}
           />
           <View style={styles.resetActions}>
-            <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={() => router.push("/reset-password")} disabled={busy}>
+            <Pressable accessibilityRole="button" style={styles.forgotWrap} onPress={openReset} disabled={busy}>
               <Text style={styles.forgotText}>Enter reset code</Text>
             </Pressable>
             <Pressable accessibilityRole="button" accessibilityState={{ busy: requestingCode }} style={styles.forgotWrap} onPress={requestPasswordReset} disabled={busy}>

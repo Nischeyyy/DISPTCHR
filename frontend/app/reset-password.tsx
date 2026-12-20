@@ -70,7 +70,7 @@ function ResetForm({ initial }: { initial: string }) {
             </Pressable>
           </>
         )}
-        <Pressable accessibilityRole="button" style={styles.returnButton} disabled={busy} onPress={() => router.replace(user ? "/(tabs)" : "/(auth)/login")}>
+        <Pressable accessibilityRole="button" style={styles.returnButton} disabled={busy} onPress={() => router.dismissTo(user ? "/(tabs)" : "/(auth)/login")}>
           <Text style={styles.back}>{user ? "Return to app" : "Return to Sign In"}</Text>
         </Pressable>
       </View>
