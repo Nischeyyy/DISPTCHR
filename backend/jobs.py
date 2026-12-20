@@ -1,6 +1,7 @@
 """Durable MongoDB-backed job outbox used by API workers and the background worker."""
 import hashlib
 import logging
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -9,6 +10,7 @@ from pymongo import UpdateOne
 from pymongo.errors import DuplicateKeyError
 
 from guard_schedule import parse_datetime_utc
+from production_settings import environment_name
 
 REMINDER_LEAD = timedelta(hours=1)
 
@@ -25,6 +27,7 @@ def reminder_job(shift, now):
     key = "shift-reminder:" + hashlib.sha256(identity.encode()).hexdigest()
     return {"idempotency_key": key}, {"$setOnInsert": {
         "id": str(uuid.uuid4()), "kind": "shift_reminder", "status": "queued",
+        "delivery_environment": environment_name(os.environ),
         "attempts": 0, "created_at": now.isoformat(), "updated_at": now.isoformat(),
         "available_at": max(now, start - REMINDER_LEAD).isoformat(),
         "payload": {"recipients": [shift["user_id"]], "shift_id": shift["id"], "start": start.isoformat()},
@@ -73,6 +76,7 @@ def job_document(kind: str, payload: dict, idempotency_key: Optional[str] = None
     document = {
         "id": str(uuid.uuid4()),
         "kind": kind,
+        "delivery_environment": environment_name(os.environ),
         "payload": payload,
         "status": "queued",
         "attempts": 0,

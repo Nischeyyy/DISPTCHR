@@ -759,6 +759,26 @@ def test_shared_site_does_not_grant_access_to_private_project(replica, monkeypat
     exercise(replica, monkeypatch, scenario)
 
 
+def test_trial_keeps_sos_and_announcements_in_portal(replica, monkeypatch):
+    async def scenario(db):
+        monkeypatch.setattr(server.notif, "STAGING", True)
+        await db.users.insert_one({"id": "manager", "email": "manager@example.invalid",
+                                   "phone": "+12025550123", "role": "admin",
+                                   "access_status": "active", "manager_permissions": ["sos.manage"]})
+        await db.timeclock.insert_one({"user_id": "a", "site_id": "site", "clock_out": None})
+        guard = {"id": "a", "full_name": "A"}
+        alert = await server.trigger_sos(server.SOSIn(request_id=uuid.uuid4()), guard)
+        assert alert["dispatch"] == "portal_only"
+        assert (await server.own_sos_status(alert["id"], guard))["dispatch"] == "portal_only"
+        assert await db.notifications.find_one({"user_id": "manager", "category": "sos"})
+        post = await server.admin_create_announcement(
+            server.AdminCreateAnnouncementIn(title="Update", body="Full message", request_id=uuid.uuid4()), ADMIN)
+        assert await db.notifications.find_one({"user_id": "a", "announcement_id": post["id"]})
+        assert await db.notification_jobs.count_documents({}) == 0
+
+    exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
 def test_sos_concurrent_retry_ownership_and_response(replica, monkeypatch):
     async def scenario(db):
         manager = {"id": "manager", "email": "manager@example.invalid", "phone": "+12025550123",

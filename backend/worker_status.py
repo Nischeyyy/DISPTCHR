@@ -1,6 +1,9 @@
 """Track each notification worker independently across container replicas."""
 from datetime import datetime, timedelta, timezone
+import os
 from socket import gethostname
+
+from production_settings import environment_name
 
 
 def instance_id():
@@ -24,6 +27,7 @@ async def record_heartbeat(db):
     await db.worker_health.update_one(
         {"_id": instance_id()},
         {"$set": {"worker": "notifications", "heartbeat_at": now.isoformat(),
+                  "delivery_environment": environment_name(os.environ),
                   "expires_at": now + timedelta(days=1)}},
         upsert=True,
     )

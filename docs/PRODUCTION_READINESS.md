@@ -9,6 +9,10 @@
 
 Use `APP_ENV=staging` for the web trial. It enforces hosted authentication, storage, scanning, database transactions and worker readiness. It suppresses external email, SMS and push delivery even if credentials are supplied. Test real providers in a separate, restricted environment using production settings and approved recipients. Never promote the trial by changing the mode with pending delivery jobs.
 
+Trial SOS alerts stay in the portal. Guards see whether a supervisor is assigned, and managers can acknowledge and resolve the alert. Announcements stay in the inbox. Password reset requests return the same trial limitation for every email address.
+
+Deploy the API and notification worker together. Readiness requires a worker heartbeat from the same environment. Before upgrading an existing installation, stop writes and check the queue for unmarked pending jobs, including future reminders and outstanding receipts. Drain or reconcile them with the current worker first. A production worker refuses jobs without a production origin. Jobs from a different environment go directly to the director's delivery review queue with message contents and tickets removed. Review the environment settings and contact the recipient through an approved channel when necessary. Never change an origin tag to force a retry.
+
 An isolated Azure rehearsal restored synthetic databases and private objects, rejected changed bytes and revoked restored sessions. No independent client recovery point exists yet. Recheck the exact release after every deployment.
 
 ## Verified application gates
@@ -154,7 +158,7 @@ reset emails and the API rejects links generated before this release. Ask
 affected guards to request a new code. Do not run an old worker against new
 password reset jobs.
 
-For the staging check, use a designated guard mailbox. Request a reset from
+For the restricted live-provider check, use a designated guard mailbox. Request a reset from
 the Guard app, open the message on a signed-out phone and verify the app opens
 the reset form. If the email app blocks custom links, paste the code using
 **Enter reset code** on the sign-in screen. The code expires 30 minutes after

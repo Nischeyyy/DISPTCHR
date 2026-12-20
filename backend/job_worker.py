@@ -38,6 +38,10 @@ class Suppressed(RuntimeError):
     """An alert is closed or its original recipient has lost access."""
 
 
+class DeliveryEnvironmentMismatch(RuntimeError):
+    """The worker cannot deliver this job in its current environment."""
+
+
 def iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
@@ -305,6 +309,10 @@ async def deliver_announcement(db, job, push_client):
 
 
 async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
+    # This check also applies to restored leases and pending push receipts.
+    source = job.get("delivery_environment")
+    if source != notif.APP_ENV and (source is not None or notif.APP_ENV == "production"):
+        raise DeliveryEnvironmentMismatch()
     # Hosted trials keep the inbox, but never contact external recipients.
     if notif.STAGING and (job["kind"] not in PREFERENCE_BY_KIND or job.get("phase") == "receipts"):
         raise Suppressed()
@@ -361,6 +369,14 @@ async def process_job(db, job, push_client):
             failure = None
         except LostLease:
             raise
+        except DeliveryEnvironmentMismatch:
+            # Retrying on the same deployment cannot make delivery safe.
+            await checkpoint(db, job, {
+                "$set": {"status": "dead", "environment_blocked": True,
+                         "purge_at": datetime.now(timezone.utc) + timedelta(days=90)},
+                "$unset": {"payload": "", "tickets": "", "lease_id": "", "leased_until": "", "last_error": ""},
+            })
+            return
         except Suppressed:
             await checkpoint(db, job, {
                 "$set": {"status": "suppressed", "purge_at": datetime.now(timezone.utc) + timedelta(days=30)},

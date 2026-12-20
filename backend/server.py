@@ -1067,7 +1067,8 @@ async def collect_delivery_metrics():
             {"status": "queued", "available_at": {"$lte": iso(now)}},
             {"status": "processing", "leased_until": {"$lte": iso(now)}},
         ]}),
-        db.worker_health.find_one({"worker": "notifications", "expires_at": {"$gt": now}},
+        db.worker_health.find_one({"worker": "notifications", "delivery_environment": APP_ENV,
+                                   "expires_at": {"$gt": now}},
                                   {"_id": 0, "heartbeat_at": 1}, sort=[("heartbeat_at", -1)]),
         db.sos_alerts.count_documents({"status": "active"}),
         db.sos_alerts.find_one({"status": "active"}, {"_id": 0, "created_at": 1}, sort=[("created_at", 1)]),
@@ -1531,6 +1532,9 @@ async def change_password(request: Request, body: ChangePasswordIn, user=Depends
 @api.post("/auth/forgot-password")
 @limiter.limit("5/minute")
 async def forgot_password(request: Request, body: ForgotPasswordIn):
+    if notif.STAGING:
+        # Same response for all addresses. Never suggest that a trial sent a code.
+        raise HTTPException(503, "Reset emails are disabled in this trial. Contact your administrator for help.")
     # The guard app cannot reset a manager's credentials. Queue a reference,
     # never a usable link. Only the worker generates and sends the one-time code.
     async def issue(session):
@@ -4305,10 +4309,11 @@ async def admin_create_announcement(body: AdminCreateAnnouncementIn, admin=Depen
         await db.announcements.insert_one(ann, session=session)
         await notif.save_inapp(db, ids, ann["title"], "Open the announcement to read the full message.",
                                category="announcement", announcement_id=ann_id, session=session, required=True)
-        jobs = [job_document("push", {"recipients": ids}, f"announcement:{ann_id}:push")]
-        jobs.extend(job_document("email", {"to": g["email"]}, f"announcement:{ann_id}:email:{g['id']}")
-                    for g in guards if g.get("email"))
-        await db.notification_jobs.insert_many(jobs, session=session)
+        if not notif.STAGING:
+            jobs = [job_document("push", {"recipients": ids}, f"announcement:{ann_id}:push")]
+            jobs.extend(job_document("email", {"to": g["email"]}, f"announcement:{ann_id}:email:{g['id']}")
+                        for g in guards if g.get("email"))
+            await db.notification_jobs.insert_many(jobs, session=session)
         return result(ann)
 
     try:
@@ -5180,7 +5185,7 @@ async def record_sos(body, user, request_id, session):
     # One bulk insert keeps the number of database round trips independent
     # of team size. Provider calls happen only in the worker after commit.
     jobs = []
-    for admin in admins:
+    for admin in ([] if notif.STAGING else admins):
         if admin.get("email"):
             jobs.append(job_document("email", {
                 "to": admin["email"], "subject": f"🆘 SOS ALERT — {user['full_name']}", "html": sos_html, "text": "",

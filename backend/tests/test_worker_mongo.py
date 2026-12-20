@@ -194,6 +194,42 @@ def test_delivery_metrics_exclude_future_retries_and_acknowledged_alerts(monkeyp
     run_disposable(scenario)
 
 
+def test_foreign_worker_cannot_deliver_or_report_ready(monkeypatch):
+    from unittest.mock import AsyncMock
+    import server
+    import notification_reviews
+    from worker_healthcheck import local_worker_healthy
+
+    async def scenario(db):
+        monkeypatch.setattr(server, "db", db)
+        monkeypatch.setenv("APP_ENV", "staging")
+        await worker.heartbeat(db)
+        await enqueue(db, "email", {"to": "private@example.invalid", "subject": "notice", "html": "private"})
+        await enqueue(db, "push", {"recipients": ["guard"]})
+        await db.notification_jobs.update_one({"kind": "push"}, {"$set": {
+            "phase": "receipts", "tickets": [{"ticket": "private"}]}})
+        assert await db.notification_jobs.count_documents({"delivery_environment": "staging"}) == 2
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.setattr(server, "APP_ENV", "production")
+        monkeypatch.setattr(worker.notif, "APP_ENV", "production")
+        monkeypatch.setattr(worker.notif, "send_email", AsyncMock())
+        assert not await local_worker_healthy(db)
+        assert (await server.collect_delivery_metrics())[1] is None
+        await worker.heartbeat(db)
+        assert await local_worker_healthy(db)
+        provider = Provider()
+        for _ in range(2):
+            await worker.process_job(db, await worker.claim_job(db), provider)
+        assert await worker.claim_job(db) is None
+        worker.notif.send_email.assert_not_awaited()
+        assert not provider.calls
+        assert await db.notification_jobs.count_documents(notification_reviews.PENDING) == 2
+        async for item in db.notification_jobs.find({}):
+            assert notification_reviews.summary(item)["environment_blocked"] is True
+            assert not {"payload", "tickets", "lease_id", "leased_until"}.intersection(item)
+    run_disposable(scenario)
+
+
 def test_worker_health_does_not_borrow_another_containers_heartbeat(monkeypatch):
     import server
     import worker_status

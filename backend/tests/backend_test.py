@@ -705,7 +705,9 @@ class TestSos:
         assert created["longitude"] is None
         status_url = f"{BASE_URL}/api/sos/{created['id']}/status"
         pending = expect(session.get(status_url, headers=guard_headers), 200)
-        assert pending["status"] == "active" and pending["dispatch"] == "queued"
+        expected_dispatch = "portal_only" if REMOTE_STAGING else "queued"
+        assert created["dispatch"] == expected_dispatch
+        assert pending["status"] == "active" and pending["dispatch"] == expected_dispatch
         assert "latitude" not in pending and "user_name" not in pending
 
         manager_headers = {"Content-Type": "application/json", "Origin": E2E_ORIGIN}

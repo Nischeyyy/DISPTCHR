@@ -22,6 +22,19 @@ def client(number):
     return httpx.AsyncClient(base_url="http://test/api/auth/", transport=transport)
 
 
+def test_trial_reset_is_unavailable_for_every_address(replica, monkeypatch):
+    async def scenario(db):
+        monkeypatch.setattr(server.notif, "STAGING", True)
+        async with client(26) as api:
+            for email in ("a@example.com", "unknown@example.com"):
+                response = await api.post("forgot-password", json={"email": email})
+                assert response.status_code == 503
+                assert "disabled in this trial" in response.json()["detail"]
+        assert await db.password_resets.count_documents({}) == 0
+        assert await db.notification_jobs.count_documents({}) == 0
+    exercise(replica, monkeypatch, scenario)
+
+
 async def request_code(api, email="a@example.com"):
     response = await api.post("forgot-password", json={"email": email})
     assert response.status_code == 200

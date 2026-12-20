@@ -12,7 +12,7 @@ KINDS = {"push", "email", "sms", "shift_reminder", "community_reply", "password_
 # Do not retrieve recipient identifiers, idempotency keys, provider errors or payloads.
 PROJECTION = {key: 1 for key in (
     "id", "kind", "updated_at", "phase", "attempts", "send_attempts_failed",
-    "accepted_count", "receipt_errors", "receipt_ok", "review.outcome", "review.at", "review.by",
+    "accepted_count", "receipt_errors", "receipt_ok", "review.outcome", "review.at", "review.by", "environment_blocked",
 )}
 PROJECTION["_id"] = 0
 
@@ -36,6 +36,7 @@ def summary(job):
         "id": job["id"], "failed_at": job["updated_at"],
         "kind": job["kind"] if job.get("kind") in KINDS else "other",
         "stage": "receipts" if receipts else "send",
+        "environment_blocked": job.get("environment_blocked") is True,
         "send_errors": job.get("send_attempts_failed" if receipts else "attempts", 0),
         "accepted": job.get("accepted_count", 0), "receipt_errors": job.get("receipt_errors", 0),
         "receipt_ok": job.get("receipt_ok", 0), "review": job.get("review"),

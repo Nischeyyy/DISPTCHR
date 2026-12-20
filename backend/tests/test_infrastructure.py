@@ -106,6 +106,17 @@ def test_worker_delivers_email(monkeypatch):
     assert delivered == [("guard@example.com", "Notice", "<p>Hi</p>", "Hi")]
 
 
+def test_production_delivery_requires_production_origin(monkeypatch):
+    monkeypatch.setattr(job_worker.notif, "APP_ENV", "production")
+    for source in (None, "development", "test", "staging"):
+        for kind in ("email", "sms", "push", "shift_reminder", "community_reply", "password_reset"):
+            job = {"kind": kind}
+            if source:
+                job["delivery_environment"] = source
+            with pytest.raises(job_worker.DeliveryEnvironmentMismatch):
+                asyncio.run(job_worker.deliver(job, None))
+
+
 def test_worker_rejects_unknown_job_kind():
     with pytest.raises(RuntimeError, match="Unsupported job kind"):
         asyncio.run(job_worker.deliver({"kind": "unknown", "payload": {}}, object()))
