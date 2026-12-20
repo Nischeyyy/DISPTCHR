@@ -16,7 +16,7 @@ export function CollapsibleSidebar({
   brand,
   sections,
   footer,
-  defaultCollapsed = false,
+  defaultCollapsed = true,
   active,
   onSelect,
   className,

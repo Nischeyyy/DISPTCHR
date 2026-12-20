@@ -123,7 +123,6 @@
 .workspace-names {
   display: flex;
   align-items: center;
-  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -138,19 +137,6 @@
 }
 .workspace-caption > [aria-hidden] { display: flex; }
 .workspace-caption .inline-grid { height: auto; min-width: 0; overflow-wrap: anywhere; }
-.workspace-names button {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  flex: none;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: #656565;
-  cursor: pointer;
-}
-.workspace-names button:hover { color: #171717; background: #eceef0; }
 .portal-login .workspace-names { margin: 12px 0 -10px; }
 .portal-login .workspace-caption { font-size: 13px; }
 .portal-home .portal-dashboard-title {
@@ -164,10 +150,7 @@
 .portal-home .portal-dashboard-title > div:first-child { margin-bottom: 0; }
 @media (max-width: 640px) {
   .portal-home .workspace-caption { text-align: left; }
-  .portal-home .workspace-names { width: 100%; justify-content: space-between; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .workspace-names button { display: none; }
+  .portal-home .workspace-names { width: 100%; }
 }
 
 /* Keep the form controls independent of legacy page-level input rules. */

@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Pause, Play } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export function RotatingWords({
@@ -74,24 +73,17 @@ export function RotatingWords({
 export default RotatingWords;
 
 export function WorkspaceNames({ names }: { names: string[] }) {
-  const [paused, setPaused] = useState(false);
   if (!names.length) return null;
-  const label = paused ? "Resume workspace names" : "Pause workspace names";
   return (
     <div className="workspace-names">
       <RotatingWords
         before=""
         words={names}
         after=""
-        interval={paused ? 0 : 3500}
+        interval={3500}
         className="workspace-caption"
         wordClassName="bg-none text-muted-foreground"
       />
-      {names.length > 1 && (
-        <button type="button" title={label} aria-label={label} onClick={() => setPaused(!paused)}>
-          {paused ? <Play size={13} aria-hidden /> : <Pause size={13} aria-hidden />}
-        </button>
-      )}
     </div>
   );
 }
