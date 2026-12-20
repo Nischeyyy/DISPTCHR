@@ -746,9 +746,7 @@ class TestTimeClock:
         r = session.get(f"{BASE_URL}/api/timeclock/status", headers=guard_headers)
         assert r.status_code == 200
         if r.json().get("active"):
-            session.post(f"{BASE_URL}/api/timeclock/clock-out",
-                         headers=guard_headers,
-                         json={"latitude": 43.6467, "longitude": -79.3785})
+            pytest.fail("Use a dedicated test guard with no active attendance record")
 
         schedule = session.get(f"{BASE_URL}/api/schedule?range=week", headers=guard_headers)
         assert schedule.status_code == 200
@@ -809,25 +807,29 @@ class TestTimeClock:
                                    "selfie_base64": selfie})
         assert r_dup.status_code == 400
 
-        # Break start/end
-        rb = session.post(f"{BASE_URL}/api/timeclock/break", headers=guard_headers, json={"action": "start"})
-        assert rb.status_code == 200
-        assert len(rb.json()["breaks"]) >= 1
-        rb2 = session.post(f"{BASE_URL}/api/timeclock/break", headers=guard_headers, json={"action": "end"})
-        assert rb2.status_code == 200
-        assert rb2.json()["breaks"][-1]["end"] is not None
+        target = {"timeclock_id": d["entry"]["id"], "expected_revision": d["entry"]["revision"]}
+        pause_url = f"{BASE_URL}/api/timeclock/break"
+        out_url = f"{BASE_URL}/api/timeclock/clock-out"
+        point = {"latitude": latitude, "longitude": longitude}
+        expect(session.post(out_url, headers=guard_headers, json=point), 422)
+        expect(session.post(pause_url, headers=guard_headers, json={"action": "start"}), 422)
+        def change_break(action):
+            result = expect(session.post(pause_url, headers=guard_headers, json={**target, "action": action}), 200)
+            assert result["revision"] == target["expected_revision"] + 1
+            target["expected_revision"] = result["revision"]
+            return result["breaks"]
 
-        # Status shows active
+        stale = dict(target)
+        assert len(change_break("start")) == 1
+        assert change_break("end")[-1]["end"] is not None
+        # A late start request must not start a second break, even when off break again.
+        expect(session.post(pause_url, headers=guard_headers, json={**stale, "action": "start"}), 409)
+        expect(session.post(out_url, headers=guard_headers, json={**point, **stale}), 409)
         rs = session.get(f"{BASE_URL}/api/timeclock/status", headers=guard_headers)
-        assert rs.json()["active"] is not None
+        assert rs.json()["active"]["revision"] == 2
         if media_manager:
-            expect(session.post(f"{BASE_URL}/api/timeclock/break", headers=guard_headers,
-                                json={"action": "start"}), 200)
-
-        # Clock out
-        ro = session.post(f"{BASE_URL}/api/timeclock/clock-out",
-                          headers=guard_headers,
-                          json={"latitude": latitude, "longitude": longitude, "selfie_base64": selfie})
+            change_break("start")
+        ro = session.post(out_url, headers=guard_headers, json={**target, **point, "selfie_base64": selfie})
         assert ro.status_code == 200
         assert "hours_worked" in ro.json()
         if media_manager:
@@ -868,11 +870,12 @@ class TestTimeClock:
             expect(session.post(ping_url, headers=guard_headers, json=location), 409)
             rows = expect(media_manager.get(live_url), 200)["guards"]
             assert not any(row["user_id"] == d["entry"]["user_id"] for row in rows)
-        # Not clocked in error
-        r_err = session.post(f"{BASE_URL}/api/timeclock/clock-out",
-                             headers=guard_headers,
-                             json={"latitude": 43.6, "longitude": -79.3})
-        assert r_err.status_code == 400
+        expect(session.post(out_url, headers=guard_headers, json={**point, **target}), 409)
+        recovered = expect(session.get(f"{BASE_URL}/api/timeclock/status", headers=guard_headers,
+                                       params={"timeclock_id": target["timeclock_id"]}), 200)
+        assert recovered["active"] is None
+        assert set(recovered["completed"]) == {"id", "clock_out", "hours_worked"}
+        assert recovered["completed"]["id"] == target["timeclock_id"]
 
 
 # ---- wallet ----

@@ -56,6 +56,8 @@ The isolated scheduling database tests cover concurrent writes, waitlists, overn
 
 Release the updated guard client with the API. In Guard Settings, turning off Shift Location Tracking stops background collection on that device. The API rejects further duty updates from all devices and omits the guard from the next live map refresh. Other signed-in devices stop their trackers on rejection. The preference leaves the active shift, attendance locations and existing historical records intact. Check this during an active shift, including after reopening Time Clock and signing in on another phone. Enable sharing again and open Time Clock to resume.
 
+Deploy the matching Guard app and API together. Break and clock-out requests require the active `timeclock_id` and `expected_revision` from clock-in or status. Update older clients before the cutover and arrange coverage for anyone already on duty. Missing fields are rejected (422), and stale or closed entries cannot be changed (409). After a connection failure the Guard app checks status without repeating the write. Only a matching closed record confirms clock-out. If the guard cannot reconnect, contact dispatch to verify the saved record before making a manual correction. No offline payroll hours are inferred.
+
 Location updates must include the active timeclock ID. Older clients without this field cannot send live positions. For a project shift, only managers with access to that project and the Live Locations permission can see the position. For a site-only shift, site assignment controls access. Verify native tracking stops on clock-out and logout, including when background permission is still pending.
 
 ### Director and manager sign-in

@@ -928,3 +928,47 @@ def test_notification_failure_review(replica, monkeypatch):
         assert last["items"][0]["receipt_errors"] == 1
 
     exercise(replica, monkeypatch, scenario)
+
+
+def test_clock_action_cannot_follow_a_guard_into_another_shift(replica, monkeypatch):
+    async def scenario(db):
+        guard = {"id": "a"}
+        other = {"id": "b"}
+        point = {"latitude": 43, "longitude": -79}
+        stamp = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        # Existing installations can have active entries without a revision.
+        await db.timeclock.insert_many([
+            {"id": name, "user_id": user, "clock_in": stamp, "clock_out": None,
+             "selfie_in_media": {"storage_key": "private"}, "breaks": []}
+            for name, user in [("first", "a"), ("other", "b")]
+        ])
+        first = {"timeclock_id": "first", "expected_revision": 0}
+        assert (await server.timeclock_status(guard))["active"]["revision"] == 0
+        out = server.ClockOutIn(**first, **point)
+        pause = server.BreakIn(**first, action="start")
+        for operation, body in [(server.clock_out, out), (server.break_action, pause)]:
+            with pytest.raises(HTTPException) as error:
+                await operation(body, other)
+            assert error.value.status_code == 409
+        # A break and a clock-out from the same screen cannot both commit.
+        results = await asyncio.gather(server.break_action(pause, guard), server.clock_out(out, guard),
+                                       return_exceptions=True)
+        assert [e.status_code for e in results if isinstance(e, HTTPException)] == [409]
+        if isinstance(results[1], HTTPException):
+            await server.clock_out(out.model_copy(update={"expected_revision": 1}), guard)
+        saved = await db.timeclock.find_one({"id": "first"})
+        assert saved["clock_out"] and saved["hours_worked"] == 1
+        await db.timeclock.insert_one({"id": "second", "user_id": "a", "clock_in": stamp,
+                                       "clock_out": None, "revision": 0, "breaks": []})
+        for operation, body in [(server.clock_out, out), (server.break_action, pause)]:
+            with pytest.raises(HTTPException) as error:
+                await operation(body, guard)
+            assert error.value.status_code == 409
+        status = await server.timeclock_status(guard, "first")
+        assert status["active"]["id"] == "second" and not status["active"]["breaks"]
+        assert status["completed"] == {k: saved[k] for k in ("id", "clock_out", "hours_worked")}
+        assert (await server.timeclock_status(other, "first"))["completed"] is None
+        assert (await server.timeclock_status(guard, "second"))["completed"] is None
+        assert saved == await db.timeclock.find_one({"id": "first"})
+
+    exercise(replica, monkeypatch, scenario)

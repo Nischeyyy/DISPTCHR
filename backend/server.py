@@ -781,14 +781,19 @@ class ClockInIn(BaseModel):
     selfie_base64: str = Field(min_length=100, max_length=500_000)
 
 
-class ClockOutIn(BaseModel):
+class ClockTarget(BaseModel):
+    timeclock_id: str = Field(min_length=1, max_length=100)
+    expected_revision: int = Field(ge=0, strict=True)
+
+
+class ClockOutIn(ClockTarget):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
     selfie_base64: Optional[str] = None
 
 
-class BreakIn(BaseModel):
-    action: str  # "start" | "end"
+class BreakIn(ClockTarget):
+    action: Literal["start", "end"]
 
 
 class AckIn(BaseModel):
@@ -2221,12 +2226,33 @@ def valid_selfie_base64(value: str) -> bool:
 
 
 @api.get("/timeclock/status")
-async def timeclock_status(user=Depends(get_current_user)):
+async def timeclock_status(
+    user=Depends(get_current_user),
+    timeclock_id: Annotated[Optional[str], Query(min_length=1, max_length=100)] = None,
+):
     active = await db.timeclock.find_one(
         {"user_id": user["id"], "clock_out": None},
         {"_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
     )
-    return {"active": active}
+    if active:
+        active.setdefault("revision", 0)
+    result = {"active": active}
+    if timeclock_id:
+        # Only an exact, owned, closed entry confirms a lost clock-out response.
+        result["completed"] = await db.timeclock.find_one(
+            {"user_id": user["id"], "id": timeclock_id, "clock_out": {"$ne": None}},
+            {"_id": 0, "id": 1, "clock_out": 1, "hours_worked": 1},
+        ) if not active or active["id"] != timeclock_id else None
+    return result
+
+
+async def active_clock_for_action(body: ClockTarget, user):
+    active = await db.timeclock.find_one({
+        "user_id": user["id"], "id": body.timeclock_id, "clock_out": None,
+    })
+    if not active or active.get("revision", 0) != body.expected_revision:
+        raise HTTPException(409, "Time entry changed. Refresh your timeclock.")
+    return active
 
 
 @api.post("/timeclock/clock-in")
@@ -2275,6 +2301,7 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
         "shift_id": body.shift_id,
         "site_id": site["id"] if site else None,
         "project_id": project["id"] if project else None,
+        "revision": 0,
         "clock_in": iso(now_utc()),
         "clock_in_lat": body.latitude,
         "clock_in_lng": body.longitude,
@@ -2302,9 +2329,7 @@ async def clock_in(body: ClockInIn, user=Depends(get_current_user)):
 
 @api.post("/timeclock/clock-out")
 async def clock_out(body: ClockOutIn, user=Depends(get_current_user)):
-    active = await db.timeclock.find_one({"user_id": user["id"], "clock_out": None})
-    if not active:
-        raise HTTPException(400, "Not currently clocked in")
+    active = await active_clock_for_action(body, user)
     selfie_bytes = None
     if body.selfie_base64:
         selfie_bytes = decode_image_base64(body.selfie_base64)
@@ -2348,9 +2373,7 @@ async def clock_out(body: ClockOutIn, user=Depends(get_current_user)):
 
 @api.post("/timeclock/break")
 async def break_action(body: BreakIn, user=Depends(get_current_user)):
-    active = await db.timeclock.find_one({"user_id": user["id"], "clock_out": None})
-    if not active:
-        raise HTTPException(400, "Not currently clocked in")
+    active = await active_clock_for_action(body, user)
     breaks = active.get("breaks", [])
     if body.action == "start":
         if breaks and not breaks[-1].get("end"):
@@ -2368,7 +2391,7 @@ async def break_action(body: BreakIn, user=Depends(get_current_user)):
     )
     if not result.matched_count:
         raise HTTPException(409, "Time entry changed. Refresh your timeclock.")
-    return {"breaks": breaks}
+    return {"breaks": breaks, "revision": body.expected_revision + 1}
 
 
 @api.get("/timeclock/history")
