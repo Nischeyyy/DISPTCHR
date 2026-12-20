@@ -79,15 +79,19 @@ export function StatusPill({
   );
 }
 
-/** Circular initials avatar */
-export function Avatar({ name, size = 40, testID }: { name?: string; size?: number; testID?: string }) {
-  const initials = (name || '?')
+export function avatarInitials(name?: string) {
+  return (name || '?')
     .split(' ')
     .filter(Boolean)
     .map((w) => w[0]!)
     .slice(0, 2)
     .join('')
     .toUpperCase();
+}
+
+/** Circular initials avatar */
+export function Avatar({ name, size = 40, testID }: { name?: string; size?: number; testID?: string }) {
+  const initials = avatarInitials(name);
   return (
     <View
       testID={testID}

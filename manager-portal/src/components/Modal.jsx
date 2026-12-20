@@ -1,19 +1,35 @@
+import { useId, useLayoutEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
 export default function Modal({ title, onClose, children, size = 'md' }) {
   const sizes = { sm: 'max-w-sm', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-4xl' };
+  const ref = useRef(null);
+  const titleId = useId();
+  useLayoutEffect(() => {
+    // Native modality keeps focus inside and returns it to the opener on close.
+    const dialog = ref.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
-      <div className={`relative z-10 w-full ${sizes[size]} bg-white border border-gray-200 rounded-2xl shadow-xl`}>
-        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100">
-          <h2 className="text-lg font-semibold text-gray-900">{title}</h2>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 transition-colors">
-            <X size={20} />
+    <dialog
+      ref={ref}
+      aria-labelledby={titleId}
+      onCancel={event => { event.preventDefault(); onClose(); }}
+      onClick={event => { if (event.target === event.currentTarget) onClose(); }}
+      className={`m-auto w-[calc(100%-2rem)] ${sizes[size]} rounded-2xl border border-gray-200 bg-white shadow-xl backdrop:bg-black/50 backdrop:backdrop-blur-sm`}
+    >
+      <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
+        <div className="flex shrink-0 items-center justify-between px-6 py-4 border-b border-gray-100">
+          <h2 id={titleId} className="text-lg font-semibold text-gray-900">{title}</h2>
+          <button type="button" aria-label="Close dialog" onClick={onClose}
+            className="grid size-9 shrink-0 place-items-center rounded-full text-gray-600 hover:bg-gray-100 hover:text-gray-900 focus-visible:ring-2">
+            <X size={20} aria-hidden="true" />
           </button>
         </div>
-        <div className="p-6 max-h-[80vh] overflow-y-auto">{children}</div>
+        <div className="p-6 max-h-[80vh] overflow-y-auto overscroll-contain">{children}</div>
       </div>
-    </div>
+    </dialog>
   );
 }

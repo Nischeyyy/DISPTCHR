@@ -10,7 +10,7 @@ export const theme = {
     // Text
     text: '#FFFFFF',
     textSecondary: '#8E8E93',
-    textTertiary: '#636366',
+    textTertiary: '#8D8D92',
 
     // Signature accent — Electric Blue (interactive)
     accent: '#0A84FF',

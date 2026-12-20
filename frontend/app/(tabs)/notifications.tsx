@@ -25,20 +25,20 @@ const C = {
   border: '#E5E5EA',
   divider: '#E5E5EA',
   text: '#0B0B0C',
-  textSecondary: '#6C6C70',
-  textTertiary: '#AEAEB2',
-  accent: '#0A84FF',
+  textSecondary: '#52525B',
+  textTertiary: '#62626A',
+  accent: '#005EBA',
 };
 
 // ── Category styling ──────────────────────────────────────────────────────────
 const CATEGORY: Record<string, { icon: string; color: string; label: string }> = {
-  sos:          { icon: 'warning',         color: '#EF4444', label: 'SOS' },
-  shift:        { icon: 'calendar',        color: '#3B82F6', label: 'Shift' },
-  community:    { icon: 'chatbubbles',     color: '#0F766E', label: 'Community' },
-  payroll:      { icon: 'cash-outline',    color: '#10B981', label: 'Payroll' },
-  announcement: { icon: 'megaphone',       color: '#F59E0B', label: 'Announcement' },
-  swap:         { icon: 'repeat',          color: '#8B5CF6', label: 'Swap' },
-  incident:     { icon: 'alert-circle',    color: '#F97316', label: 'Incident' },
+  sos:          { icon: 'warning',         color: '#AC1C27', label: 'SOS' },
+  shift:        { icon: 'calendar',        color: '#184BB0', label: 'Shift' },
+  community:    { icon: 'chatbubbles',     color: '#095F57', label: 'Community' },
+  payroll:      { icon: 'cash-outline',    color: '#056040', label: 'Payroll' },
+  announcement: { icon: 'megaphone',       color: '#834300', label: 'Announcement' },
+  swap:         { icon: 'repeat',          color: '#6433AD', label: 'Swap' },
+  incident:     { icon: 'alert-circle',    color: '#943800', label: 'Incident' },
   general:      { icon: 'notifications',   color: C.textSecondary, label: 'General' },
 };
 
@@ -151,7 +151,7 @@ export default function NotificationsScreen() {
     return (
       <SafeAreaView style={s.root}>
         <View style={s.center}>
-          <ActivityIndicator color="#3B82F6" size="large" />
+          <ActivityIndicator color="#184BB0" size="large" />
         </View>
       </SafeAreaView>
     );
@@ -169,7 +169,7 @@ export default function NotificationsScreen() {
         </View>
         {unread > 0 && (
           <Pressable onPress={markAll} style={s.markAllBtn}>
-            <Ionicons name="checkmark-done" size={14} color="#3B82F6" style={{ marginRight: 4 }} />
+            <Ionicons name="checkmark-done" size={14} color="#184BB0" style={{ marginRight: 4 }} />
             <Text style={s.markAllText}>Mark all read</Text>
           </Pressable>
         )}

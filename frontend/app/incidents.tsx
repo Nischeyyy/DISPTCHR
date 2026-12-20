@@ -19,7 +19,51 @@ const TYPES = [
   { id: "lost_found", label: "Lost & Found" },
   { id: "property_damage", label: "Property" },
 ];
-const SEVERITIES = ["low", "medium", "high", "critical"];
+const SEVERITIES = ["low", "medium", "high", "critical"].map(id => ({
+  id, label: id[0].toUpperCase() + id.slice(1),
+}));
+
+function ReportChoices({ label, prefix, options, value, disabled, onChange }: {
+  label: string;
+  prefix: string;
+  options: typeof TYPES;
+  value: string;
+  disabled: boolean;
+  onChange: (next: string) => void;
+}) {
+  const choices = useRef<(React.ComponentRef<typeof Pressable> | null)[]>([]);
+  return (
+    <>
+      <Text style={styles.label}>{label}</Text>
+      <View style={styles.chipRow} accessibilityRole="radiogroup" accessibilityLabel={label}>
+        {options.map(({ id, label: name }, index) => {
+          const selected = value === id;
+          const keyboard: Pick<React.ComponentProps<typeof Pressable>, "tabIndex" | "onKeyDown"> = Platform.OS === "web" ? {
+            tabIndex: selected && !disabled ? 0 : -1,
+            onKeyDown(event) {
+              if (disabled) return;
+              const step = ["ArrowRight", "ArrowDown"].includes(event.nativeEvent.key) ? 1
+                : ["ArrowLeft", "ArrowUp"].includes(event.nativeEvent.key) ? -1 : 0;
+              if (!step) return;
+              event.preventDefault();
+              const next = (index + step + options.length) % options.length;
+              onChange(options[next].id);
+              choices.current[next]?.focus();
+            },
+          } : {};
+          return (
+            <Pressable key={id} ref={node => { choices.current[index] = node; }} testID={`${prefix}-${id}`} disabled={disabled} {...keyboard}
+              onPress={() => { if (!selected) onChange(id); }}
+              style={[styles.chip, selected && styles.chipActive]}
+              accessibilityLabel={name} accessibilityRole="radio" aria-checked={selected}>
+              <Text style={[styles.chipText, selected && styles.chipTextActive]}>{name}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </>
+  );
+}
 
 export default function Incidents() {
   const router = useRouter();
@@ -130,38 +174,34 @@ export default function Incidents() {
       </View>
 
       <View style={styles.segmented}>
-        <Pressable testID="tab-new" disabled={submitting} onPress={() => setTab("new")} style={[styles.segBtn, tab === "new" && styles.segActive]} accessibilityLabel="New incident" accessibilityRole="tab" accessibilityState={{ selected: tab === "new" }}>
+        <Pressable testID="tab-new" disabled={submitting} onPress={() => setTab("new")}
+          style={[styles.segBtn, tab === "new" && styles.segActive]} accessibilityRole="button"
+          accessibilityLabel="New incident" accessibilityState={{ selected: tab === "new" }}
+          {...(Platform.OS === "web" && { "aria-pressed": tab === "new" })}>
           <Text style={[styles.segText, tab === "new" && styles.segTextActive]}>New</Text>
         </Pressable>
-        <Pressable testID="tab-history" disabled={submitting} onPress={() => { if (tab === "history" && !selectedId) void loadHistory(); setSelectedId(undefined); setTab("history"); }} style={[styles.segBtn, tab === "history" && styles.segActive]} accessibilityLabel="Incident history" accessibilityRole="tab" accessibilityState={{ selected: tab === "history" }}>
-          <Text style={[styles.segText, tab === "history" && styles.segTextActive]}>History · {items.length}</Text>
+        <Pressable testID="tab-history" disabled={submitting} onPress={() => {
+          if (tab === "history" && !selectedId) void loadHistory();
+          setSelectedId(undefined);
+          setTab("history");
+        }} style={[styles.segBtn, tab === "history" && styles.segActive]} accessibilityRole="button"
+          accessibilityState={{ selected: tab === "history" }}
+          {...(Platform.OS === "web" && { "aria-pressed": tab === "history" })}>
+          <Text style={[styles.segText, tab === "history" && styles.segTextActive]}>History</Text>
         </Pressable>
       </View>
 
       {tab === "new" ? (
         <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
           <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 60 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-            <Text style={styles.label}>Type</Text>
-            <View style={styles.chipRow}>
-              {TYPES.map((t) => (
-                <Pressable key={t.id} testID={`type-${t.id}`} disabled={locked} onPress={() => edit(() => setType(t.id))} style={[styles.chip, type === t.id && styles.chipActive]} accessibilityLabel={t.label} accessibilityRole="radio" accessibilityState={{ checked: type === t.id }}>
-                  <Text style={[styles.chipText, type === t.id && styles.chipTextActive]}>{t.label}</Text>
-                </Pressable>
-              ))}
-            </View>
-
-            <Text style={styles.label}>Severity</Text>
-            <View style={styles.chipRow}>
-              {SEVERITIES.map((s) => (
-                <Pressable key={s} testID={`sev-${s}`} disabled={locked} onPress={() => edit(() => setSeverity(s))} style={[styles.chip, severity === s && styles.chipActive]} accessibilityLabel={s[0].toUpperCase() + s.slice(1)} accessibilityRole="radio" accessibilityState={{ checked: severity === s }}>
-                  <Text style={[styles.chipText, severity === s && styles.chipTextActive]}>{s[0].toUpperCase() + s.slice(1)}</Text>
-                </Pressable>
-              ))}
-            </View>
+            <ReportChoices label="Type" prefix="type" options={TYPES} value={type}
+              disabled={locked} onChange={value => edit(() => setType(value))} />
+            <ReportChoices label="Severity" prefix="sev" options={SEVERITIES} value={severity}
+              disabled={locked} onChange={value => edit(() => setSeverity(value))} />
 
             <Text style={styles.label}>Description</Text>
             <TextInput
-              testID="incident-description" value={description} editable={!locked} maxLength={5000} onChangeText={value => edit(() => setDescription(value))}
+              testID="incident-description" accessibilityLabel="Description" value={description} editable={!locked} maxLength={5000} onChangeText={value => edit(() => setDescription(value))}
               placeholder="What happened? Include location, time, involved parties…"
               placeholderTextColor={theme.colors.textTertiary}
               multiline numberOfLines={5}
@@ -190,7 +230,7 @@ export default function Incidents() {
             </View>
 
             <Text style={styles.label}>Certification</Text>
-            <Pressable testID="incident-attestation" disabled={locked} onPress={() => setAttested((v) => !v)} style={[styles.sigPad, attested && styles.sigPadSigned]} accessibilityLabel={attested ? "Report certified. Tap to withdraw certification." : "Certify this incident report."} accessibilityRole="checkbox" accessibilityState={{ checked: attested }}>
+            <Pressable testID="incident-attestation" disabled={locked} onPress={() => setAttested((v) => !v)} style={[styles.sigPad, attested && styles.sigPadSigned]} accessibilityRole="checkbox" aria-checked={attested}>
               <Text style={[styles.sigText, attested && { color: theme.colors.text }]}>
                 {attested ? "✓ Certified as complete and accurate" : "I certify this report is complete and accurate to the best of my knowledge"}
               </Text>

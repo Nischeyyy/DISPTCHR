@@ -63,14 +63,14 @@ export default function Incidents() {
 
       <div className="flex gap-2 mb-5 flex-wrap">
         {['', ...STATUSES].map(s => (
-          <button key={s} onClick={() => setFilter(s)}
+          <button key={s} aria-pressed={filter === s} onClick={() => setFilter(s)}
             className={`px-4 py-2 rounded-full text-sm font-medium transition-colors ${filter === s ? 'bg-gray-900 text-white shadow-sm' : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'}`}>
             {s ? s.replace(/_/g, ' ').charAt(0).toUpperCase() + s.replace(/_/g, ' ').slice(1) : 'All'}
           </button>
         ))}
       </div>
 
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
+      {loading ? <div className="text-gray-600 text-sm" role="status">Loading…</div> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
         !incidents.length ? <EmptyState icon={FileText} title="No incidents found" /> : (

@@ -3,7 +3,7 @@ import { View, Text, StyleSheet, ScrollView, RefreshControl, Pressable, Activity
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, useFocusEffect } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
-import { Avatar } from "@/src/ui";
+import { Avatar, avatarInitials } from "@/src/ui";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/auth/AuthContext";
 import { tap } from "@/src/utils/haptics";
@@ -135,10 +135,10 @@ export default function Dashboard() {
                 accessibilityLabel="Announcements"
                 accessibilityRole="button"
               >
-                <Ionicons name="notifications-outline" size={20} color="#FFFFFF" />
+                <Ionicons aria-hidden name="notifications-outline" size={20} color="#FFFFFF" />
                 {data?.unread_announcements > 0 && <View style={styles.bellDot} />}
               </Pressable>
-              <Pressable testID="profile-avatar-btn" onPress={() => { tap(); router.push("/(tabs)/profile"); }} accessibilityLabel="View profile" accessibilityRole="button">
+              <Pressable testID="profile-avatar-btn" onPress={() => { tap(); router.push("/(tabs)/profile"); }} accessibilityLabel={`${avatarInitials(user?.full_name)} · View profile`} accessibilityRole="button">
                 <Avatar name={user?.full_name} size={40} />
               </Pressable>
             </View>
@@ -152,17 +152,16 @@ export default function Dashboard() {
                 testID="today-assignment-card"
                 onPress={() => router.push({ pathname: "/shift/[id]", params: { id: today.id } })}
                 style={styles.assignCard}
-                accessibilityLabel={`Today's assignment at ${today.project?.name || today.site?.name || 'assigned work location'}`}
                 accessibilityRole="button"
               >
                 <View style={styles.assignIconWrap}>
-                  <Ionicons name="business-outline" size={22} color={light.text} />
+                  <Ionicons aria-hidden name="business-outline" size={22} color={light.text} />
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.assignSite}>{assignmentDetails(today).name}</Text>
                   <Text style={styles.assignRole}>{today.role}</Text>
                   <View style={styles.assignTimeRow}>
-                    <Ionicons name="time-outline" size={13} color={light.textSecondary} />
+                    <Ionicons aria-hidden name="time-outline" size={13} color={light.textSecondary} />
                     <Text style={styles.assignTime}>{shiftTime(today.start)} – {shiftTime(today.end)}</Text>
                   </View>
                 </View>
@@ -171,7 +170,7 @@ export default function Dashboard() {
                     <View style={styles.upcomingDot} />
                     <Text style={styles.upcomingPillText}>{activeClock ? "On duty" : startsIn(today.start)}</Text>
                   </View>
-                  <Ionicons name="chevron-forward" size={18} color={light.textTertiary} style={{ marginTop: 14 }} />
+                  <Ionicons aria-hidden name="chevron-forward" size={18} color={light.textTertiary} style={{ marginTop: 14 }} />
                 </View>
               </Pressable>
 
@@ -179,10 +178,10 @@ export default function Dashboard() {
                 testID={activeClock ? "clock-out-btn" : "clock-in-btn"}
                 onPress={() => router.push({ pathname: "/timeclock", params: { shift_id: today.id } })}
                 style={styles.clockInBtn}
-                accessibilityLabel={activeClock ? "Clocked in — manage shift" : "Clock in"}
+                accessibilityLabel={activeClock ? "Clocked In · Manage shift" : "Clock in"}
                 accessibilityRole="button"
               >
-                <Ionicons name="scan-outline" size={20} color="#fff" />
+                <Ionicons aria-hidden name="scan-outline" size={20} color="#fff" />
                 <Text style={styles.clockInText}>{activeClock ? "Clocked In · Manage" : "Clock In"}</Text>
               </Pressable>
             </>
@@ -193,7 +192,7 @@ export default function Dashboard() {
                 <Text style={styles.assignRole}>Browse the marketplace to pick up open shifts.</Text>
               </View>
               <Pressable testID="browse-shifts-btn" onPress={() => router.push("/(tabs)/shifts")} accessibilityLabel="Browse shifts" accessibilityRole="button">
-                <Ionicons name="chevron-forward" size={18} color={light.textTertiary} />
+                <Ionicons aria-hidden name="chevron-forward" size={18} color={light.textTertiary} />
               </Pressable>
             </View>
           )}
@@ -205,7 +204,7 @@ export default function Dashboard() {
               label="Emergency"
               sub="Request help"
               onPress={() => { tap(); router.push("/sos"); }}
-              icon={<Ionicons name="shield-outline" size={22} color={light.text} />}
+              icon={<Ionicons aria-hidden name="shield-outline" size={22} color={light.text} />}
             />
             <QuickAction
               testID="call-dispatch-btn"
@@ -213,14 +212,14 @@ export default function Dashboard() {
               sub={dispatchNumber ? "Call dispatch" : "Not configured"}
               disabled={!dispatchNumber}
               onPress={() => { tap(); if (dispatchNumber) Linking.openURL(`tel:${dispatchNumber}`); }}
-              icon={<Ionicons name="radio-outline" size={22} color={light.text} />}
+              icon={<Ionicons aria-hidden name="radio-outline" size={22} color={light.text} />}
             />
             <QuickAction
               testID="create-report-btn"
               label="Report"
               sub="Submit a report"
               onPress={() => { tap(); router.push("/incidents"); }}
-              icon={<Ionicons name="document-text-outline" size={22} color={light.text} />}
+              icon={<Ionicons aria-hidden name="document-text-outline" size={22} color={light.text} />}
             />
           </View>
 
@@ -231,7 +230,7 @@ export default function Dashboard() {
                 <Text style={styles.sectionLabel}>UPCOMING SHIFTS</Text>
                 <Pressable testID="view-schedule-link" onPress={() => { tap(); router.push("/(tabs)/schedule"); }} style={styles.rowLink} accessibilityLabel="View schedule" accessibilityRole="link">
                   <Text style={styles.linkText}>View Schedule</Text>
-                  <Ionicons name="chevron-forward" size={14} color={light.textSecondary} />
+                  <Ionicons aria-hidden name="chevron-forward" size={14} color={light.textSecondary} />
                 </Pressable>
               </View>
               <View style={styles.listCard}>
@@ -241,7 +240,6 @@ export default function Dashboard() {
                     testID={`upcoming-shift-${i}`}
                     onPress={() => router.push({ pathname: "/shift/[id]", params: { id: s.id } })}
                     style={[styles.shiftRow, i < upcomingShifts.length - 1 && styles.rowDivider]}
-                    accessibilityLabel={`Shift at ${s.project?.name || s.site?.name || 'assigned work location'}, ${shiftTime(s.start)} to ${shiftTime(s.end)}`}
                     accessibilityRole="button"
                   >
                     <View style={styles.dateBadge}>
@@ -257,7 +255,7 @@ export default function Dashboard() {
                       <View style={styles.scheduledPill}>
                         <Text style={styles.scheduledPillText}>{startsIn(s.start)}</Text>
                       </View>
-                      <Ionicons name="chevron-forward" size={16} color={light.textTertiary} style={{ marginTop: 10 }} />
+                      <Ionicons aria-hidden name="chevron-forward" size={16} color={light.textTertiary} style={{ marginTop: 10 }} />
                     </View>
                   </Pressable>
                 ))}
@@ -271,14 +269,14 @@ export default function Dashboard() {
               <Text style={styles.sectionLabel}>CREDENTIALS</Text>
               <Pressable testID="view-credentials-link" onPress={() => { tap(); router.push("/wallet"); }} style={styles.rowLink}>
                 <Text style={styles.linkText}>View All</Text>
-                <Ionicons name="chevron-forward" size={14} color={light.textSecondary} />
+                <Ionicons aria-hidden name="chevron-forward" size={14} color={light.textSecondary} />
               </Pressable>
             </View>
             {credential ? (
               <Pressable testID="credential-card" onPress={() => { tap(); router.push("/wallet"); }} style={styles.listCard}>
                 <View style={styles.credRow}>
                   <View style={styles.credIconWrap}>
-                    <Ionicons name="shield-checkmark-outline" size={20} color={light.text} />
+                    <Ionicons aria-hidden name="shield-checkmark-outline" size={20} color={light.text} />
                   </View>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.credName}>{credential.name}</Text>
@@ -288,7 +286,7 @@ export default function Dashboard() {
                     <Text style={styles.credExpiry}>
                       Expires {new Date(credential.expiry).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
                     </Text>
-                    <Ionicons name="chevron-forward" size={16} color={light.textTertiary} style={{ marginTop: 10 }} />
+                    <Ionicons aria-hidden name="chevron-forward" size={16} color={light.textTertiary} style={{ marginTop: 10 }} />
                   </View>
                 </View>
               </Pressable>
@@ -311,10 +309,11 @@ function QuickAction({ icon, label, sub, onPress, testID, disabled = false }: an
       testID={testID}
       onPress={onPress}
       disabled={disabled}
+      accessibilityRole="button"
       accessibilityState={{ disabled }}
       style={[styles.actionCard, disabled && styles.actionCardDisabled]}
     >
-      <View style={styles.actionIconCircle}>{icon}</View>
+      <View aria-hidden style={styles.actionIconCircle}>{icon}</View>
       <Text style={styles.actionLabel}>{label}</Text>
       <Text style={styles.actionSub}>{sub}</Text>
     </Pressable>

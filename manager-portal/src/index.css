@@ -48,7 +48,7 @@
     @apply px-4 py-3 text-sm text-gray-700;
   }
   .table-head {
-    @apply px-4 py-3 text-xs font-semibold text-gray-400 uppercase tracking-wider text-left;
+    @apply px-4 py-3 text-xs font-semibold text-gray-600 uppercase tracking-wider text-left;
   }
 }
 
