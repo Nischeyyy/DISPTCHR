@@ -820,3 +820,37 @@ def test_sos_failed_commit_leaves_no_partial_delivery(replica, monkeypatch):
         assert (await server.trigger_sos(server.SOSIn(), guard))["dispatch"] == "unassigned"
 
     exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_approval_feed_requires_continuous_history_across_pages_and_restores(replica, monkeypatch):
+    async def scenario(db):
+        async def read(after):
+            return await server.master_approvals(after, ADMIN)
+
+        assert await read(0) == {"checkpoint": None, "latest_sequence": 0, "rows": [], "more": False}
+        await db.master_approvals.insert_many([
+            {"entry_id": str(i), "sequence": i, "hours": 8, "internal_note": "private"}
+            for i in range(1, 103)
+        ])
+        await db.master_counters.insert_one({"_id": "approved", "value": 102})
+        first = await read(0)
+        assert len(first["rows"]) == 100 and first["more"] and first["latest_sequence"] == 102
+        second = await read(100)
+        assert first["rows"][-1] == second["checkpoint"] == {"entry_id": "100", "sequence": 100, "hours": 8}
+        assert [row["sequence"] for row in second["rows"]] == [101, 102] and not second["more"]
+        assert await read(102) == {"checkpoint": second["rows"][-1], "rows": [], "more": False,
+                                   "latest_sequence": 102}
+        with pytest.raises(HTTPException) as behind:
+            await read(103)
+        assert behind.value.status_code == 409
+        await db.master_approvals.delete_one({"sequence": 101})
+        for cursor in (100, 101):
+            with pytest.raises(HTTPException) as missing:
+                await read(cursor)
+            assert missing.value.status_code == 503
+        await db.master_approvals.delete_one({"sequence": 102})
+        with pytest.raises(HTTPException) as mismatch:
+            await read(100)
+        assert mismatch.value.status_code == 503
+
+    exercise(replica, monkeypatch, scenario)

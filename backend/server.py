@@ -4636,8 +4636,30 @@ async def approve_time(entry_id: str, body: ApproveTimeIn, admin=Depends(require
 async def master_approvals(after: int, _actor=Depends(require_control_panel)):
     if not 0 <= after <= 9007199254740991:
         raise HTTPException(422, "Invalid approval cursor")
-    rows = await db.master_approvals.find({"sequence": {"$gt": after}}, {"_id": 0}).sort("sequence", 1).to_list(101)
-    return {"rows": rows[:100], "more": len(rows) > 100}
+
+    async def read_page(session):
+        # Freeze the counter and records together, including the previously
+        # delivered approval so the panel can detect a divergent restore.
+        counter = await db.master_counters.find_one({"_id": "approved"}, session=session)
+        latest = counter["value"] if counter else 0
+        tail = await db.master_approvals.find_one(
+            {}, {"sequence": 1}, sort=[("sequence", -1)], session=session)
+        if latest != (tail["sequence"] if tail else 0):
+            raise HTTPException(503, "Approval counter and history disagree")
+        if after > latest:
+            raise HTTPException(409, "Approval history is behind the panel")
+        first, last = max(after, 1), min(after + 100, latest)
+        fields = {key: 1 for key in ("sequence", "entry_id", "guard_id", "approved_by", "approved_at",
+                                    "guard_name", "licence_number", "project", "clock_in", "clock_out", "hours")}
+        page = await db.master_approvals.find(
+            {"sequence": {"$gte": first, "$lte": last}}, {**fields, "_id": 0}, session=session
+        ).sort("sequence", 1).to_list(101)
+        if [row["sequence"] for row in page] != list(range(first, last + 1)):
+            raise HTTPException(503, "Approval history is incomplete")
+        return {"checkpoint": page[0] if after else None, "rows": page[1:] if after else page,
+                "latest_sequence": latest, "more": last < latest}
+
+    return await schedules.run(read_page)
 
 
 @api.put("/admin/timeclock/{entry_id}")

@@ -66,6 +66,10 @@ The portal now keeps the signed-in profile in memory and removes profiles saved 
 
 For production Ds Panel, use a separate migration job with `DATABASE_DIRECT_URL`. Run schema migration and apply the restricted runtime role before starting the web service. Only the restricted database URL belongs on the web service. The panel README describes the release checks and recurring file cleanup jobs.
 
+### Master Timesheet recovery
+
+Deploy the workforce API before enabling synchronization on the paired panel release. The signed approval feed reads the sequence counter, latest record, prior approval and next page from one database snapshot. An ahead-of-source request returns 409. Missing records within the requested window or a counter mismatch return 503. After restoring either database, check the paired backup and approval sequence before accepting more work. Never reset the counter or delete approvals to clear a sync error.
+
 ### Scheduling consistency
 
 Production requires a MongoDB replica set or sharded cluster with transaction support. Competing requests for the same guard are serialized when managers schedule or reassign shifts, guards claim open shifts, the waitlist advances or a manager approves a swap. Clock-in marks the shift active and blocks reassignment and deletion until the time entry closes. The transaction commits before notifications are attempted. The local standalone development database only serializes scheduling in one API process and cannot roll back a partial write.
