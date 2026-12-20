@@ -47,7 +47,7 @@ async function request(method, path, body, formData) {
     const detail = Array.isArray(data.detail)
       ? data.detail.map(item => [item.loc?.slice(1).join('.'), item.msg].filter(Boolean).join(' — ')).join(', ')
       : data.detail;
-    throw new Error(detail || `Error ${res.status}`);
+    throw Object.assign(new Error(detail || `Error ${res.status}`), { status: res.status });
   }
   return data;
 }

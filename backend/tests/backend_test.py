@@ -666,6 +666,25 @@ class TestShiftSwaps:
                 },
             )
             assert duplicate_payroll.status_code == 409
+            separate = expect(manager_session.post(f"{BASE_URL}/api/admin/payroll", json={
+                "user_id": published["user_id"], "period_start": published["period_end"],
+                "period_end": published["period_end"], "hours_regular": 1, "pay_rate": 30,
+            }), 201)
+            separate_url = f"{BASE_URL}/api/admin/payroll/{separate['id']}"
+            decision = {"expected_revision": 0, "status": "approved"}
+            expect(manager_session.put(separate_url, json=decision), 409)
+            reason = "Separate training shift after regular duty"
+            decision["overlap_review"] = {"reason": reason, "periods": [
+                {"id": published["id"], "revision": published["revision"]}]}
+            reviewed = expect(manager_session.put(separate_url, json=decision), 200)
+            assert reviewed["history"][-1]["overlap_review"]["reason"] == reason
+            guard_copy = expect(session.get(
+                f"{BASE_URL}/api/payroll/{separate['id']}/stub", headers=guard_headers,
+            ), 200)
+            assert guard_copy["gross"] == 30 and "history" not in guard_copy and reason not in str(guard_copy)
+            expect(manager_session.put(separate_url, json={
+                "expected_revision": reviewed["revision"], "status": "cancelled",
+            }), 200)
             awaiting = expect(manager_session.get(f"{BASE_URL}/api/admin/shift-swaps?status=accepted"), 200)
             offered = next(item for item in awaiting["swaps"] if item["id"] == created["id"])
             assert offered["reason"] == created["reason"] and offered["offer_id"]

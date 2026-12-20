@@ -1966,3 +1966,90 @@ def test_payroll_history_scopes_cursors_and_keeps_summary_across_pages(replica, 
                 await server.payroll({"id": "a"}, before=cursor)
             assert denied.value.status_code == 404
     exercise(replica, monkeypatch, scenario)
+
+
+def test_payroll_concurrent_cross_source_approvals_need_current_review(replica, monkeypatch):
+    async def scenario(db):
+        await db.timeclock.insert_one(payroll_clock())
+        clock = await server.calculate_payroll(payroll_draft(), ADMIN)
+        manual = await server.admin_create_payroll(server.AdminCreatePayrollIn(
+            user_id="a", period_start="2024-12-10", period_end="2024-12-20",
+            hours_regular=3, pay_rate=23,
+        ), ADMIN)
+
+        async def approve(key, review=None):
+            return await server.admin_update_payroll(key, server.AdminUpdatePayrollIn(
+                expected_revision=0, status="approved", overlap_review=review), ADMIN)
+
+        outcomes = await asyncio.gather(approve(manual["id"]), approve(clock["id"]), return_exceptions=True)
+        assert sorted(item.status_code if isinstance(item, HTTPException) else 200 for item in outcomes) == [200, 409]
+        first = await db.payroll.find_one({"status": "approved"})
+        second = await db.payroll.find_one({"status": "submitted"})
+        assert first["overlap_checked"] and first["revision"] == 1
+        assert "overlap_review" not in first["history"][-1] and second["revision"] == 0
+        previous = {"id": first["id"], "revision": 1}
+        reason = "Separate training shift after gate duty"
+        for periods, note in [([previous, previous], reason), ([previous], " "),
+                              ([dict(previous, id="other")], reason), ([dict(previous, revision=0)], reason)]:
+            with pytest.raises(HTTPException) as blocked:
+                await approve(second["id"], {"periods": periods, "reason": note})
+            assert blocked.value.status_code == 409
+        await server.admin_update_payroll(first["id"], server.AdminUpdatePayrollIn(
+            expected_revision=1, comments=[{"text": "Reviewed"}]), ADMIN)
+        with pytest.raises(HTTPException, match="changed"):
+            await approve(second["id"], {"periods": [previous], "reason": reason})
+        saved = await approve(second["id"], {"periods": [dict(previous, revision=2)], "reason": reason})
+        event = saved["history"][-1]
+        review = event["overlap_review"]
+        assert event["by"] == ADMIN["id"] and review["reason"] == reason
+        matched = review["periods"][0]
+        assert matched["id"] == first["id"] and matched["revision"] == 2 and matched["gross"] == first["gross"]
+        assert matched["source"] == ("Manual" if first["id"] == manual["id"] else "Timeclock")
+        private = await server.payroll_stub(saved["id"], {"id": "a", "role": "employee"})
+        assert "history" not in private and reason not in str(private) and "overlap_checked" not in private
+        await server.admin_update_payroll(saved["id"], server.AdminUpdatePayrollIn(
+            expected_revision=1, status="under_review"), ADMIN)
+        with pytest.raises(HTTPException, match="need review"):
+            await server.admin_update_payroll(saved["id"], server.AdminUpdatePayrollIn(
+                expected_revision=2, status="approved"), ADMIN)
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_payroll_import_dates_and_prior_releases(replica, monkeypatch):
+    async def scenario(db):
+        await db.users.update_one({"id": "a"}, {"$set": {"licence_number": "00123456"}})
+        await db.timeclock.insert_one(payroll_clock())
+        clock = await server.calculate_payroll(payroll_draft(), ADMIN)
+        prior = dict(user_id="a", status="paid", imported=True, hours_regular=2, gross=40, revision=1,
+                     period_start="2024-12-05", period_end="2024-12-14", shift_dates=["2024-12-09"])
+        await db.payroll.insert_many([
+            dict(prior, id="unrelated"),
+            dict(prior, id="cancelled", status="cancelled", shift_dates=["2024-12-10"]),
+            dict(prior, id="different", user_id="b", shift_dates=["2024-12-10"]),
+        ])
+        async def approve(key, **values):
+            return await server.admin_update_payroll(key, server.AdminUpdatePayrollIn(
+                expected_revision=0, status="approved", **values), ADMIN)
+        assert (await approve(clock["id"]))["status"] == "approved"
+        await db.payroll.insert_one(dict(prior, id="import", status="submitted", revision=0,
+            pay_rate=20, lic_number="00123456", period_start="2024-12-09", period_end="2024-12-17",
+            shift_dates=["2024-12-10", "2024-12-12"]))
+        with pytest.raises(HTTPException, match="imported shift"):
+            await approve("import", period_start="2024-12-11")
+        with pytest.raises(HTTPException, match="need review"):
+            await approve("import")
+        saved = await approve("import", overlap_review={"periods": [{"id": clock["id"], "revision": 1}],
+                                                       "reason": "Separate assignment"})
+        assert saved["overlap_checked"]
+        # A previously approved row predating overlap checks must be reviewed
+        # on release. A failed review cannot publish an alert or a document.
+        await db.payroll.update_one({"id": clock["id"]}, {"$unset": {"overlap_checked": ""}})
+        monkeypatch.setattr(server, "_generate_pay_stub_pdf", AsyncMock(return_value="/api/files/paystubs/old.pdf"))
+        remove = AsyncMock()
+        monkeypatch.setattr(server, "_delete_stored_file", remove)
+        with pytest.raises(HTTPException, match="need review"):
+            await server.admin_update_payroll(clock["id"], server.AdminUpdatePayrollIn(
+                expected_revision=1, status="released"), ADMIN)
+        remove.assert_awaited_once()
+        assert not await db.notifications.count_documents({"category": "payroll"})
+    exercise(replica, monkeypatch, scenario)

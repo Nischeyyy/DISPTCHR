@@ -178,3 +178,49 @@ def check_clock_hours(row):
     if (Decimal(str(row["hours_regular"])) + Decimal(str(row.get("hours_overtime", 0))) !=
             timeclock_hours(row["line_items"])):
         raise HTTPException(409, "Regular and overtime hours must add up to the timeclock total.")
+
+
+def work_dates(row):
+    # Manual periods have no individual dates. In that case the entire
+    # inclusive range needs checking against the other record.
+    days = row.get("shift_dates") or [item.get("date") for item in (row.get("line_items") or [])]
+    return {day[:10] for day in days} if days and all(days) else set()
+
+
+async def review_overlaps(db, row, review, session):
+    """Check previously committed work in the same snapshot as this approval."""
+    start, end = row["period_start"][:10], row["period_end"][:10]
+    days = work_dates(row)
+    query = {
+        "user_id": row["user_id"], "id": {"$ne": row["id"]},
+        "status": {"$in": ["approved", "released", "paid"]},
+        # Older periods can include a timestamp after the calendar day.
+        "period_start": {"$lte": end + "\uffff"}, "period_end": {"$gte": start},
+    }
+    projection = {key: 1 for key in (
+        "id", "revision", "status", "period_start", "period_end", "imported",
+        "line_items.date", "shift_dates", "gross", "hours_regular", "hours_overtime", "hours_worked",
+    )}
+    matches = []
+    async for other in db.payroll.find(query, projection, session=session):
+        first = max(start, other["period_start"][:10])
+        last = min(end, other["period_end"][:10])
+        other_days = work_dates(other)
+        common = days & other_days if days and other_days else days or other_days
+        if (days or other_days) and not any(first <= day <= last for day in common):
+            continue
+        matches.append({
+            "id": other["id"], "revision": other.get("revision", 0), "status": other["status"],
+            "period_start": other["period_start"][:10], "period_end": other["period_end"][:10],
+            "source": "Import" if other.get("imported") else "Timeclock" if other.get("line_items") else "Manual",
+            "hours": round(other.get("hours_regular", other.get("hours_worked") or 0)
+                           + (other.get("hours_overtime") or 0), 2), "gross": other.get("gross"),
+        })
+    if not matches and not review:
+        return None
+    expected = {(m["id"], m["revision"]) for m in matches}
+    if not review or not review.reason.strip():
+        raise HTTPException(409, "Overlapping pay periods need review. Open this entry and explain the distinct work.")
+    if len(review.periods) != len(matches) or {(p.id, p.revision) for p in review.periods} != expected:
+        raise HTTPException(409, "Overlapping pay periods changed. Review the updated records before approving.")
+    return {"reason": review.reason.strip(), "periods": matches}

@@ -92,3 +92,97 @@ export function calculationBody(form) {
     time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   };
 }
+
+// One pass over sorted intervals. The longest active period also catches
+// nested periods, without comparing every pair of shifts in the table.
+export function overlappingPeriods(records) {
+  const flags = new Set();
+  const latest = new Map();
+  const active = records.filter(row => row.status !== 'cancelled' && row.period_start && row.period_end)
+    .sort((a, b) => a.period_start.localeCompare(b.period_start));
+  for (const row of active) {
+    const previous = latest.get(row.user_id);
+    if (previous && previous.period_end.slice(0, 10) >= row.period_start.slice(0, 10)) {
+      flags.add(previous.id);
+      flags.add(row.id);
+    }
+    if (!previous || previous.period_end < row.period_end) latest.set(row.user_id, row);
+  }
+  return flags;
+}
+
+function workDates(row) {
+  const dates = row.shift_dates?.length ? row.shift_dates : (row.line_items || []).map(item => item.date);
+  return dates.every(Boolean) ? dates.map(day => day.slice(0, 10)) : [];
+}
+
+export function conflictingWork(records, entry, form) {
+  if (!entry || entry.status === form.status || !form.user_id || !form.period_start || !form.period_end) return [];
+  if (form.status !== 'approved' && !(form.status === 'released' && !entry.overlap_checked)) return [];
+  const days = new Set(workDates(entry));
+  const matches = [];
+  for (const other of records) {
+    if (other.id === entry.id || other.user_id !== form.user_id ||
+        !['approved', 'released', 'paid'].includes(other.status)) continue;
+    const from = other.period_start?.slice(0, 10);
+    const to = other.period_end?.slice(0, 10);
+    if (!from || !to || to < form.period_start || from > form.period_end) continue;
+    const first = from > form.period_start ? from : form.period_start;
+    const last = to < form.period_end ? to : form.period_end;
+    const previous = workDates(other);
+    const candidates = previous.length ? previous : [...days];
+    const shared = candidates.filter(day => first <= day && day <= last && (!days.size || days.has(day)));
+    if (candidates.length && !shared.length) continue;
+    matches.push({
+      id: other.id, revision: other.revision ?? 0, period_start: from, period_end: to,
+      status: other.status, hours: totalHours(other), gross: other.gross,
+      source: other.imported ? 'Import' : other.line_items?.length ? 'Timeclock' : 'Manual',
+      days: [...new Set(shared)].sort(), first, last,
+    });
+  }
+  return matches;
+}
+
+export function overlapReview(matches, note) {
+  if (!matches.length) return {};
+  if (!note?.trim()) throw new Error('Explain why the overlapping periods cover different work.');
+  return { overlap_review: {
+    periods: matches.map(({id, revision}) => ({id, revision})), reason: note.trim(),
+  } };
+}
+
+export function bulkNeedsReview(records, rows, status) {
+  if (status !== 'approved' && status !== 'released') return false;
+  const selected = new Set(rows.map(row => row.id));
+  const byGuard = new Map();
+  for (const record of records) {
+    if (!byGuard.has(record.user_id)) byGuard.set(record.user_id, []);
+    const projected = selected.has(record.id) ? { ...record, status } : record;
+    byGuard.get(record.user_id).push(projected);
+  }
+  return rows.some(row => conflictingWork(byGuard.get(row.user_id), row, { ...row, status }).length > 0);
+}
+
+export function selectionRows(records, guardMap) {
+  return records.map(row => ({
+    Guard: guardMap[row.user_id]?.full_name || row.user_name || row.guard_name_import || 'Unlinked guard',
+    Period: row.period_start.slice(0, 10) + ' – ' + row.period_end.slice(0, 10),
+    Hours: Number(totalHours(row).toFixed(2)),
+    'Reg Hours': row.hours_regular ?? row.hours_worked ?? 0,
+    'OT Hours': row.hours_overtime ?? 0,
+    Rate: row.pay_rate ?? row.hourly_rate ?? 0,
+    Gross: row.gross ?? row.gross_pay ?? '', Net: row.net ?? '', Status: row.status,
+  }));
+}
+
+export function payrollCsv(rows) {
+  if (!rows.length) return '';
+  const headers = Object.keys(rows[0]);
+  function cell(value) {
+    let text = String(value ?? '');
+    // Treat names and free text as literal cells even in formula-aware spreadsheets.
+    if (typeof value === 'string' && /^(?:[\t\r\n]|[\s\u0000-\u001f]*[=+@\-＝＋＠－])/u.test(text)) text = "'" + text;
+    return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  }
+  return [headers.map(cell).join(','), ...rows.map(row => headers.map(key => cell(row[key])).join(','))].join('\r\n');
+}

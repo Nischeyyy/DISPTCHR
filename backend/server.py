@@ -41,7 +41,7 @@ from scheduling import ScheduleStore, validate_shift_interval
 from timesheet_import import parse_workbook
 from payroll_records import (
     FINAL, GUARD_FIELDS, GUARD_SUMMARY, check_transition, guard_period, pay_amounts, revision_filter,
-    check_clock_hours, check_clock_source, clock_amounts, clock_source,
+    check_clock_hours, check_clock_source, clock_amounts, clock_source, review_overlaps, serialize_clock,
 )
 from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period, parse_datetime_utc, valid_shift_rate
 from dotenv import load_dotenv
@@ -3904,8 +3904,19 @@ class AdminCreatePayrollIn(BaseModel):
     comments: List[PayrollCommentIn] = Field(default_factory=list, max_length=500)
 
 
+class ReviewedPayPeriod(BaseModel):
+    id: str = Field(min_length=1, max_length=100)
+    revision: int = Field(ge=0, strict=True)
+
+
+class PayrollOverlapReview(BaseModel):
+    periods: List[ReviewedPayPeriod] = Field(min_length=1, max_length=500)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
 class AdminUpdatePayrollIn(BaseModel):
-    expected_revision: int = Field(ge=0)
+    expected_revision: int = Field(ge=0, strict=True)
+    overlap_review: Optional[PayrollOverlapReview] = None
     tax_rate: Optional[float] = Field(default=None, ge=0, le=1)
     overtime_multiplier: Optional[float] = Field(default=None, ge=1, le=10, multiple_of=0.01)
     status: Optional[Literal["submitted", "under_review", "approved", "released", "paid", "cancelled"]] = None
@@ -4867,7 +4878,7 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
         raise HTTPException(404, "Payroll record not found")
     if body.expected_revision != current.get("revision", 0):
         raise HTTPException(409, "Payroll changed. Refresh before editing.")
-    raw = body.model_dump(exclude_unset=True, exclude={"expected_revision"})
+    raw = body.model_dump(exclude_unset=True, exclude={"expected_revision", "overlap_review"})
     if raw.get("hours_worked") is not None and raw.get("hours_regular") is None:
         raw["hours_regular"] = raw["hours_worked"]
     if raw.get("hourly_rate") is not None and raw.get("pay_rate") is None:
@@ -4928,6 +4939,20 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
         raise HTTPException(409, "A payroll record already exists for this guard and period")
     source = current["status"]
     target = merged["status"]
+    # New approvals are checked against all prior commitments. Older approvals
+    # have no check on file and must go through this review before release.
+    review_required = target != source and (
+        target == "approved" or (target == "released" and not current.get("overlap_checked"))
+    )
+    if body.overlap_review and not review_required:
+        raise HTTPException(409, "Only a pending approval or unchecked release can record an overlap review.")
+    if merged.get("imported") and target not in ("cancelled", "paid") and (
+        target in ("approved", "released") or any(k in update for k in ("period_start", "period_end"))
+    ) and any(
+        not merged["period_start"][:10] <= day[:10] <= merged["period_end"][:10]
+        for day in merged.get("shift_dates") or []
+    ):
+        raise HTTPException(409, "The pay period must include every imported shift date.")
     revision = body.expected_revision + 1
     if merged.get("line_items") and target != "cancelled" and any(
         key in update and merged[key] != current.get(key) for key in ("hours_regular", "hours_overtime")
@@ -4979,6 +5004,16 @@ async def admin_update_payroll(payroll_id: str, body: AdminUpdatePayrollIn, admi
             latest = await clock_source(db, merged, session)
             check_clock_source(merged, latest)
             mutation["$set"] = {**update, "clock_entry_ids": latest["clock_entry_ids"]}
+        if review_required:
+            if not merged.get("line_items"):
+                # Calculated runs already share this employee write in clock_source.
+                await serialize_clock(db, merged["user_id"], session)
+            evidence = await review_overlaps(db, merged, body.overlap_review, session)
+            changes = {**mutation["$set"], "overlap_checked": True}
+            if evidence:
+                events = update["history"]
+                changes["history"] = [*events[:-1], {**events[-1], "overlap_review": evidence}]
+            mutation["$set"] = changes
         updated = await db.payroll.find_one_and_update(
             revision_filter(current), mutation, projection={"_id": 0, "import_shift_keys": 0, "clock_entry_ids": 0},
             return_document=ReturnDocument.AFTER, session=session,

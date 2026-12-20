@@ -2,9 +2,11 @@ import { RangeFilter } from '@/components/ui/dual-range-slider';
 import OrbitCta from '@/components/ui/orbit-cta';
 import ToggleSwitch from "@/components/ui/toggle-switch-glass";
 import FloatingLabelInput from "@/components/ui/floating-label-input";
-import { useEffect, useState, useMemo, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useMemo, useRef } from 'react';
 import { api } from '../api/client.js';
-import { importGrossCents, importSelection } from '../domain/payroll.js';
+import { bulkNeedsReview, importGrossCents, importSelection, conflictingWork, overlappingPeriods, overlapReview,
+  payrollCsv, selectionRows } from '../domain/payroll.js';
+import { PayrollOverlap, PayrollReviews } from '../components/PayrollOverlap.jsx';
 import { calculationBody, canChange, locked, payrollBody, preview, statusOptions, totalHours, summarizePayroll } from '../domain/payroll.js';
 import PageHeader from '../components/PageHeader.jsx';
 import Badge from '../components/Badge.jsx';
@@ -32,9 +34,25 @@ const EMPTY = {
   status: 'submitted', notes: '', deductions: [], paid_via: '',
 };
 
+function PayrollDrawer({ children, onClose }) {
+  const dialog = useRef(null);
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    node.showModal();
+    return () => node.close();
+  }, []);
+  return (
+    <dialog ref={dialog} aria-label="Payroll details" onCancel={onClose}
+      onClick={event => { if (event.target === event.currentTarget) onClose(); }}
+      className="fixed inset-y-0 left-auto right-0 m-0 h-dvh max-h-dvh w-full max-w-md border-0 bg-white p-0 shadow-2xl backdrop:bg-black/20">
+      <div className="flex h-full flex-col overflow-hidden">{children}</div>
+    </dialog>
+  );
+}
+
 export default function Payroll() {
   const [hours, setHours] = useState(null);
-  const [entries, setEntries] = useState([]);
+  const [allEntries, setEntries] = useState([]);
   const [guards, setGuards] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -54,6 +72,11 @@ export default function Payroll() {
   const [error, setError] = useState('');
   const [preferenceError, setPreferenceError] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
+  const entries = useMemo(() => filterStatus ? allEntries.filter(row => row.status === filterStatus) : allEntries,
+    [allEntries, filterStatus]);
+  const matches = useMemo(() => conflictingWork(allEntries, editing, form), [allEntries, editing, form]);
+  const reviewKey = JSON.stringify([editing?.revision, form.user_id, form.period_start, form.period_end,
+    ...matches.map(match => [match.id, match.revision])]);
   const [filterGuardIds, setFilterGuardIds] = useState([]);
   const [guardSearchOpen, setGuardSearchOpen] = useState(false);
   const [guardSearchText, setGuardSearchText] = useState('');
@@ -112,7 +135,7 @@ export default function Payroll() {
   const [bulkSaving, setBulkSaving] = useState(false);
   function toggleSelect(id) { setSelectedIds(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; }); }
   function toggleSelectAll() {
-    setSelectedIds(prev => prev.size === displayedEntries.length ? new Set() : new Set(displayedEntries.map(e => e.id)));
+    setSelectedIds(prev => displayedEntries.every(e => prev.has(e.id)) ? new Set() : new Set(displayedEntries.map(e => e.id)));
   }
   async function changeSelected(status) {
     const rows = displayedEntries.filter(entry => selectedIds.has(entry.id));
@@ -122,6 +145,10 @@ export default function Payroll() {
     }
     if (rows.some(entry => status ? !statusOptions(entry).slice(1).includes(status) : entry.status !== 'submitted')) {
       alert(status ? 'Select entries at a valid stage for this action.' : 'Only submitted entries can be deleted.');
+      return;
+    }
+    if (bulkNeedsReview(allEntries, rows, status)) {
+      alert('Some periods cover the same work dates. Review those entries individually before continuing.');
       return;
     }
     if (!window.confirm(`${status ? 'Set status to ' + status.replace('_', ' ') + ' for' : 'Delete'} ${rows.length} entries?`)) return;
@@ -160,12 +187,7 @@ export default function Payroll() {
 
   function downloadCsv(rows, fileName) {
     if (!rows.length) return;
-    const headers = Object.keys(rows[0]);
-    const cell = value => {
-      const text = String(value ?? '');
-      return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-    };
-    const csv = [headers.join(','), ...rows.map(row => headers.map(header => cell(row[header])).join(','))].join('\n');
+    const csv = payrollCsv(rows);
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
     const link = document.createElement('a');
     link.href = url; link.download = fileName; link.click();
@@ -174,13 +196,11 @@ export default function Payroll() {
 
   function bulkExportCsv() {
     const rows = displayedEntries.filter(e => selectedIds.has(e.id));
-    downloadCsv(rows.map(e => ({
-      Guard: guardMap[e.user_id]?.full_name || '',
-      Period: `${e.period_start} – ${e.period_end}`,
-      Hours: e.hours_regular ?? e.hours_worked ?? 0,
-      Rate: e.pay_rate ?? e.hourly_rate ?? 0,
-      Gross: e.gross ?? 0, Net: e.net ?? 0, Status: e.status,
-    })), 'payroll-selection.csv');
+    if (rows.length !== selectedIds.size) {
+      alert('Some selected records are hidden. Clear the selection and select visible records.');
+      return;
+    }
+    downloadCsv(selectionRows(rows, guardMap), 'payroll-selection.csv');
   }
 
   // ── Comments (audit trail) ──
@@ -228,7 +248,7 @@ export default function Payroll() {
     const request = ++listRequest.current;
     try {
       const [pd, gd, preferences] = await Promise.all([
-        api.payroll(filterStatus ? `?status=${filterStatus}` : ''),
+        api.payroll(),
         api.payrollGuards(),
         api.payrollPreferences(),
       ]);
@@ -248,7 +268,7 @@ export default function Payroll() {
       if (request === listRequest.current) setLoading(false);
     }
   }
-  useEffect(() => { setLoading(true); load(); }, [filterStatus]);
+  useEffect(() => { load(); }, []);
 
   function openCreate() { setForm(EMPTY); setEditing(null); setError(''); setModal('entry'); }
   async function refreshHours() {
@@ -298,10 +318,16 @@ export default function Payroll() {
     if (saving || refreshing.current) return;
     setSaving(true); setError(''); setRefreshed('');
     try {
-      const body = payrollBody(form, editing);
+      const body = {
+        ...payrollBody(form, editing),
+        ...overlapReview(matches, new FormData(e.currentTarget).get('overlap_reason')),
+      };
       editing ? await api.updatePayroll(editing.id, body) : await api.createPayroll(body);
       setModal(null); await load();
-    } catch (err) { setError(err.message); } finally { setSaving(false); }
+    } catch (err) {
+      if (err.status === 409) await load();
+      setError(err.message);
+    } finally { setSaving(false); }
   }
 
   // Deduction helpers
@@ -396,41 +422,27 @@ export default function Payroll() {
 
   // ── Anomaly detection ──
   const anomalyIds = useMemo(() => {
-    const guardGross = {};
-    entries.filter(row => row.status !== 'cancelled').forEach(e => {
+    const guardGross = new Map();
+    allEntries.filter(row => row.status !== 'cancelled').forEach(e => {
       const gross = e.gross ?? e.gross_pay ?? ((e.hours_regular ?? 0) * (e.pay_rate ?? 0));
-      if (!guardGross[e.user_id]) guardGross[e.user_id] = [];
-      guardGross[e.user_id].push(gross);
+      const group = guardGross.get(e.user_id) ?? { sum: 0, count: 0 };
+      group.sum += gross;
+      group.count++;
+      guardGross.set(e.user_id, group);
     });
     const bad = new Set();
-    entries.filter(row => row.status !== 'cancelled').forEach(e => {
+    allEntries.filter(row => row.status !== 'cancelled').forEach(e => {
       const hrs  = totalHours(e);
       const rate = e.pay_rate ?? e.hourly_rate ?? 0;
       const gross = e.gross ?? e.gross_pay ?? (hrs * rate);
-      const list = guardGross[e.user_id] || [];
-      const avg  = list.reduce((a, b) => a + b, 0) / (list.length || 1);
-      if (hrs === 0 || rate === 0 || (list.length > 1 && Math.abs(gross - avg) > avg * 0.6)) bad.add(e.id);
+      const { sum, count } = guardGross.get(e.user_id);
+      const avg = sum / count;
+      if (hrs === 0 || rate === 0 || (count > 1 && Math.abs(gross - avg) > avg * 0.6)) bad.add(e.id);
     });
     return bad;
-  }, [entries]);
+  }, [allEntries]);
 
-  // ── Overlap detection ──
-  const overlapIds = useMemo(() => {
-    const byGuard = {};
-    entries.filter(row => row.status !== 'cancelled').forEach(e => { (byGuard[e.user_id] = byGuard[e.user_id] || []).push(e); });
-    const bad = new Set();
-    Object.values(byGuard).forEach(list => {
-      for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
-        const a = list[i], b = list[j];
-        if (a.period_start && a.period_end && b.period_start && b.period_end) {
-          if (new Date(a.period_start) <= new Date(b.period_end) && new Date(b.period_start) <= new Date(a.period_end)) {
-            bad.add(a.id); bad.add(b.id);
-          }
-        }
-      }
-    });
-    return bad;
-  }, [entries]);
+  const overlapIds = useMemo(() => overlappingPeriods(allEntries), [allEntries]);
 
   // ── Sort toggle ──
   function toggleSort(key) {
@@ -491,11 +503,12 @@ export default function Payroll() {
       const rate = e.pay_rate ?? e.hourly_rate ?? 0;
       const gross = e.gross ?? e.gross_pay ?? (hrs * rate);
       const ded   = e.total_deductions ?? (e.deductions||[]).reduce((s,d)=>s+(d.amount||0),0);
-      const net   = e.net ?? (gross - ded);
+      const net   = e.net ?? (gross - ded - (e.tax_withheld ?? 0));
       return {
-        Guard:       guardMap[e.user_id]?.full_name || e.user_name || '—',
+        Guard:       guardMap[e.user_id]?.full_name || e.user_name || e.guard_name_import || '—',
         'Period Start': e.period_start ? e.period_start.slice(0,10) : '—',
         'Period End':   e.period_end   ? e.period_end.slice(0,10)   : '—',
+        Hours: Number(totalHours(e).toFixed(2)),
         'Reg Hours':  +hrs.toFixed(2),
         'OT Hours':   +(e.hours_overtime ?? 0).toFixed(2),
         'Rate ($/hr)': +rate.toFixed(2),
@@ -604,11 +617,12 @@ export default function Payroll() {
       )}
 
       {/* ── Status tabs ── */}
-      <div className="flex gap-1 mb-5 border-b border-gray-100 pb-0">
+      <div className="flex gap-1 mb-5 overflow-x-auto whitespace-nowrap border-b border-gray-100 pb-0">
         {['', 'submitted', 'under_review', 'approved', 'released', 'paid', 'cancelled'].map(s => {
           const label = s ? s.replace('_', ' ').charAt(0).toUpperCase() + s.replace('_', ' ').slice(1) : 'All';
           return (
-            <button key={s} onClick={() => setFilterStatus(s)}
+            <button key={s} aria-pressed={filterStatus === s}
+              onClick={() => { setSelectedIds(new Set()); setHours(null); setFilterStatus(s); }}
               className={`px-4 py-2.5 text-sm font-medium transition-colors border-b-2 -mb-px ${
                 filterStatus === s
                   ? 'border-gray-900 text-gray-900'
@@ -801,8 +815,8 @@ export default function Payroll() {
                   <tr>
                     {/* Bulk checkbox */}
                     <th className="table-head w-10">
-                      <input type="checkbox" className="w-4 h-4 accent-gray-900 cursor-pointer"
-                        checked={selectedIds.size === displayedEntries.length && displayedEntries.length > 0}
+                      <input type="checkbox" aria-label="Select all visible payroll entries" className="w-4 h-4 accent-gray-900 cursor-pointer"
+                        checked={displayedEntries.length > 0 && displayedEntries.every(e => selectedIds.has(e.id))}
                         onChange={toggleSelectAll} />
                     </th>
                     {[
@@ -852,8 +866,8 @@ export default function Payroll() {
 
                         {/* Bulk checkbox */}
                         <td className="table-cell" onClick={ev => ev.stopPropagation()}>
-                          <input type="checkbox" className="w-4 h-4 accent-gray-900 cursor-pointer"
-                            checked={isSelected} onChange={() => toggleSelect(e.id)} />
+                          <input type="checkbox" aria-label={'Select ' + (guardMap[e.user_id]?.full_name || e.guard_name_import || 'payroll') + ' ' + e.period_start}
+                            className="w-4 h-4 accent-gray-900 cursor-pointer" checked={isSelected} onChange={() => toggleSelect(e.id)} />
                         </td>
 
                         {colSettings.guard !== false && (
@@ -868,7 +882,7 @@ export default function Payroll() {
                         )}
                         {colSettings.period !== false && (
                           <td className="table-cell text-xs text-gray-600">
-                            {e.period_start ? format(parseISO(e.period_start), 'MMM d') : '—'} – {e.period_end ? format(parseISO(e.period_end), 'MMM d') : '—'}
+                            {e.period_start ? format(parseISO(e.period_start), 'MMM d, yyyy') : '—'} – {e.period_end ? format(parseISO(e.period_end), 'MMM d, yyyy') : '—'}
                           </td>
                         )}
                         {colSettings.hours      !== false && <td className="table-cell text-sm font-mono">{hrs?.toFixed(2) ?? '—'}h</td>}
@@ -901,6 +915,8 @@ export default function Payroll() {
                                 <FileText size={15} />
                               </a>
                             )}
+                            <button title="View payroll details" aria-label="View payroll details" onClick={() => setDetailEntry(e)}
+                              className="text-gray-600 hover:text-gray-900 p-1.5"><FileSpreadsheet size={16} /></button>
                             {canChange(e) && <button title="Edit payroll" onClick={() => openEdit(e)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={16} /></button>}
                           </div>
                         </td>
@@ -916,7 +932,7 @@ export default function Payroll() {
 
       {/* ── Bulk action bar ── */}
       {selectedIds.size > 0 && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 bg-gray-900 text-white px-5 py-3 rounded-2xl shadow-2xl border border-white/10">
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex w-max max-w-[95vw] flex-wrap items-center justify-center gap-2 bg-gray-900 text-white p-3 rounded-2xl shadow-2xl border border-white/10">
           <span className="text-sm font-semibold">{selectedIds.size} selected</span>
           <div className="w-px h-5 bg-white/20" />
           <button disabled={bulkSaving} onClick={() => changeSelected('approved')}
@@ -941,8 +957,8 @@ export default function Payroll() {
             className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 transition-colors disabled:opacity-50">
             <Trash2 size={14} /> Delete
           </button>
-          <button onClick={() => setSelectedIds(new Set())}
-            className="ml-1 text-white/50 hover:text-white transition-colors">
+          <button aria-label="Clear payroll selection" onClick={() => setSelectedIds(new Set())}
+            className="ml-1 text-white/80 hover:text-white transition-colors">
             <X size={16} />
           </button>
         </div>
@@ -998,7 +1014,7 @@ export default function Payroll() {
       {modal === 'entry' && (
         <Modal title={editing ? 'Edit Payroll Entry' : 'Add Payroll Entry'} onClose={() => { if (!saving) setModal(null); }} size="lg">
           <form aria-label="Payroll entry" onSubmit={handleSave} className="space-y-5">
-            {error && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
+            {error && <p role="alert" className="text-red-800 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
 
             {editing?.line_items?.length > 0 && (
               <section aria-label="Timeclock hours" className="rounded-xl bg-gray-50 border border-gray-200 p-4 text-sm">
@@ -1036,14 +1052,14 @@ export default function Payroll() {
             </div>
 
             {/* Period */}
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div><FloatingLabelInput label="Period Start" type="date" disabled={Boolean(editing?.line_items?.length)} aria-label="Period Start" value={form.period_start} onChange={f('period_start')} required /></div>
               <div><FloatingLabelInput label="Period End" type="date" disabled={Boolean(editing?.line_items?.length)} aria-label="Period End" value={form.period_end} onChange={f('period_end')} required /></div>
               <div><FloatingLabelInput label="Pay Date" type="date" aria-label="Pay Date" value={form.pay_date} onChange={f('pay_date')} /></div>
             </div>
 
             {/* Hours & Rate */}
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div><FloatingLabelInput label="Hours Worked" type="number" step="0.01" min="0" aria-label="Hours Worked" value={form.hours_regular} onChange={f('hours_regular')} required /></div>
               <div><FloatingLabelInput label="Overtime Hours" type="number" step="0.01" min="0" aria-label="Overtime Hours" value={form.hours_overtime} onChange={f('hours_overtime')} /></div>
               <div><FloatingLabelInput label="Hourly Rate ($)" type="number" step="0.01" min="0.01" max="1000" aria-label="Hourly Rate" value={form.pay_rate} onChange={f('pay_rate')} required /></div>
@@ -1093,8 +1109,8 @@ export default function Payroll() {
             {/* Paid via & Status */}
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="label">Paid Via</label>
-                <select className="input" value={form.paid_via} onChange={f('paid_via')}>
+                <label className="label" htmlFor="payroll-via">Paid Via</label>
+                <select className="input" id="payroll-via" value={form.paid_via} onChange={f('paid_via')}>
                   {PAID_VIA_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                 </select>
               </div>
@@ -1108,8 +1124,10 @@ export default function Payroll() {
               </div>
             </div>
 
+            <PayrollOverlap key={reviewKey} matches={matches} />
+
             {/* Notes */}
-            <div><label className="label">Notes</label><textarea disabled={locked(editing)} className="input resize-none" rows={2} value={form.notes} onChange={f('notes')} /></div>
+            <div><label className="label" htmlFor="payroll-notes">Notes</label><textarea id="payroll-notes" disabled={locked(editing)} className="input resize-none" rows={2} value={form.notes} onChange={f('notes')} /></div>
 
             {/* Audit trail comments (feature) */}
             {features.comments && (
@@ -1622,14 +1640,7 @@ export default function Payroll() {
         const statusColour = STATUS_COLOURS[de.status] || 'text-gray-500';
 
         return (
-          <>
-            {/* Backdrop */}
-            <div className="fixed inset-0 z-40 bg-black/20 backdrop-blur-[1px]"
-              onClick={() => setDetailEntry(null)} />
-
-            {/* Drawer */}
-            <div className="fixed right-0 top-0 h-full z-50 w-full max-w-md bg-white shadow-2xl flex flex-col overflow-hidden">
-
+          <PayrollDrawer onClose={() => setDetailEntry(null)}>
               {/* Header */}
               <div className="flex items-start gap-4 px-6 pt-6 pb-5 border-b border-gray-100">
                 <div className="w-12 h-12 rounded-full bg-gray-900 flex items-center justify-center text-white font-bold text-lg flex-shrink-0">
@@ -1645,7 +1656,8 @@ export default function Payroll() {
                     </span>
                   </div>
                 </div>
-                <button onClick={() => setDetailEntry(null)} className="text-gray-300 hover:text-gray-700 transition-colors mt-0.5">
+                <button aria-label="Close payroll details" onClick={() => setDetailEntry(null)}
+                  className="grid size-9 place-items-center rounded-full text-gray-600 hover:bg-gray-100">
                   <X size={20} />
                 </button>
               </div>
@@ -1757,6 +1769,7 @@ export default function Payroll() {
                   </div>
                 </div>
 
+                <PayrollReviews history={de.history} />
                 {/* Notes */}
                 {de.notes && !de.notes.includes('Imported from timesheet') && (
                   <div>
@@ -1767,7 +1780,7 @@ export default function Payroll() {
               </div>
 
               {/* Footer actions */}
-              <div className="px-6 py-4 border-t border-gray-100 flex items-center gap-3">
+              <div className="px-6 py-4 border-t border-gray-100 flex flex-wrap items-center gap-3">
                 {canChange(de) && <button onClick={() => { setDetailEntry(null); openEdit(de); }}
                   className="flex-1 flex items-center justify-center gap-2 btn-secondary text-sm">
                   <Edit2 size={14} /> Edit entry
@@ -1779,8 +1792,7 @@ export default function Payroll() {
                   </button>
                 )}
               </div>
-            </div>
-          </>
+          </PayrollDrawer>
         );
       })()}
     </div>

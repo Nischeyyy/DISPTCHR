@@ -34,7 +34,7 @@ export const FEATURE_DEFS = [
     id: 'overlap',
     icon: Calendar,
     title: 'Period Overlap Detection',
-    desc: 'Warns when two payroll entries for the same guard cover overlapping date ranges.',
+    desc: 'Highlight overlapping periods in the table. Managers still review overlapping work before approval.',
     color: 'text-red-600', bg: 'bg-red-50', border: 'border-red-200',
   },
   {
