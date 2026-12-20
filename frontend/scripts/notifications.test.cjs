@@ -62,3 +62,13 @@ test("incident updates open only a specific local report", () => {
   assert.equal(open("/incidents/../settings"), null);
   assert.equal(open("/incidents/" + id + "?next=/"), null);
 });
+
+test("superseded or removed assignments open the schedule without an old shift ID", () => {
+  const { notificationTarget } = loadNotifications();
+  for (const fields of [{ former_start: "2026-12-10T13:00:00Z" }, { open_schedule: true }]) {
+    const target = notificationTarget({ category: "shift", shift_id: "old", ...fields });
+    assert.equal(target.pathname, "/(tabs)/schedule");
+    assert.equal(target.params, undefined);
+  }
+  assert.equal(notificationTarget({ category: "shift", shift_id: "../other" }), null);
+});

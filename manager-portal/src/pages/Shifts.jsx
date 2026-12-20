@@ -10,7 +10,7 @@ import Modal from '../components/Modal.jsx';
 import Badge from '../components/Badge.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
-import { Calendar, Plus, Trash2, Edit2, Search } from 'lucide-react';
+import { Calendar, Plus, Trash2, Edit2, Search, LockKeyhole } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { shiftInputTime, shiftPayload } from '../domain/adminForms.js';
 
@@ -59,18 +59,22 @@ export default function Shifts() {
       const payload = shiftPayload(form, editing);
       editing ? await api.updateShift(editing.id, payload) : await api.createShift(payload);
       setModal(false); await load();
-    } catch (err) { setError(err.message); } finally { setSaving(false); }
+    } catch (err) { setError(err.message); if (editing) await load(); } finally { setSaving(false); }
   }
 
   async function handleDelete(s) {
-    if (!confirm('Delete this shift?')) return;
-    try { await api.deleteShift(s.id); await load(); } catch (err) { alert(err.message); }
+    if (!confirm(`Remove the shift on ${format(parseISO(s.start), 'MMM d, HH:mm')} for ${guardMap[s.user_id]?.full_name || 'this guard'}?`)) return;
+    try { await api.deleteShift(s.id, s.instructions_revision ?? 0); await load(); } catch (err) { alert(err.message); await load(); }
   }
 
   const guardMap = Object.fromEntries(guards.map(g => [g.id, g]));
   const siteMap  = Object.fromEntries(sites.map(s => [s.id, s]));
   const projectMap = Object.fromEntries(projects.map(p => [p.id, p]));
   const f = (k) => (e) => setForm(p => ({ ...p, [k]: e.target.value }));
+
+  const latest = editing && shifts.find(shift => shift.id === editing.id);
+  const changed = editing && (!latest || latest.has_time_record ||
+    (latest.instructions_revision ?? 0) !== (editing.instructions_revision ?? 0));
 
   const filtered = shifts.filter(s => {
     if (!inRange(s)) return false;
@@ -138,10 +142,14 @@ export default function Shifts() {
                         )}
                       </td>
                       <td className="table-cell text-right">
-                        <div className="flex gap-1 justify-end">
-                          <button onClick={() => openEdit(s)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>
-                          <button onClick={() => handleDelete(s)} className="text-gray-400 hover:text-red-500 p-1.5 rounded transition-colors"><Trash2 size={15} /></button>
-                        </div>
+                        {s.has_time_record ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs text-gray-600">
+                            <LockKeyhole size={14} aria-hidden="true" /> Time recorded
+                          </span>
+                        ) : <div className="flex gap-1 justify-end">
+                          <button aria-label={`Edit shift for ${guardMap[s.user_id]?.full_name || 'guard'}`} onClick={() => openEdit(s)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>
+                          <button aria-label={`Remove shift for ${guardMap[s.user_id]?.full_name || 'guard'}`} onClick={() => handleDelete(s)} className="text-gray-400 hover:text-red-500 p-1.5 rounded transition-colors"><Trash2 size={15} /></button>
+                        </div>}
                       </td>
                     </tr>
                   ))}
@@ -155,7 +163,13 @@ export default function Shifts() {
       {modal && (
         <Modal title={editing ? 'Edit Shift' : 'New Shift'} onClose={() => setModal(false)}>
           <form onSubmit={handleSave} className="space-y-4">
-            {error && <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
+            {changed ? <div role="alert" className="space-y-2 rounded-xl bg-gray-100 p-3 text-sm text-gray-800">
+              {latest?.has_time_record ? 'Time was recorded for this shift. Review corrections in Timeclock.'
+                : latest ? 'This shift changed while you were editing. Review the latest version before saving.'
+                : 'This shift is no longer available.'}
+              {latest && !latest.has_time_record && <button type="button" className="block font-semibold underline"
+                onClick={() => openEdit(latest)}>Load latest version</button>}
+            </div> : error && <p role="alert" className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
             <div className="grid grid-cols-2 gap-4">
               <div className="col-span-2">
                 <label className="label">Guard</label>
@@ -176,11 +190,11 @@ export default function Shifts() {
                 </select>
               </div>
               <FloatingLabelInput label="Pay Rate ($/hr)" type="number" min="0" max="1000" step="0.01" value={form.pay_rate} onChange={f('pay_rate')} required />
-              <div className="col-span-2"><label className="label">Notes</label><textarea className="input resize-none" rows={2} value={form.notes} onChange={f('notes')} /></div>
+              <div className="col-span-2"><label htmlFor="shift-notes" className="label">Notes</label><textarea id="shift-notes" className="input resize-none" rows={2} value={form.notes} onChange={f('notes')} /></div>
             </div>
             <div className="flex justify-end gap-3 pt-2">
               <button type="button" className="btn-secondary" onClick={() => setModal(false)}>Cancel</button>
-              <button type="submit" className="btn-primary" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+              <button type="submit" className="btn-primary" disabled={saving || Boolean(changed)}>{saving ? 'Saving…' : 'Save'}</button>
             </div>
           </form>
         </Modal>

@@ -17,6 +17,7 @@ from typing import Optional
 import httpx
 from dotenv import load_dotenv
 from company_identity import company_identity
+from jobs import enqueue
 from production_settings import channel_errors, environment_name
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -125,6 +126,7 @@ async def save_inapp(
     category: str = "general",
     link: Optional[str] = None,
     *, session=None, required: bool = False, sos_alert_id: Optional[str] = None,
+    shift: Optional[dict] = None, former_start: Optional[str] = None,
 ) -> None:
     """Persist in-app notification records for one or more users."""
     if not user_ids:
@@ -139,6 +141,9 @@ async def save_inapp(
             "category": category,
             "link": link,
             **({"sos_alert_id": sos_alert_id} if sos_alert_id else {}),
+            **({"shift_id": shift["id"], "shift_start": shift["start"],
+                "shift_revision": shift.get("instructions_revision", 0)} if shift else {}),
+            **({"former_start": former_start} if former_start else {}),
             "read": False,
             "created_at": now,
         }
@@ -150,6 +155,29 @@ async def save_inapp(
         if required or session is not None:
             raise
         logger.warning("In-app notification save failed: %s", type(exc).__name__)
+
+
+async def shift_notice(db, shift, event, session):
+    """Commit the inbox receipt and generic push job with the assignment."""
+    messages = {
+        "assigned": ("New shift assigned", "Review your shift details and instructions."),
+        "updated": ("Shift updated", "Review the latest shift details and instructions."),
+        "claimed": ("Shift claimed", "Your claim is confirmed. Review your instructions."),
+        "promoted": ("Waitlist spot confirmed", "You have a shift. Review your instructions."),
+        "incoming_swap": ("Shift swap approved", "You are covering this shift. Review your instructions."),
+        "outgoing_swap": ("Shift swap approved", "You are no longer covering this shift."),
+        "reassigned": ("Shift reassigned", "You are no longer assigned to this shift."),
+        "cancelled": ("Shift cancelled", "Your manager cancelled this shift."),
+        "removed": ("Shift removed", "Your manager removed this shift."),
+    }
+    title, body = messages[event]
+    uid = shift["user_id"]
+    former = event in {"outgoing_swap", "reassigned", "cancelled", "removed"}
+    await save_inapp(db, [uid], title, body, category="shift", required=True, session=session,
+                     shift=None if former else shift, former_start=shift["start"] if former else None)
+    # Never put site details, pay, notes or the other guard's identity on a lock screen.
+    await enqueue(db, "push", {"recipients": [uid]},
+                  f"shift:{shift['id']}:{shift.get('instructions_revision', 0)}:{event}:{uid}", session=session)
 
 
 # ── Email Templates ───────────────────────────────────────────────────────────

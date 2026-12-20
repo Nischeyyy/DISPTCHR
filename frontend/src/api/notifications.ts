@@ -8,6 +8,8 @@ export type AppNotification = {
   sos_alert_id?: string;
   shift_id?: string;
   shift_start?: string;
+  former_start?: string;
+  open_schedule?: boolean;
   post_id?: string;
   link?: string;
   read: boolean;
@@ -24,7 +26,10 @@ export function notificationTarget(item: AppNotification) {
     const match = /^\/incidents\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.exec(item.link ?? '');
     if (match) return { pathname: '/incidents', params: { reportId: match[1] } } as const;
   }
-  if (item.category === 'shift' && item.shift_id) {
+  if (item.category === 'shift' && (item.former_start || item.open_schedule)) {
+    return { pathname: '/(tabs)/schedule' } as const;
+  }
+  if (item.category === 'shift' && item.shift_id && /^[a-zA-Z0-9_-]{1,100}$/.test(item.shift_id)) {
     return { pathname: '/shift/[id]', params: { id: item.shift_id } } as const;
   }
   if (item.category === 'community' && item.post_id) {

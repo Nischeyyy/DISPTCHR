@@ -730,11 +730,6 @@ async def queue_email(to: str, subject: str, html: str, text: str = "", idempote
         await enqueue_job(db, "email", {"to": to, "subject": subject, "html": html, "text": text}, idempotency_key)
 
 
-async def queue_sms(to: str, body: str, idempotency_key: Optional[str] = None):
-    if to:
-        await enqueue_job(db, "sms", {"to": to, "body": body}, idempotency_key)
-
-
 # ============================================================
 # Pydantic Models
 # ============================================================
@@ -1612,19 +1607,26 @@ async def get_notifications(user=Depends(get_current_user), limit: int = 60):
     items = await db.notifications.find(
         {"user_id": user["id"]}, {"_id": 0}
     ).sort("created_at", -1).to_list(min(limit, 100))
-    # A published reminder can outlive a transfer, time change or deletion.
-    # Resolve all visible reminders together before returning shift links.
-    ids = [item["shift_id"] for item in items if item.get("shift_start") and item.get("shift_id")]
+    # A receipt can outlive a transfer, time change, newer revision or deletion.
+    # Resolve all links against the guard's current assignments in one read.
+    ids = [item["shift_id"] for item in items if item.get("shift_id")]
     if ids:
-        current = {shift["id"]: parse_datetime_utc(shift["start"]) async for shift in db.shifts.find(
+        current = {shift["id"]: shift async for shift in db.shifts.find(
             {"id": {"$in": ids}, "user_id": user["id"], "status": {"$ne": "cancelled"}},
-            {"id": 1, "start": 1},
+            {"id": 1, "start": 1, "instructions_revision": 1},
         )}
         for item in items:
-            if item.get("shift_start") and current.get(item.get("shift_id")) != parse_datetime_utc(item["shift_start"]):
-                item.pop("shift_id", None)
-                item.pop("shift_start")
-                item.update(title="Schedule changed", body="Check your schedule for the latest assignments.")
+            if not item.get("shift_id"):
+                continue
+            shift = current.get(item["shift_id"])
+            if (not shift or not item.get("shift_start")
+                    or parse_datetime_utc(shift["start"]) != parse_datetime_utc(item["shift_start"])
+                    or ("shift_revision" in item and item["shift_revision"] != shift.get("instructions_revision", 0))):
+                item.pop("shift_id")
+                item.pop("shift_start", None)
+                item.pop("shift_revision", None)
+                item.update(title="Schedule changed", body="Check your schedule for the latest assignments.",
+                            open_schedule=True)
     return {"notifications": items}
 
 
@@ -2053,12 +2055,12 @@ async def get_shift(shift_id: str, user=Depends(get_current_user)):
     return s
 
 
-class ShiftAcknowledgementIn(BaseModel):
+class ShiftRevisionIn(BaseModel):
     expected_revision: int = Field(ge=0, le=2**63 - 1, strict=True)
 
 
 @api.post("/shifts/{shift_id}/acknowledge-instructions")
-async def acknowledge_instructions(shift_id: str, body: ShiftAcknowledgementIn, user=Depends(get_current_user)):
+async def acknowledge_instructions(shift_id: str, body: ShiftRevisionIn, user=Depends(get_current_user)):
     owner = {"id": shift_id, "user_id": user["id"]}
     # Shifts created before revision tracking start at zero. A retry must preserve
     # the first acknowledgement time, even when two devices submit together.
@@ -2122,23 +2124,10 @@ async def list_open_shifts(
 
 @api.post("/open-shifts/{shift_id}/claim")
 async def claim_shift(shift_id: str, user=Depends(get_current_user)):
-    assigned, source = await schedules.run(lambda session: schedules.claim(shift_id, user["id"], session))
+    assigned, _ = await schedules.run(lambda session: schedules.claim(shift_id, user["id"], session))
     if not assigned:
         return {"status": "waitlisted"}
-    await send_push([user["id"]])
-    await notif.save_inapp(db, [user["id"]], "Shift Claimed ✓",
-                           f"You claimed {source['role']} on {source['start'][:10]}.", category="shift")
     return {"status": "claimed", "shift_id": assigned}
-
-
-async def notify_promotion(promotion):
-    if promotion:
-        guard, source = promotion
-        await send_push([guard])
-        await notif.save_inapp(
-            db, [guard], "Waitlist Promoted",
-            f"You got a spot for {source['role']} on {source['start'][:10]}.", category="shift",
-        )
 
 
 @api.post("/open-shifts/{shift_id}/cancel-claim")
@@ -2160,7 +2149,7 @@ async def cancel_claim(shift_id: str, user=Depends(get_current_user)):
             await schedules.cancel_swaps(removed["id"], session)
         return await schedules.release(shift_id, user["id"], session)
 
-    await notify_promotion(await schedules.run(cancel))
+    await schedules.run(cancel)
     return {"status": "cancelled"}
 
 
@@ -3634,7 +3623,7 @@ class AdminCreateShiftIn(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=2000)
 
 
-class AdminUpdateShiftIn(BaseModel):
+class AdminUpdateShiftIn(ShiftRevisionIn):
     user_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
     site_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
     project_id: Optional[str] = Field(default=None, max_length=100)
@@ -3984,6 +3973,10 @@ async def admin_list_shifts(
         if to_date: q["start"]["$lte"] = to_date
     shifts = await db.shifts.find(q, {"_id": 0}).sort("start", -1).to_list(500)
     await attach_assignment_names(shifts, allowed_site_ids, include_guard=True)
+    recorded = set(await db.timeclock.distinct("shift_id", {"shift_id": {"$in": [s["id"] for s in shifts]}}))
+    for shift in shifts:
+        shift["has_time_record"] = shift["id"] in recorded
+        shift.setdefault("instructions_revision", 0)
     return {"shifts": shifts}
 
 
@@ -4001,17 +3994,20 @@ async def admin_create_shift(body: AdminCreateShiftIn, admin=Depends(require_adm
         await schedules.require_available(shift, session)
         await db.shifts.insert_one(dict(shift), session=session)
         await schedule_reminder(db, shift, session)
+        await notif.shift_notice(db, shift, "assigned", session)
 
     await schedules.run(create)
-    await notif.save_inapp(db, [body.user_id], "New shift assigned",
-                           f"{body.role} shift on {start[:10]}", category="shift")
-    await send_push([body.user_id])
     return shift
+
+
+def check_shift_revision(shift, expected):
+    if shift.get("instructions_revision", 0) != expected:
+        raise HTTPException(409, "This shift changed. Reopen it to review the latest details.")
 
 
 @api.put("/admin/shifts/{shift_id}")
 async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depends(require_admin)):
-    submitted = body.model_dump(exclude_unset=True)
+    submitted = body.model_dump(exclude_unset=True, exclude={"expected_revision"})
     update = {
         k: v for k, v in submitted.items()
         if v is not None or k in {"site_id", "project_id"}
@@ -4023,6 +4019,7 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
         if not current:
             raise HTTPException(404, "Shift not found")
         await require_manager_assignment_access(admin, current.get("site_id"), current.get("project_id"), existing=True)
+        check_shift_revision(current, body.expected_revision)
         await schedules.check_clock(shift_id, session)
         merged = {**current, **update}
         if current.get("status") == "cancelled" and merged.get("status") != "cancelled":
@@ -4037,63 +4034,60 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
         reassigned = current["user_id"] != merged["user_id"]
         if cancelled and reassigned:
             raise HTTPException(409, "A cancelled shift cannot be reassigned")
+        # The portal sends wall-clock times back with a possibly different UTC offset.
+        # An unchanged form must not invalidate a guard's confirmation or send another alert.
+        changed = (any(merged.get(field) != current.get(field)
+                       for field in ("user_id", "site_id", "project_id", "role", "pay_rate", "status", "hours_worked"))
+                   or (merged.get("notes") or "") != (current.get("notes") or "")
+                   or (start, end) != validate_shift_interval(current["start"], current["end"]))
+        if not changed:
+            return current
         if not cancelled:
             await schedules.require_available(merged, session)
         if reassigned:
             await schedules.transfer_claim(current, merged["user_id"], session)
-        changed = any(merged.get(field) != current.get(field)
-                      for field in ("user_id", "site_id", "project_id", "start", "end", "role", "pay_rate", "notes"))
-        if changed or merged.get("status") != "scheduled":
-            await schedules.cancel_swaps(shift_id, session)
-        mutation = {"$set": changes}
-        if changed or merged.get("status") != current.get("status"):
-            changes["instructions_acknowledged"] = False
-            mutation["$inc"] = {"instructions_revision": 1}
-            mutation["$unset"] = {"instructions_acknowledged_at": ""}
+        await schedules.cancel_swaps(shift_id, session)
+        changes["instructions_acknowledged"] = False
+        mutation = {"$set": changes, "$inc": {"instructions_revision": 1},
+                    "$unset": {"instructions_acknowledged_at": ""}}
         if cancelled:
-            mutation.setdefault("$unset", {})["claimed_from_open"] = ""
+            mutation["$unset"]["claimed_from_open"] = ""
         result = await db.shifts.find_one_and_update(
             {"id": shift_id}, mutation, projection={"_id": 0}, session=session,
             return_document=ReturnDocument.AFTER,
         )
-        promotion = None
         await schedule_reminder(db, result, session)
-        just_cancelled = cancelled and current.get("status") != "cancelled"
-        if just_cancelled:
-            promotion = await schedules.release(current.get("claimed_from_open"), current["user_id"], session)
-        return result, current if just_cancelled else None, promotion
+        if cancelled:
+            if current.get("status") != "cancelled":
+                await schedules.release(current.get("claimed_from_open"), current["user_id"], session)
+                await notif.shift_notice(db, current, "cancelled", session)
+        elif reassigned:
+            await notif.shift_notice(db, current, "reassigned", session)
+            await notif.shift_notice(db, result, "assigned", session)
+        else:
+            await notif.shift_notice(db, result, "updated", session)
+        return result
 
-    result, cancelled, promotion = await schedules.run(change)
-    await notify_promotion(promotion)
-    if cancelled:
-        await send_push([cancelled["user_id"]])
-        await notif.save_inapp(
-            db, [cancelled["user_id"]], "Shift Cancelled",
-            f"Your shift on {cancelled['start'][:10]} was cancelled by management.", category="shift",
-        )
-    return result
+    return await schedules.run(change)
 
 
 @api.delete("/admin/shifts/{shift_id}", status_code=204)
-async def admin_delete_shift(shift_id: str, admin=Depends(require_admin)):
+async def admin_delete_shift(shift_id: str, expected_revision: int = Query(ge=0, le=2**63 - 1),
+                             admin=Depends(require_admin)):
     async def remove(session):
         shift = await db.shifts.find_one({"id": shift_id}, session=session)
         if not shift:
             raise HTTPException(404, "Shift not found")
         await require_manager_assignment_access(admin, shift.get("site_id"), shift.get("project_id"), existing=True)
+        check_shift_revision(shift, expected_revision)
         await schedules.check_clock(shift_id, session)
         await db.shifts.delete_one({"id": shift_id}, session=session)
         await schedules.cancel_swaps(shift_id, session)
-        promotion = await schedules.release(shift.get("claimed_from_open"), shift["user_id"], session)
-        return shift, promotion
+        await schedules.release(shift.get("claimed_from_open"), shift["user_id"], session)
+        if shift.get("status") != "cancelled":
+            await notif.shift_notice(db, shift, "removed", session)
 
-    shift, promotion = await schedules.run(remove)
-    await notify_promotion(promotion)
-    await send_push([shift["user_id"]])
-    await notif.save_inapp(
-        db, [shift["user_id"]], "Shift Removed",
-        f"Your shift on {shift['start'][:10]} was removed by management.", category="shift",
-    )
+    await schedules.run(remove)
 
 
 # ============================================================
@@ -5352,14 +5346,29 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
             await schedules.check_clock(current["id"], session)
             await schedules.require_available({**current, "user_id": swap["volunteer_id"]}, session)
             await schedules.transfer_claim(current, swap["volunteer_id"], session)
-            await db.shifts.update_one(
+            moved = await db.shifts.find_one_and_update(
                 {"id": current["id"]},
                 {"$set": {"user_id": swap["volunteer_id"], "swapped_from": swap["requester_id"],
                           "instructions_acknowledged": False},
                  "$inc": {"instructions_revision": 1}, "$unset": {"instructions_acknowledged_at": ""}},
-                session=session,
+                session=session, return_document=ReturnDocument.AFTER,
             )
-            await schedule_reminder(db, {**current, "user_id": swap["volunteer_id"]}, session)
+            await schedule_reminder(db, moved, session)
+            await notif.shift_notice(db, current, "outgoing_swap", session)
+            await notif.shift_notice(db, moved, "incoming_swap", session)
+            for uid in (swap["requester_id"], swap["volunteer_id"]):
+                account = await db.users.find_one({"id": uid}, {"phone": 1}, session=session)
+                if account and account.get("phone"):
+                    await enqueue_job(db, "sms", {
+                        "to": account["phone"],
+                        "body": f"{COMPANY['display']}: Shift swap approved. Check your latest schedule in the app.",
+                    }, f"swap:{swap_id}:approved:sms:{uid}", session=session)
+        else:
+            recipients = [swap["requester_id"], swap["volunteer_id"]]
+            await notif.save_inapp(db, recipients, "Shift swap declined",
+                                   "Your swap was declined. Check your schedule for current assignments.",
+                                   category="swap", session=session, required=True)
+            await enqueue_job(db, "push", {"recipients": recipients}, f"swap:{swap_id}:rejected", session=session)
         await db.shift_swaps.update_one(
             {"id": swap_id, "status": "accepted"},
             {"$set": {
@@ -5368,26 +5377,8 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
             }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
             session=session,
         )
-        return swap
 
-    swap = await schedules.run(decide)
-    both_ids = [swap["requester_id"], swap["volunteer_id"]]
-    if body.action == "approve":
-        await send_push(both_ids)
-        # SMS both parties + in-app
-        req_user = await db.users.find_one({"id": swap["requester_id"]},  {"phone": 1, "_id": 0})
-        vol_user = await db.users.find_one({"id": swap["volunteer_id"]},  {"phone": 1, "_id": 0})
-        await asyncio.gather(
-            queue_sms(req_user["phone"], f"{COMPANY['display']}: Your swap request for {swap['start'][:10]} was APPROVED. You're now off this shift.",
-                f"swap:{swap_id}:approved:sms:{swap['requester_id']}") if req_user and req_user.get("phone") else asyncio.sleep(0),
-            queue_sms(vol_user["phone"], f"{COMPANY['display']}: Shift swap APPROVED — you're now working {swap['start'][:10]}.",
-                f"swap:{swap_id}:approved:sms:{swap['volunteer_id']}") if vol_user and vol_user.get("phone") else asyncio.sleep(0),
-            notif.save_inapp(db, both_ids, "Shift Swap Approved ✓", f"The {swap['start'][:10]} shift has been transferred to {swap['volunteer_name']}.", category="swap"),
-            return_exceptions=True,
-        )
-    else:
-        await send_push(both_ids)
-        await notif.save_inapp(db, both_ids, "Shift Swap Rejected", f"The swap request for {swap['start'][:10]} was not approved.", category="swap")
+    await schedules.run(decide)
     return {"action": body.action}
 
 

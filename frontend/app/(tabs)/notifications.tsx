@@ -1,11 +1,11 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View, Text, FlatList, Pressable, StyleSheet,
   ActivityIndicator, Alert, RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useIsFocused, useRouter } from 'expo-router';
 import { LoadError, errorMessage } from '@/src/components/LoadError';
 import { formatDateTime } from '@/src/utils/format';
 import {
@@ -64,6 +64,7 @@ function NotificationCard({
   const cfg = CATEGORY[item.category] ?? CATEGORY.general;
   const router = useRouter();
   const target = notificationTarget(item);
+  const start = item.former_start ?? item.shift_start;
   return (
     <Pressable
       style={[s.card, !item.read && s.cardUnread]}
@@ -87,7 +88,7 @@ function NotificationCard({
           <Text style={s.cardTime}>{timeAgo(item.created_at)}</Text>
         </View>
         <Text style={s.cardText} numberOfLines={3}>
-          {item.shift_start ? formatDateTime(item.shift_start) + ' · ' : ''}{item.body}
+          {start ? formatDateTime(start) + ' · ' : ''}{item.body}
         </Text>
         <View style={[s.chip, { backgroundColor: cfg.color + '22' }]}>
           <Text style={[s.chipText, { color: cfg.color }]}>{cfg.label}</Text>
@@ -107,23 +108,31 @@ export default function NotificationsScreen() {
   const [loading, setLoading]     = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const { refresh: refreshBadge } = useNotifications();
+  const { unreadCount, refresh: refreshBadge } = useNotifications();
+  const focused = useIsFocused();
+  const sequence = useRef(0);
 
-  const load = useCallback(async (showRefresh = false) => {
-    if (showRefresh) setRefreshing(true);
+  const load = useCallback(async () => {
+    const request = ++sequence.current;
     try {
       const data = await fetchNotifications();
+      if (request !== sequence.current) return;
       setItems(data);
       setLoadError('');
     } catch (error) {
+      if (request !== sequence.current) return;
       setLoadError(errorMessage(error, 'Could not load notifications.'));
     }
     setLoading(false);
     setRefreshing(false);
   }, []);
 
-  // Reload every time the tab comes into focus
-  useFocusEffect(useCallback(() => { load(); }, [load]));
+  // Reuse the existing badge poll so an open inbox receives schedule changes.
+  useEffect(() => {
+    if (!focused) return;
+    const refresh = setTimeout(load, 0);
+    return () => clearTimeout(refresh);
+  }, [focused, unreadCount, load]);
 
   const markRead = useCallback(async (id: string) => {
     try {
@@ -145,7 +154,7 @@ export default function NotificationsScreen() {
     }
   }, [refreshBadge]);
 
-  const unread = items.filter(n => !n.read).length;
+  const unread = Math.max(unreadCount, items.filter(n => !n.read).length);
 
   if (loading) {
     return (
@@ -183,7 +192,7 @@ export default function NotificationsScreen() {
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
-            onRefresh={() => load(true)}
+            onRefresh={() => { setRefreshing(true); void load(); }}
             tintColor={C.accent}
           />
         }

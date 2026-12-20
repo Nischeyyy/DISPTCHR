@@ -158,7 +158,7 @@ def test_reject_inactive_or_unrelated_site_but_allow_cleanup(replica, monkeypatc
         with pytest.raises(HTTPException) as error:
             await open_shift()
         assert error.value.status_code == 422
-        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(status="cancelled"), ADMIN)
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(expected_revision=0, status="cancelled"), ADMIN)
         assert await db.shifts.count_documents({"status": "cancelled"}) == 1
 
     exercise(replica, monkeypatch, scenario)
@@ -172,7 +172,8 @@ def test_concurrent_managers_and_guard_claim(replica, monkeypatch):
         results = await asyncio.gather(*tasks, return_exceptions=True)
         assert sum(isinstance(result, dict) for result in results) == 1
         assert sum(isinstance(r, HTTPException) and r.status_code == 409 for r in results) == 8
-        assert server.notif.save_inapp.await_count == 1
+        assert await db.notifications.count_documents({"user_id": "a", "category": "shift"}) == 1
+        assert await db.notification_jobs.count_documents({"kind": "push"}) == 1
         assert await db.shifts.count_documents({}) == 1
         scheduled = await db.shifts.find_one({})
         source = await db.open_shifts.find_one({})
@@ -180,7 +181,7 @@ def test_concurrent_managers_and_guard_claim(replica, monkeypatch):
         assert scheduled["start"] == "2026-12-10T13:00:00+00:00"
         await assign("a", "2026-12-10T21:00:00Z", "2026-12-10T22:00:00Z")
         assert await db.shifts.count_documents({}) == 2
-    exercise(replica, monkeypatch, scenario)
+    exercise(replica, monkeypatch, scenario, real_inbox=True)
 
 
 def test_independent_workers_and_legacy_offsets(replica, monkeypatch):
@@ -221,8 +222,8 @@ def test_swap_conflict_rollback_and_open_claim_transfer(replica, monkeypatch):
         assert conflict.value.status_code == 409
         assert await db.shifts.find_one({"id": shift_id, "user_id": "a"})
         assert await db.shift_swaps.find_one({"id": swap["id"], "status": "accepted"})
-        await server.admin_delete_shift(blocking["id"], ADMIN)
-        await server.acknowledge_instructions(shift_id, server.ShiftAcknowledgementIn(expected_revision=0), {"id": "a"})
+        await server.admin_delete_shift(blocking["id"], 0, ADMIN)
+        await server.acknowledge_instructions(shift_id, server.ShiftRevisionIn(expected_revision=0), {"id": "a"})
         await server.admin_swap_decision(swap["id"], approve, ADMIN)
         moved = await db.shifts.find_one({"id": shift_id, "user_id": "b"})
         assert moved["instructions_revision"] == 1 and not moved["instructions_acknowledged"]
@@ -241,14 +242,20 @@ def test_on_duty_shift_cannot_be_swapped_deleted_or_reassigned(replica, monkeypa
         await server.schedules.run(lambda s: server.schedules.start_clock(shift, entry, s))
         assert await db.shift_swaps.find_one({"id": swap["id"], "status": "cancelled"})
         with pytest.raises(HTTPException) as conflict:
-            await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(user_id="b"), ADMIN)
+            await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(expected_revision=0, user_id="b"), ADMIN)
         assert conflict.value.status_code == 409
         with pytest.raises(HTTPException) as conflict:
-            await server.admin_delete_shift(shift["id"], ADMIN)
+            await server.admin_delete_shift(shift["id"], 0, ADMIN)
         assert conflict.value.status_code == 409
         update = {"clock_out": END, "hours_worked": 8}
         await server.schedules.run(lambda s: server.schedules.update_clock(entry, update, s))
         assert await db.shifts.find_one({"id": shift["id"], "status": "completed", "hours_worked": 8})
+        for attempt in [server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(
+                expected_revision=0, user_id="b"), ADMIN), server.admin_delete_shift(shift["id"], 0, ADMIN)]:
+            with pytest.raises(HTTPException) as recorded:
+                await attempt
+            assert recorded.value.status_code == 409 and "time record" in recorded.value.detail
+        assert await db.shifts.find_one({"id": shift["id"], "user_id": "a", "hours_worked": 8})
     exercise(replica, monkeypatch, scenario)
 
 
@@ -259,7 +266,7 @@ def test_waitlist_skips_conflict_and_releases_cancelled_claim(replica, monkeypat
         for uid in "bc":
             assert await server.claim_shift(source["id"], {"id": uid}) == {"status": "waitlisted"}
         await assign("b")
-        await server.admin_update_shift(claim["shift_id"], server.AdminUpdateShiftIn(status="cancelled"), ADMIN)
+        await server.admin_update_shift(claim["shift_id"], server.AdminUpdateShiftIn(expected_revision=0, status="cancelled"), ADMIN)
         assert await db.open_shifts.find_one({"claimed_by": ["c"], "waitlist": []})
         assert await db.shifts.count_documents({"claimed_from_open": source["id"]}) == 1
         await server.cancel_claim(source["id"], {"id": "c"})
@@ -272,7 +279,7 @@ def test_reassignment_and_failed_commit_do_not_leave_partial_state(replica, monk
         first = await assign("a")
         await assign("b")
         with pytest.raises(HTTPException) as conflict:
-            await server.admin_update_shift(first["id"], server.AdminUpdateShiftIn(user_id="b"), ADMIN)
+            await server.admin_update_shift(first["id"], server.AdminUpdateShiftIn(expected_revision=0, user_id="b"), ADMIN)
         assert conflict.value.status_code == 409
         assert await db.shifts.find_one({"id": first["id"], "user_id": "a"})
         source = await open_shift()
@@ -597,8 +604,8 @@ def test_reminder_scheduling_rollback_offsets_and_transfers(replica, monkeypatch
 
         shift = await assign("a", start.isoformat(), end)
         moved = (start + timedelta(minutes=10)).isoformat()
-        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(user_id="b", start=moved), ADMIN)
-        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(notes="Updated"), ADMIN)
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(expected_revision=0, user_id="b", start=moved), ADMIN)
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(expected_revision=1, notes="Updated"), ADMIN)
         await jobs.backfill_reminders(db)
         await drain_notices(db)
         assert await db.notification_jobs.count_documents({"kind": "shift_reminder"}) == 2
@@ -611,10 +618,10 @@ def test_reminder_scheduling_rollback_offsets_and_transfers(replica, monkeypatch
         await server.mark_notification_read(notice["id"], owner)
         assert await server.get_unread_count(owner) == {"count": 0}
 
-        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(user_id="c"), ADMIN)
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(expected_revision=2, user_id="c"), ADMIN)
         changed, = (await server.get_notifications(owner))["notifications"]
         assert "shift_id" not in changed and "shift_start" not in changed and changed["read"]
-        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(user_id="a", start=start.isoformat()), ADMIN)
+        await server.admin_update_shift(shift["id"], server.AdminUpdateShiftIn(expected_revision=3, user_id="a", start=start.isoformat()), ADMIN)
         await drain_notices(db)
         assert await server.get_unread_count({"id": "a"}) == {"count": 1}
         assert await server.get_unread_count({"id": "c"}) == {"count": 0}
@@ -635,8 +642,8 @@ def test_reminder_cancellation_deletion_and_live_opt_out(replica, monkeypatch):
         start = datetime.now(timezone.utc) + timedelta(minutes=25)
         a, b, _ = [await assign(uid, start.isoformat(), (start + timedelta(hours=1)).isoformat())
                    for uid in "abc"]
-        await server.admin_update_shift(a["id"], server.AdminUpdateShiftIn(status="cancelled"), ADMIN)
-        await server.admin_delete_shift(b["id"], ADMIN)
+        await server.admin_update_shift(a["id"], server.AdminUpdateShiftIn(expected_revision=0, status="cancelled"), ADMIN)
+        await server.admin_delete_shift(b["id"], 0, ADMIN)
         await server.update_settings(server.SettingsIn(shift_reminders=False), {"id": "c"})
         await drain_notices(db)
         assert await db.notification_jobs.count_documents({"status": "suppressed"}) == 3
@@ -1050,10 +1057,11 @@ def test_acknowledgement_tracks_current_shift_and_guard(replica, monkeypatch):
 
         def ack(revision, uid="a"):
             return server.acknowledge_instructions(
-                sid, server.ShiftAcknowledgementIn(expected_revision=revision), {"id": uid})
+                sid, server.ShiftRevisionIn(expected_revision=revision), {"id": uid})
 
         async def edit(**changes):
-            return await server.admin_update_shift(sid, server.AdminUpdateShiftIn(**changes), ADMIN)
+            revision = (await db.shifts.find_one({"id": sid})).get("instructions_revision", 0)
+            return await server.admin_update_shift(sid, server.AdminUpdateShiftIn(expected_revision=revision, **changes), ADMIN)
 
         first, retry = await asyncio.gather(ack(0), ack(0))
         assert first == retry and first["acknowledged_at"]
@@ -1102,3 +1110,87 @@ def test_dashboard_refresh_budget_is_per_account(replica, monkeypatch):
             await refresh(uid)
         await refresh(uuid.uuid4().hex)
     exercise(replica, monkeypatch, scenario)
+
+
+def test_shift_notice_rollback_and_stale_manager_conflict(replica, monkeypatch):
+    async def scenario(db):
+        async def inbox(uid):
+            return (await server.get_notifications({"id": uid}))["notifications"]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(server.notif, "enqueue", AsyncMock(side_effect=RuntimeError("queue unavailable")))
+            with pytest.raises(RuntimeError):
+                await assign("a")
+        assert not await db.shifts.count_documents({})
+        assert not await db.notifications.count_documents({})
+        assert not await db.notification_jobs.count_documents({})
+        shift = await assign("a")
+        sid = shift["id"]
+        receipt, = await inbox("a")
+        assert receipt["shift_id"] == sid and receipt["shift_revision"] == 0
+        await server.mark_notification_read(receipt["id"], {"id": "a"})
+
+        async def change(revision, **fields):
+            return await server.admin_update_shift(
+                sid, server.AdminUpdateShiftIn(expected_revision=revision, **fields), ADMIN)
+
+        # Resubmitting equivalent wall-clock values does not trigger a new notice.
+        same = await change(0, start=START, end=END, notes="")
+        assert same["instructions_revision"] == 0 and len(await inbox("a")) == 1
+        results = await asyncio.gather(change(0, notes="private gate A"), change(0, notes="private gate B"),
+                                       return_exceptions=True)
+        assert sum(isinstance(r, HTTPException) and r.status_code == 409 for r in results) == 1
+        alerts = await inbox("a")
+        assert len(alerts) == 2 and "private gate" not in str(alerts)
+        stale, = [a for a in alerts if a["id"] == receipt["id"]]
+        assert stale["read"] and stale["open_schedule"] and "shift_id" not in stale
+        fresh, = [a for a in alerts if a.get("shift_id") == sid]
+        assert fresh["title"] == "Shift updated" and fresh["shift_revision"] == 1
+        with pytest.raises(HTTPException) as stale_delete:
+            await server.admin_delete_shift(sid, 0, ADMIN)
+        assert stale_delete.value.status_code == 409
+
+        with monkeypatch.context() as patch:
+            patch.setattr(server.notif, "save_inapp", AsyncMock(side_effect=RuntimeError("inbox unavailable")))
+            with pytest.raises(RuntimeError):
+                await change(1, user_id="b")
+        assert await db.shifts.find_one({"id": sid, "user_id": "a", "instructions_revision": 1})
+        assert len(await inbox("a")) == 2 and not await inbox("b")
+        await change(1, user_id="b")
+        prior = await inbox("a")
+        assert len(prior) == 3 and all("shift_id" not in a for a in prior)
+        removed, = [a for a in prior if a["title"] == "Shift reassigned"]
+        assert removed["former_start"] == shift["start"] and "shift_start" not in removed
+        new, = await inbox("b")
+        assert new["shift_id"] == sid and new["shift_revision"] == 2
+        await change(2, status="cancelled")
+        cancelled = await inbox("b")
+        assert len(cancelled) == 2 and all("shift_id" not in a for a in cancelled)
+        assert any(a["title"] == "Shift cancelled" for a in cancelled)
+        await server.admin_delete_shift(sid, 3, ADMIN)
+        assert len(await inbox("b")) == 2
+        pushes = await db.notification_jobs.find({"kind": "push"}).to_list(10)
+        assert len(pushes) == 5
+        assert all(set(job["payload"]) == {"recipients"} for job in pushes)
+    exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_waitlist_and_swap_receipts_follow_actual_assignment(replica, monkeypatch):
+    async def scenario(db):
+        source = await open_shift()
+        await server.claim_shift(source["id"], {"id": "a"})
+        await server.claim_shift(source["id"], {"id": "b"})
+        assert not await db.notifications.find_one({"user_id": "b"})
+        await server.cancel_claim(source["id"], {"id": "a"})
+        promoted = await db.shifts.find_one({"user_id": "b"})
+        assert await db.notifications.find_one({"user_id": "b", "title": "Waitlist spot confirmed",
+                                                "shift_id": promoted["id"]})
+        swap = await server.request_swap(promoted["id"], server.SwapRequestIn(), {"id": "b", "full_name": "B"})
+        await server.volunteer_swap(swap["id"], {"id": "c", "full_name": "C"})
+        await server.admin_swap_decision(swap["id"], server.SwapActionIn(action="approve"), ADMIN)
+        for uid in "ab":
+            assert all("shift_id" not in receipt for receipt in
+                       (await server.get_notifications({"id": uid}))["notifications"])
+        receipt, = (await server.get_notifications({"id": "c"}))["notifications"]
+        assert receipt["shift_id"] == promoted["id"] and receipt["shift_revision"] == 1
+    exercise(replica, monkeypatch, scenario, real_inbox=True)

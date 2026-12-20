@@ -64,6 +64,7 @@ export function openShiftPayload(form) {
 export function shiftPayload(form, original) {
   return {
     ...form, ...shiftTimes(form, original), pay_rate: hourlyRate(form.pay_rate),
+    ...(original && { expected_revision: original.instructions_revision ?? 0 }),
     site_id: form.site_id || null, project_id: form.project_id || null,
   };
 }

@@ -9,6 +9,7 @@ from pymongo.write_concern import WriteConcern
 
 from guard_schedule import parse_datetime_utc, valid_shift_rate
 from jobs import schedule_reminder
+from notifications import shift_notice
 
 
 def validate_shift_interval(start: str, end: str) -> tuple[str, str]:
@@ -80,8 +81,8 @@ class ScheduleStore:
             raise HTTPException(409, "Scheduling conflict. The guard is unavailable or already scheduled for this time.")
 
     async def check_clock(self, shift_id, session):
-        if await self.db.timeclock.find_one({"shift_id": shift_id, "clock_out": None}, {"_id": 1}, session=session):
-            raise HTTPException(409, "The guard is clocked in. Close the time entry before changing this shift.")
+        if await self.db.timeclock.find_one({"shift_id": shift_id}, {"_id": 1}, session=session):
+            raise HTTPException(409, "This shift has a time record. Review corrections in Timeclock.")
 
     async def start_clock(self, shift, entry, session):
         expected = {k: shift.get(k) for k in ("id", "user_id", "site_id", "project_id", "start", "end")}
@@ -133,7 +134,7 @@ class ScheduleStore:
         if not result.modified_count:
             raise HTTPException(409, "The open shift assignment changed. Refresh the schedule.")
 
-    async def assign_claim(self, source, guard, session):
+    async def assign_claim(self, source, guard, session, *, promoted=False):
         start, end = validate_shift_interval(source["start"], source["end"])
         shift = {
             "id": str(uuid.uuid4()), "user_id": guard, "site_id": source.get("site_id"),
@@ -143,6 +144,7 @@ class ScheduleStore:
         }
         await self.db.shifts.insert_one(shift, session=session)
         await schedule_reminder(self.db, shift, session)
+        await shift_notice(self.db, shift, "promoted" if promoted else "claimed", session)
         await self.db.open_shifts.update_one(
             {"id": source["id"]}, {"$addToSet": {"claimed_by": guard}, "$pull": {"waitlist": guard}},
             session=session,
@@ -197,7 +199,7 @@ class ScheduleStore:
             return None
         for candidate in source.get("waitlist") or []:
             if candidate not in claimed and await self.available(candidate, source["start"], source["end"], session):
-                await self.assign_claim(source, candidate, session)
+                await self.assign_claim(source, candidate, session, promoted=True)
                 return candidate, source
             await self.db.open_shifts.update_one(
                 {"id": source_id}, {"$pull": {"waitlist": candidate}}, session=session)

@@ -68,3 +68,10 @@ describe('temporary assignments', () => {
     expect(selectAssignment('linked', projects, [])).toEqual({ project_id: 'linked', site_id: '' });
   });
 });
+
+it('sends the revision opened for editing and leaves creation unversioned', () => {
+  const form = { pay_rate: 25 };
+  expect(shiftPayload(form)).not.toHaveProperty('expected_revision');
+  expect(shiftPayload(form, {}).expected_revision).toBe(0);
+  expect(shiftPayload(form, { instructions_revision: 7 }).expected_revision).toBe(7);
+});

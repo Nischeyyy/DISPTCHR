@@ -67,7 +67,7 @@ export const api = {
   shifts: (params = '') => request('GET', `/admin/shifts${params}`),
   createShift: (body) => request('POST', '/admin/shifts', body),
   updateShift: (id, body) => request('PUT', `/admin/shifts/${id}`, body),
-  deleteShift: (id) => request('DELETE', `/admin/shifts/${id}`),
+  deleteShift: (id, revision) => request('DELETE', `/admin/shifts/${id}?expected_revision=${revision}`),
 
   // Open Shifts
   openShifts: () => request('GET', '/admin/open-shifts'),
