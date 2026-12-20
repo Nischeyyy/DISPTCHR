@@ -5,7 +5,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 type LiquidTabBarProps = {
   state: { index: number; routes: { key: string; name: string }[] };
-  descriptors: Record<string, { options: { title?: string; tabBarIcon?: (props: { focused: boolean; color: string; size: number }) => React.ReactNode } }>;
+  descriptors: Record<string, { options: { title?: string; tabBarAccessibilityLabel?: string; tabBarIcon?: (props: { focused: boolean; color: string; size: number }) => React.ReactNode } }>;
   navigateToTab: (routeKey: string) => void;
 };
 
@@ -23,6 +23,7 @@ const tap = () => {
  */
 export function LiquidTabBar({ state, descriptors, navigateToTab }: LiquidTabBarProps) {
   const insets = useSafeAreaInsets();
+  const tabs = React.useRef<(React.ComponentRef<typeof Pressable> | null)[]>([]);
 
   return (
     <View pointerEvents="box-none" style={[styles.wrap, { bottom: Math.max(insets.bottom, 14) }]}>
@@ -49,8 +50,21 @@ export function LiquidTabBar({ state, descriptors, navigateToTab }: LiquidTabBar
               <Pressable
                 key={route.key}
                 accessibilityRole="tab"
-                accessibilityLabel={options.title || route.name}
-                accessibilityState={{ selected: focused }}
+                accessibilityLabel={options.tabBarAccessibilityLabel || options.title || route.name}
+                aria-selected={focused}
+                ref={node => { tabs.current[index] = node; }}
+                tabIndex={Platform.OS === "web" ? (focused ? 0 : -1) : undefined}
+                onKeyDown={Platform.OS === "web" ? event => {
+                  const { key } = event.nativeEvent;
+                  const total = state.routes.length;
+                  const next = key === "ArrowRight" ? (index + 1) % total
+                    : key === "ArrowLeft" ? (index + total - 1) % total
+                    : key === "Home" ? 0 : key === "End" ? total - 1 : -1;
+                  if (next < 0) return;
+                  event.preventDefault();
+                  tabs.current[next]?.focus();
+                  if (next !== state.index) navigateToTab(state.routes[next].key);
+                } : undefined}
                 onPress={onPress}
                 style={styles.item}
                 hitSlop={0}

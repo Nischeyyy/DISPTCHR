@@ -4,22 +4,22 @@ import { Ionicons } from "@expo/vector-icons";
 import { LiquidTabBar } from "@/src/ui/LiquidTabBar";
 import { useNotifications } from "@/src/context/NotificationsContext";
 
-function BellIcon({ color, focused }: { color: string; focused: boolean }) {
-  const { unreadCount } = useNotifications();
+function BellIcon({ color, focused, count }: { color: string; focused: boolean; count: string }) {
   return (
     <View>
       <Ionicons
+        aria-hidden
         name={focused ? "notifications" : "notifications-outline"}
         size={22}
         color={color}
       />
-      {unreadCount > 0 && (
+      {count !== "" && (
         <View
           style={{
             position: "absolute",
             top: -4,
             right: -7,
-            backgroundColor: "#EF4444",
+            backgroundColor: "#BE202B",
             borderRadius: 7,
             minWidth: 14,
             height: 14,
@@ -29,7 +29,7 @@ function BellIcon({ color, focused }: { color: string; focused: boolean }) {
           }}
         >
           <Text style={{ color: "#fff", fontSize: 9, fontWeight: "700" }}>
-            {unreadCount > 99 ? "99+" : String(unreadCount)}
+            {count}
           </Text>
         </View>
       )}
@@ -38,6 +38,8 @@ function BellIcon({ color, focused }: { color: string; focused: boolean }) {
 }
 
 export default function TabsLayout() {
+  const { unreadCount } = useNotifications();
+  const count = unreadCount > 99 ? "99+" : unreadCount > 0 ? String(unreadCount) : "";
   return (
     <Tabs
       tabBar={(props) => <LiquidTabBar {...props} />}
@@ -74,8 +76,9 @@ export default function TabsLayout() {
         name="notifications"
         options={{
           title: "Alerts",
+          tabBarAccessibilityLabel: count ? `Alerts, ${count} unread` : "Alerts",
           tabBarIcon: ({ color, focused }) => (
-            <BellIcon color={String(color)} focused={focused} />
+            <BellIcon count={count} color={String(color)} focused={focused} />
           ),
         }}
       />
