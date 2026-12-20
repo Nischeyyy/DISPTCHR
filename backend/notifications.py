@@ -162,6 +162,29 @@ async def save_inapp(
         logger.warning("In-app notification save failed: %s", type(exc).__name__)
 
 
+async def swap_notice(db, swap, event, session):
+    """Send private, role-specific receipts in the same transaction as the swap."""
+    messages = {
+        "volunteer": ("Coverage offered", "A guard offered to cover your shift. Manager approval is pending."),
+        "withdraw": ("Offer withdrawn", "Your shift is open for another volunteer."),
+        "cancel": ("Swap cancelled", "The requester no longer needs coverage."),
+        "changed": ("Swap cancelled", "The original assignment changed. Check your schedule."),
+        "reject": ("Shift swap declined", "Your swap was declined. Check your schedule for current assignments."),
+    }
+    title, body = messages[event]
+    recipients = []
+    if event != "cancel":
+        recipients.append((swap["requester_id"], "mine"))
+    if event in ("cancel", "changed", "reject") and swap.get("volunteer_id"):
+        recipients.append((swap["volunteer_id"], "offers"))
+    for uid, tab in recipients:
+        await save_inapp(db, [uid], title, body, category="swap", required=True, session=session,
+                         link=f"/shift-swaps/{tab}")
+    if recipients:
+        await enqueue(db, "push", {"recipients": [uid for uid, _ in recipients]},
+                      f"swap:{swap['id']}:{swap.get('offer_id') or 'first'}:{event}", session=session)
+
+
 async def shift_notice(db, shift, event, session):
     """Commit the inbox receipt and generic push job with the assignment."""
     messages = {

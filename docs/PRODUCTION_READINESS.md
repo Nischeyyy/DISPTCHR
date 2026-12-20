@@ -5,7 +5,7 @@
 
 ## Release decision
 
-**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50659222604) passed external HTTPS and anonymous access checks. The new client databases started empty. The first director has enrolled through the private operator flow. Do not copy earlier company data or preview accounts.
+**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50662643302) passed external HTTPS and anonymous access checks. The new client databases started empty. The first director has enrolled through the private operator flow. Do not copy earlier company data or preview accounts.
 
 The director permission grid posts a signed batch of at most 50 reviewed accounts. In hosted environments all changes, disabled sessions and audit records commit together. A missing account, stale revision or invalid tool rejects the review. Standalone development databases accept one manager per save. The manager roster and licence searches require separate permissions. Expiry includes the full printed calendar day in Toronto. The date check does not establish registry status.
 
@@ -118,7 +118,8 @@ Run `DISPTCHR_SCHEDULE_TESTS=1 python -m pytest tests/test_schedule_mongo.py -q`
 
 - Guard onboarding, assigned schedules, shift details and acknowledgement, open-shift claiming, shift swaps, timeclock, breaks, geofencing, location heartbeat, selfie verification, incidents, SOS, announcements, community, payroll views, credentials, notifications, and password recovery are connected to the API and database.
 - Guard data screens expose API failures with an accessible error state and an explicit retry path; create, update, acknowledgement, attachment, comment, reaction, and pay-stub failures are surfaced to the user instead of being silently discarded.
-- Shift swaps now cover the complete guarded lifecycle: a guard posts a specific assigned shift with an optional reason, another guard volunteers, a scheduling manager reviews the accepted request under a single-winner decision lock, the assignment transfers, both guards receive the recorded decision, and duplicate active requests are blocked by a database invariant.
+- Guards can request coverage from shift details, browse the marketplace, track their own offers, and withdraw before approval. Only the requester and authorized managers see the request reason. Decision notes are labelled for both guards. The marketplace excludes ended shifts and strips requester identity, notes, and assignment IDs.
+- Manager decisions are bound to the reviewed offer. A withdrawal followed by another volunteer requires a fresh review. The database transaction checks the current schedule and clock, protects against duplicate transfers, and commits assignment changes and notifications together.
 - Emergency SOS uses one shared API contract across the guard app and Manager Portal: alerts remain sendable when GPS is unavailable without inventing coordinates, managers can acknowledge and resolve the actual backend states, real coordinates open the correct map, and the resulting critical incident remains linked to the alert.
 - The guard dashboard no longer contains a sample dispatch number. It uses the validated `DISPATCH_PHONE` production setting and disables the call action when local development has no approved company number.
 - Time Clock resolves a real assigned shift even when opened directly, displays the assignment, blocks capture outside the allowed window, and is independently revalidated by the API.

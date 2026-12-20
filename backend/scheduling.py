@@ -9,7 +9,7 @@ from pymongo.write_concern import WriteConcern
 
 from guard_schedule import parse_datetime_utc, valid_shift_rate
 from jobs import schedule_reminder
-from notifications import shift_notice
+from notifications import shift_notice, swap_notice
 
 
 def validate_shift_interval(start: str, end: str) -> tuple[str, str]:
@@ -113,13 +113,17 @@ class ScheduleStore:
             )
 
     async def cancel_swaps(self, shift_id, session):
-        await self.db.shift_swaps.update_many(
+        # Only one active request is permitted per shift. Notify both parties
+        # when an edit, clock-in or claim cancellation closes their request.
+        swap = await self.db.shift_swaps.find_one_and_update(
             {"shift_id": shift_id, "status": {"$in": ["open", "accepted", "processing"]}},
             {"$set": {"status": "cancelled", "resolved_at": datetime.now(timezone.utc).isoformat(),
                       "manager_note": "The original assignment changed."},
              "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
             session=session,
         )
+        if swap:
+            await swap_notice(self.db, swap, "changed", session)
 
     async def transfer_claim(self, shift, new_guard, session):
         source = shift.get("claimed_from_open")

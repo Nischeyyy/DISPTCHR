@@ -590,7 +590,8 @@ class TestShiftSwaps:
         ), 200)
         covering_headers = {"Authorization": f"Bearer {covering_guard['access_token']}"}
         marketplace = expect(session.get(f"{BASE_URL}/api/shift-swaps", headers=covering_headers), 200)
-        assert any(item["id"] == created["id"] for item in marketplace["marketplace"])
+        listing = next(item for item in marketplace["marketplace"] if item["id"] == created["id"])
+        assert not {"reason", "requester_id", "requester_name", "shift_id", "manager_note"} & set(listing)
         expect(session.post(
             f"{BASE_URL}/api/shift-swaps/{created['id']}/volunteer",
             headers=covering_headers,
@@ -666,14 +667,24 @@ class TestShiftSwaps:
             )
             assert duplicate_payroll.status_code == 409
             awaiting = expect(manager_session.get(f"{BASE_URL}/api/admin/shift-swaps?status=accepted"), 200)
-            assert any(item["id"] == created["id"] for item in awaiting["swaps"])
+            offered = next(item for item in awaiting["swaps"] if item["id"] == created["id"])
+            assert offered["reason"] == created["reason"] and offered["offer_id"]
+            assert manager_session.get(f"{BASE_URL}/api/shift-swaps?view=market").status_code == 403
+            assert manager_session.get(f"{BASE_URL}/api/shift-swaps?view=offers").status_code == 403
+            offers = expect(session.get(f"{BASE_URL}/api/shift-swaps?view=offers", headers=covering_headers), 200)
+            volunteer = next(item for item in offers["swaps"] if item["id"] == created["id"])
+            assert volunteer["offer_id"] == offered["offer_id"] and "reason" not in volunteer
             expect(manager_session.post(
                 f"{BASE_URL}/api/admin/shift-swaps/{created['id']}/decision",
-                json={"action": "approve", "reason": "Coverage verified by the E2E manager."},
+                json={"action": "approve", "reason": "Coverage verified by the E2E manager.",
+                      "offer_id": offered["offer_id"]},
             ), 200)
             approved = expect(manager_session.get(f"{BASE_URL}/api/admin/shift-swaps?status=approved"), 200)
             completed = next(item for item in approved["swaps"] if item["id"] == created["id"])
             assert completed["manager_note"] == "Coverage verified by the E2E manager."
+            offers = expect(session.get(f"{BASE_URL}/api/shift-swaps?view=offers", headers=covering_headers), 200)
+            volunteer = next(item for item in offers["swaps"] if item["id"] == created["id"])
+            assert volunteer["shared_note"] == completed["manager_note"] and "reason" not in volunteer
 
         expect(session.get(f"{BASE_URL}/api/shifts/{SWAP_SHIFT_ID}", headers=covering_headers), 200)
         assert session.get(f"{BASE_URL}/api/shifts/{SWAP_SHIFT_ID}", headers=guard_headers).status_code == 404

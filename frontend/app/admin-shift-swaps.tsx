@@ -1,18 +1,20 @@
 import { Alert } from "@/src/components/ui/alert";
-import React, { useCallback, useState } from "react";
+import React, { useState } from "react";
 import {
   View, Text, StyleSheet, ScrollView, Pressable,
   ActivityIndicator, RefreshControl,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useFocusEffect, useRouter } from "expo-router";
+import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { theme } from "@/src/theme";
 import { api } from "@/src/api/client";
 import { formatDate, formatShiftTime, hourlyRate, hoursBetween } from "@/src/utils/format";
 import { StatusPill } from "@/src/ui";
 import { impact as hapticImpact, success as hapticSuccess } from "@/src/utils/haptics";
-import { errorMessage, LoadError } from "@/src/components/LoadError";
+import { LoadError } from "@/src/components/LoadError";
+import { useSwapPage } from "@/src/hooks/useSwapPage";
+import { SwapPages } from "@/src/components/SwapPages";
 
 const STATUS_TONE: Record<string, "accent" | "warning" | "verified" | "danger" | "neutral"> = {
   open: "accent",
@@ -26,34 +28,16 @@ type SwapFilter = "accepted" | "all";
 
 export default function AdminShiftSwaps() {
   const router = useRouter();
-  const [swaps, setSwaps] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { view: filter, swaps, total, loadError, loading, load, select, pages, page } = useSwapPage<SwapFilter>("accepted");
   const [refreshing, setRefreshing] = useState(false);
   const [acting, setActing] = useState<string | null>(null);
-  const [filter, setFilter] = useState<SwapFilter>("accepted");
   const [toast, setToast] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState("");
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError("");
-    try {
-      const q = filter === "all" ? "" : "?status=accepted";
-      const d: any = await api(`/admin/shift-swaps${q}`);
-      setSwaps(d.swaps ?? []);
-    } catch (error) {
-      setLoadError(errorMessage(error, "Unable to load shift swap requests."));
-    } finally {
-      setLoading(false);
-    }
-  }, [filter]);
-
-  useFocusEffect(useCallback(() => { load(); }, [load]));
   const onRefresh = async () => { setRefreshing(true); await load(); setRefreshing(false); };
 
   const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(null), 2800); };
 
-  const decide = (swapId: string, action: "approve" | "reject") => {
+  const decide = (swapId: string, offerId: string | undefined, action: "approve" | "reject") => {
     const label = action === "approve" ? "Approve" : "Reject";
     const msg = action === "approve"
       ? "Approve this swap? The shift will be permanently transferred to the volunteer."
@@ -67,12 +51,13 @@ export default function AdminShiftSwaps() {
           hapticImpact();
           setActing(swapId);
           try {
-            await api(`/admin/shift-swaps/${swapId}/decision`, { method: "POST", body: { action } });
+            await api(`/admin/shift-swaps/${swapId}/decision`, { method: "POST", body: { action, offer_id: offerId ?? null } });
             hapticSuccess();
             showToast(action === "approve" ? "Swap approved and transferred." : "Swap rejected.");
             await load();
           } catch (e: any) {
             showToast(e.message ?? "Something went wrong.");
+            await load();
           }
           setActing(null);
         },
@@ -80,7 +65,7 @@ export default function AdminShiftSwaps() {
     ]);
   };
 
-  const pendingCount = swaps.filter(s => s.status === "accepted").length;
+  const pendingCount = filter === "accepted" ? total : 0;
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
@@ -98,7 +83,7 @@ export default function AdminShiftSwaps() {
 
       <View style={styles.filterRow}>
         {([["accepted", "Needs Approval"], ["all", "All Swaps"]] as const).map(([key, label]) => (
-          <Pressable key={key} onPress={() => setFilter(key)} style={[styles.filterBtn, filter === key && styles.filterBtnActive]}>
+          <Pressable key={key} disabled={!!acting} onPress={() => select(key)} style={[styles.filterBtn, filter === key && styles.filterBtnActive]}>
             <Text style={[styles.filterText, filter === key && styles.filterTextActive]}>{label}</Text>
           </Pressable>
         ))}
@@ -159,7 +144,7 @@ export default function AdminShiftSwaps() {
                   <View style={styles.actionRow}>
                     <Pressable
                       style={[styles.rejectBtn, acting === s.id && { opacity: 0.5 }]}
-                      onPress={() => decide(s.id, "reject")}
+                      onPress={() => decide(s.id, s.offer_id, "reject")}
                       disabled={acting === s.id}
                     >
                       {acting === s.id ? <ActivityIndicator color={theme.colors.danger} size="small" /> : (
@@ -171,7 +156,7 @@ export default function AdminShiftSwaps() {
                     </Pressable>
                     <Pressable
                       style={[styles.approveBtn, acting === s.id && { opacity: 0.5 }]}
-                      onPress={() => decide(s.id, "approve")}
+                      onPress={() => decide(s.id, s.offer_id, "approve")}
                       disabled={acting === s.id}
                     >
                       {acting === s.id ? <ActivityIndicator color="#fff" size="small" /> : (
@@ -201,6 +186,7 @@ export default function AdminShiftSwaps() {
               </View>
             );
           })}
+          <SwapPages dark page={page} pages={pages} select={next => select(filter, next)} disabled={!!acting} />
         </ScrollView>
       )}
 

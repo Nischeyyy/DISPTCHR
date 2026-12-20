@@ -1722,3 +1722,132 @@ def test_marketplace_pages_ignore_closed_locations_and_keep_claims_private(repli
         assert stale.value.status_code == 409
 
     exercise(replica, monkeypatch, scenario)
+
+
+def test_swap_privacy_replacement_and_decisions(replica, monkeypatch):
+    async def scenario(db):
+        users = [{"id": uid, "full_name": uid.upper(), "role": "employee"} for uid in "abc"]
+        owner, first, second = users
+        shift = await assign("a")
+        with pytest.raises(HTTPException) as denied:
+            await server.swap_guard({"id": "manager", "role": "admin"})
+        assert denied.value.status_code == 403
+        with pytest.raises(HTTPException) as stale:
+            await server.request_swap(shift["id"], server.SwapRequestIn(expected_revision=9), owner)
+        assert stale.value.status_code == 409
+        request = server.SwapRequestIn(reason="Private appointment", expected_revision=0)
+        swap = await server.request_swap(shift["id"], request, owner)
+        swap_id = swap["id"]
+        assert not (await server.list_shift_swaps(owner, view="market"))["total"]
+        market, = (await server.list_shift_swaps(first))["marketplace"]
+        assert set(market) <= set(server._SWAP_FIELDS)
+        assert not {"requester_name", "requester_id", "reason", "shift_id", "site_id", "manager_note"} & set(market)
+        submitted, = (await server.list_shift_swaps(owner))["own"]
+        assert submitted["reason"] == request.reason
+        blocking = await assign("b")
+        with pytest.raises(HTTPException) as conflict:
+            await server.volunteer_swap(swap_id, first)
+        assert conflict.value.status_code == 409
+        await server.admin_delete_shift(blocking["id"], 0, ADMIN)
+        await server.volunteer_swap(swap_id, first)
+        offer, = (await server.list_shift_swaps(first, view="offers"))["swaps"]
+        assert offer["status"] == "accepted" and "reason" not in offer
+        assert not (await server.list_shift_swaps(second, view="offers"))["swaps"]
+        admin_row, = (await server.admin_list_swaps(ADMIN, "accepted"))["swaps"]
+        assert admin_row["offer_id"] == offer["offer_id"] and admin_row["reason"] == request.reason
+        receipt = server.SwapOfferIn(offer_id=offer["offer_id"])
+        with pytest.raises(HTTPException) as wrong:
+            await server.withdraw_swap(swap_id, receipt, second)
+        assert wrong.value.status_code == 409
+        await server.withdraw_swap(swap_id, receipt, first)
+        again, = (await server.list_shift_swaps(second, view="market"))["swaps"]
+        assert again == market
+        await server.volunteer_swap(swap_id, second)
+        for action in ("approve", "reject"):
+            for proof in (None, receipt.offer_id):
+                with pytest.raises(HTTPException) as outdated:
+                    await server.admin_swap_decision(swap_id, server.SwapActionIn(action=action, offer_id=proof), ADMIN)
+                assert outdated.value.status_code == 409
+        assert await db.shifts.find_one({"id": shift["id"], "user_id": "a"})
+        new, = (await server.admin_list_swaps(ADMIN, "accepted"))["swaps"]
+        assert new["volunteer_id"] == "c" and new["offer_id"] != receipt.offer_id
+        approved = server.SwapActionIn(action="approve", offer_id=new["offer_id"], reason="Coverage confirmed")
+        await server.admin_swap_decision(swap_id, approved, ADMIN)
+        assert await db.shifts.find_one({"id": shift["id"], "user_id": "c"})
+        assigned = await server.get_shift(shift["id"], second)
+        assert assigned["user_id"] == second["id"] and not assigned["swap_pending"]
+        assert not {"swapped_from", "last_swap_requested_at"} & set(assigned)
+        assert not (await server.list_shift_swaps(first, view="offers"))["total"]
+        decision, = (await server.list_shift_swaps(second, view="offers"))["swaps"]
+        assert decision["shared_note"] == approved.reason and decision["status"] == "approved"
+        assert not {"reason", "manager_note", "requester_id", "approved_by"} & set(decision)
+        with pytest.raises(HTTPException):
+            await server.withdraw_swap(swap_id, server.SwapOfferIn(offer_id=new["offer_id"]), second)
+    exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_swap_pages_and_expiry_with_ties(replica, monkeypatch):
+    async def scenario(db):
+        guard = {"id": "a", "full_name": "A"}
+        now = scheduling.claim_time()
+        base = {"requester_id": "b", "site_id": "site", "status": "open", "created_at": now.isoformat(),
+                "start": START, "end": END, "reason": "Not public", "manager_note": "Legacy note"}
+        await db.shift_swaps.insert_many([
+            {**base, "id": f"swap{i:03}", "shift_id": str(i)} for i in range(103)
+        ] + [{**base, "id": "old", "shift_id": "old", "end": now.isoformat()},
+             {**base, "id": "stale", "shift_id": "stale", "status": "accepted", "volunteer_id": "a",
+              "end": (now - timedelta(hours=1)).isoformat()}])
+        results = [await server.list_shift_swaps(guard, view="market", page=i) for i in (1, 2, 3)]
+        assert all(result["total"] == 103 for result in results)
+        assert [row["id"] for result in results for row in result["swaps"]] == [f"swap{i:03}" for i in range(103)]
+        assert (await server.admin_list_swaps(ADMIN, "open", page=2))["swaps"][0]["id"] == "swap002"
+        assert (await server.admin_list_swaps(ADMIN, "expired"))["total"] == 2
+        assert (await server.admin_list_swaps(ADMIN, "accepted"))["total"] == 0
+        assert (await server.list_shift_swaps({"id": "b"}, view="mine", page=3))["total"] == 105
+        offer, = (await server.list_shift_swaps(guard, view="offers"))["swaps"]
+        assert offer["status"] == "expired" and "manager_note" not in offer and "reason" not in offer
+        await db.shift_swaps.insert_one({**base, "id": "recent", "shift_id": "recent", "status": "accepted",
+                                        "created_at": (now - timedelta(days=1)).isoformat(), "volunteer_id": "a",
+                                        "volunteered_at": now.isoformat()})
+        latest, = (await server.list_shift_swaps(guard, view="offers", size=1))["swaps"]
+        assert latest["id"] == "recent"
+        with pytest.raises(HTTPException) as ended:
+            await server.volunteer_swap("old", guard)
+        assert ended.value.status_code == 409
+        with pytest.raises(HTTPException) as ended:
+            await server.admin_swap_decision("stale", server.SwapActionIn(action="approve"), ADMIN)
+        assert ended.value.status_code == 409
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_swap_concurrency_receipts_and_rollback(replica, monkeypatch):
+    async def scenario(db):
+        owner, first, second = [{"id": uid, "full_name": uid.upper()} for uid in "abc"]
+        shift = await assign("a")
+        request = await server.request_swap(shift["id"], server.SwapRequestIn(), owner)
+        sid = request["id"]
+        with monkeypatch.context() as failing:
+            failing.setattr(server.notif, "save_inapp", AsyncMock(side_effect=RuntimeError("storage unavailable")))
+            with pytest.raises(RuntimeError):
+                await server.volunteer_swap(sid, first)
+        assert await db.shift_swaps.find_one({"id": sid, "status": "open"})
+        results = await asyncio.gather(*(server.volunteer_swap(sid, person) for person in (first, second)),
+                                       return_exceptions=True)
+        assert sum(isinstance(result, HTTPException) for result in results) == 1
+        pending, = (await server.admin_list_swaps(ADMIN, "accepted"))["swaps"]
+        volunteer = pending["volunteer_id"]
+        assert await db.notifications.find_one({"user_id": "a", "category": "swap", "link": "/shift-swaps/mine"})
+        await server.cancel_swap(sid, owner)
+        assert await db.notifications.find_one({"user_id": volunteer, "link": "/shift-swaps/offers",
+                                                "title": "Swap cancelled"})
+        sid = (await server.request_swap(shift["id"], server.SwapRequestIn(), owner))["id"]
+        await server.volunteer_swap(sid, first)
+        await server.admin_swap_decision(sid, server.SwapActionIn(action="reject", reason="Retain shift"), ADMIN)
+        assert await db.notifications.find_one({"user_id": "b", "link": "/shift-swaps/offers",
+                                                "title": "Shift swap declined"})
+        sid = (await server.request_swap(shift["id"], server.SwapRequestIn(), owner))["id"]
+        await server.volunteer_swap(sid, second)
+        await server.admin_delete_shift(shift["id"], 0, ADMIN)
+        assert await db.notifications.find_one({"user_id": "c", "link": "/shift-swaps/offers",
+                                                "body": {"$regex": "assignment changed"}})
+    exercise(replica, monkeypatch, scenario, real_inbox=True)

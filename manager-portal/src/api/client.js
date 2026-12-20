@@ -13,7 +13,7 @@ async function request(method, path, body, formData) {
   const headers = {};
   if (body && !formData) headers['Content-Type'] = 'application/json';
   const auth = path.startsWith('/auth/');
-  const urgent = path.endsWith('/directory') || path.startsWith('/admin/scheduling/options') || path.startsWith('/sos/') || (method === 'GET' && path === '/ops/live-locations');
+  const urgent = path.endsWith('/directory') || path.startsWith('/admin/scheduling/options') || path.startsWith('/admin/shift-swaps?') || path.startsWith('/sos/') || (method === 'GET' && path === '/ops/live-locations');
   const options = {
     method, headers, credentials: 'include',
     ...(auth || urgent ? { cache: 'no-store', signal: AbortSignal.timeout(auth && method !== 'GET' ? 20000 : 10000) } : {}),
@@ -139,8 +139,23 @@ export const api = {
   deleteOpenShift: (id) => request('DELETE', `/admin/open-shifts/${id}`),
 
   // Shift Swaps
-  swaps: (status) => request('GET', `/admin/shift-swaps${status ? `?status=${status}` : ''}`),
-  swapDecision: (id, action, reason) => request('POST', `/admin/shift-swaps/${id}/decision`, { action, reason }),
+  swaps: async ({ status, page, size }) => {
+    const query = new URLSearchParams({ page, size });
+    if (status) query.set('status', status);
+    const result = await request('GET', '/admin/shift-swaps?' + query);
+    if (!Array.isArray(result?.swaps) || result.page !== page || result.size !== size ||
+        !Number.isInteger(result.total) || result.total < 0) {
+      throw new Error('The swap queue could not be verified. Try again.');
+    }
+    return result;
+  },
+  swapDecision: async (id, action, reason, offerId) => {
+    const receipt = await request('POST', `/admin/shift-swaps/${encodeURIComponent(id)}/decision`, {
+      action, reason, offer_id: offerId ?? null,
+    });
+    if (receipt?.action !== action) throw new Error('Decision unconfirmed. Refresh the swap queue before retrying.');
+    return receipt;
+  },
 
   // Timeclock
   timeclock: (params = '') => request('GET', `/admin/timeclock${params}`),

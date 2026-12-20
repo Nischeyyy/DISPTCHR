@@ -36,6 +36,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import DocumentTooLarge
+import scheduling
 from scheduling import ScheduleStore, validate_shift_interval
 from timesheet_import import parse_workbook
 from payroll_records import (
@@ -863,10 +864,15 @@ class LocationPingIn(BaseModel):
 
 
 class SwapRequestIn(BaseModel):
+    expected_revision: Optional[int] = Field(default=None, ge=0, strict=True)
     reason: Optional[str] = Field(default=None, max_length=500)
 
 
-class SwapActionIn(BaseModel):
+class SwapOfferIn(BaseModel):
+    offer_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
+
+
+class SwapActionIn(SwapOfferIn):
     action: str  # approve | reject
     reason: Optional[str] = Field(default=None, max_length=500)
 
@@ -1232,6 +1238,10 @@ async def ensure_indexes():
     await db.sos_alerts.create_index([("status", 1), ("created_at", -1)])
     await db.shift_swaps.create_index("id", unique=True)
     await db.shift_swaps.create_index([("status", 1), ("start", 1)])
+    await db.shift_swaps.create_index([("volunteer_id", 1), ("volunteered_at", -1), ("id", -1)])
+    for field in ("requester_id", "status"):
+        await db.shift_swaps.create_index([(field, 1), ("created_at", -1), ("id", -1)])
+    await db.shift_swaps.create_index([("status", 1), ("start", 1), ("id", 1)])
     duplicate_active_swaps = await db.shift_swaps.aggregate([
         {"$match": {"status": {"$in": ["open", "accepted", "processing"]}}},
         {"$group": {"_id": "$shift_id", "count": {"$sum": 1}}},
@@ -2139,6 +2149,11 @@ async def get_shift(shift_id: str, user=Depends(get_current_user)):
         raise HTTPException(404, "Shift not found")
     await add_guard_locations(db, [s])
     s.setdefault("instructions_revision", 0)
+    if s.get("status") == "scheduled":
+        s["swap_available"] = _swap_active(s, scheduling.claim_time())
+        s["swap_pending"] = s["swap_available"] and bool(await db.shift_swaps.find_one(
+            {"active_shift_id": shift_id, "requester_id": user["id"]}, {"_id": 1},
+        ))
     return s
 
 
@@ -5652,13 +5667,47 @@ async def live_locations(admin=Depends(require_admin)):
 # SHIFT SWAP MARKETPLACE
 # ============================================================
 
+async def swap_guard(user=Depends(get_current_user)):
+    if user.get("role") != "employee":
+        raise HTTPException(403, "Employee access required")
+    return user
+
+
+def _swap_active(row, now):
+    try:
+        return parse_datetime_utc(row["end"]) > now
+    except (AttributeError, TypeError, ValueError, OverflowError, KeyError):
+        return False
+
+
+def _check_swap_time(row):
+    if not _swap_active(row, scheduling.claim_time()):
+        raise HTTPException(409, "This shift has ended or its end time is unavailable.")
+
+
+async def _notify_swap_managers(swap, session, *, offered=False):
+    managers = await managers_with_permission_for_assignment(
+        "scheduling.manage", {"id": 1, "_id": 0}, swap.get("site_id"), swap.get("project_id"), session=session,
+    )
+    if managers:
+        await notif.save_inapp(
+            db, [manager["id"] for manager in managers],
+            "Swap volunteer" if offered else "Shift swap requested",
+            "A shift swap is awaiting approval." if offered else "Review pending swaps in the Manager Portal.",
+            category="swap", required=True, session=session,
+        )
+
+
 @api.post("/shifts/{shift_id}/request-swap", status_code=201)
-async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(get_current_user)):
+async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(swap_guard)):
     shift = await db.shifts.find_one({"id": shift_id, "user_id": user["id"]})
     if not shift:
         raise HTTPException(404, "Shift not found or not yours")
     if shift.get("status") not in ("scheduled",):
         raise HTTPException(400, "Only scheduled shifts can be swapped")
+    _check_swap_time(shift)
+    if body.expected_revision is not None:
+        check_shift_revision(shift, body.expected_revision)
     existing = await db.shift_swaps.find_one({"shift_id": shift_id, "status": {"$in": ["open", "accepted", "processing"]}})
     if existing:
         raise HTTPException(400, "A swap request for this shift already exists")
@@ -5693,12 +5742,15 @@ async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(get_curr
         # Serialize the request with clock-in, edits, cancellation and transfer.
         expected = {k: shift.get(k) for k in
                     ("id", "user_id", "status", "start", "end", "site_id", "project_id", "role", "pay_rate")}
+        expected["instructions_revision"] = shift.get("instructions_revision")
+        _check_swap_time(shift)
         await schedules.check_clock(shift_id, session)
         current = await db.shifts.update_one(
             expected, {"$set": {"last_swap_requested_at": swap["created_at"]}}, session=session)
         if not current.matched_count:
             raise HTTPException(409, "Assignment changed. Refresh your schedule.")
         await db.shift_swaps.insert_one(dict(swap), session=session)
+        await _notify_swap_managers(swap, session)
 
     try:
         await schedules.run(post_swap)
@@ -5706,56 +5758,117 @@ async def request_swap(shift_id: str, body: SwapRequestIn, user=Depends(get_curr
         raise HTTPException(400, "An active swap request for this shift already exists") from exc
     swap.pop("_id", None)
     swap.pop("active_shift_id", None)
-    managers = await managers_with_permission_for_assignment(
-        "scheduling.manage", {"id": 1, "_id": 0}, swap.get("site_id"), swap.get("project_id"),
-    )
-    admin_ids = [manager["id"] for manager in managers]
-    await notif.save_inapp(db, admin_ids, "Shift swap requested", "Review pending swaps in the Manager Portal.", category="swap")
     return swap
 
 
+_SWAP_FIELDS = {"_id": 0, "id": 1, "start": 1, "end": 1, "role": 1, "status": 1, "pay_rate": 1,
+                "site_name": 1, "project_name": 1, "created_at": 1}
+_SWAP_PENDING = ["open", "accepted", "processing"]
+SwapPageSize = Annotated[int, Query(ge=1, le=100)]
+
+
+def _swap_end_match(now, *, active):
+    # Interpret older offset timestamps as dates too. Missing end dates cannot
+    # become actionable requests. Historical decisions keep their actual status.
+    end = {"$convert": {"input": "$end", "to": "date", "onError": None, "onNull": None}}
+    return {"$expr": {"$gt" if active else "$lte": [end, now]}}
+
+
+async def _swap_page(criteria, fields, page, size, now, *, view=None):
+    recent = "volunteered_at" if view == "offers" else "created_at"
+    order = [("start", 1), ("id", 1)] if view == "market" else [(recent, -1), ("id", -1)]
+    cursor = db.shift_swaps.find(criteria, fields).sort(order).skip((page - 1) * size).limit(size)
+    rows, total = await asyncio.gather(cursor.to_list(size), db.shift_swaps.count_documents(criteria))
+    for row in rows:
+        if row["status"] in _SWAP_PENDING and not _swap_active(row, now):
+            row["status"] = "expired"
+    return {"swaps": rows, "total": total, "page": page, "size": size}
+
+
 @api.get("/shift-swaps")
-async def list_shift_swaps(user=Depends(get_current_user)):
-    own = await db.shift_swaps.find({"requester_id": user["id"]}, {"_id": 0, "active_shift_id": 0}).sort("created_at", -1).to_list(50)
-    marketplace = await db.shift_swaps.find(
-        {"status": "open", "requester_id": {"$ne": user["id"]}}, {"_id": 0, "active_shift_id": 0}
-    ).sort("start", 1).to_list(50)
-    return {"own": own, "marketplace": marketplace}
+async def list_shift_swaps(user=Depends(swap_guard), view: Optional[Literal["mine", "offers", "market"]] = None,
+                           page: SchedulePage = 1, size: SwapPageSize = 50):
+    now = scheduling.claim_time()
+
+    async def read(tab):
+        if tab == "mine":
+            criteria = {"requester_id": user["id"]}
+            fields = {**_SWAP_FIELDS, "reason": 1, "manager_note": 1, "volunteer_name": 1, "shift_id": 1}
+        elif tab == "offers":
+            criteria = {"volunteer_id": user["id"]}
+            fields = {**_SWAP_FIELDS, "offer_id": 1, "shared_note": 1}
+        else:
+            criteria = {"status": "open", "requester_id": {"$ne": user["id"]}, **_swap_end_match(now, active=True)}
+            fields = _SWAP_FIELDS
+        return await _swap_page(criteria, fields, page, size, now, view=tab)
+
+    if view:
+        return await read(view)
+    # Existing installed clients use the original pair of arrays.
+    own, market = await asyncio.gather(read("mine"), read("market"))
+    return {"own": own["swaps"], "marketplace": market["swaps"], "page": page,
+            "own_total": own["total"], "marketplace_total": market["total"]}
 
 
 @api.post("/shift-swaps/{swap_id}/volunteer")
-async def volunteer_swap(swap_id: str, user=Depends(get_current_user)):
-    swap = await db.shift_swaps.find_one({"id": swap_id, "status": "open"})
-    if not swap:
-        raise HTTPException(404, "Swap not found or no longer open")
-    if swap["requester_id"] == user["id"]:
-        raise HTTPException(400, "Cannot volunteer for your own swap")
-    swap = await db.shift_swaps.find_one_and_update(
-        {"id": swap_id, "status": "open"},
-        {"$set": {"status": "accepted", "volunteer_id": user["id"], "volunteer_name": user["full_name"]}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not swap:
-        raise HTTPException(409, "Another guard already volunteered for this swap")
-    managers = await managers_with_permission_for_assignment(
-        "scheduling.manage", {"id": 1, "_id": 0}, swap.get("site_id"), swap.get("project_id"),
-    )
-    admin_ids = [manager["id"] for manager in managers]
-    await notif.save_inapp(db, admin_ids, "Swap volunteer", "A shift swap is awaiting approval.", category="swap")
-    await notif.save_inapp(db, [swap["requester_id"]], "Swap volunteer",
-                           f"A guard offered to cover your shift on {swap['start'][:10]}.", category="swap")
-    await send_push([swap["requester_id"]])
+async def volunteer_swap(swap_id: str, user=Depends(swap_guard)):
+    async def offer(session):
+        swap = await db.shift_swaps.find_one({"id": swap_id, "status": "open"}, session=session)
+        if not swap:
+            raise HTTPException(404, "Swap not found or no longer open")
+        if swap["requester_id"] == user["id"]:
+            raise HTTPException(400, "Cannot volunteer for your own swap")
+        _check_swap_time(swap)
+        await schedules.check_clock(swap["shift_id"], session)
+        await schedules.require_available({"id": swap["shift_id"], "user_id": user["id"],
+                                           "start": swap["start"], "end": swap["end"]}, session)
+        updated = await db.shift_swaps.find_one_and_update(
+            {"id": swap_id, "status": "open"},
+            {"$set": {"status": "accepted", "volunteer_id": user["id"], "volunteer_name": user["full_name"],
+                      "offer_id": str(uuid.uuid4()), "volunteered_at": iso(now_utc())}},
+            return_document=ReturnDocument.AFTER, session=session,
+        )
+        if not updated:
+            raise HTTPException(409, "Another guard already volunteered for this swap")
+        await _notify_swap_managers(updated, session, offered=True)
+        await notif.swap_notice(db, updated, "volunteer", session)
+
+    await schedules.run(offer)
     return {"volunteered": True}
 
 
+@api.post("/shift-swaps/{swap_id}/withdraw")
+async def withdraw_swap(swap_id: str, body: SwapOfferIn, user=Depends(swap_guard)):
+    async def withdraw(session):
+        swap = await db.shift_swaps.find_one_and_update(
+            {"id": swap_id, "volunteer_id": user["id"], "offer_id": body.offer_id, "status": "accepted",
+             **_swap_end_match(scheduling.claim_time(), active=True)},
+            {"$set": {"status": "open", "reopened": True},
+             "$unset": {"volunteer_id": "", "volunteer_name": "", "offer_id": "", "volunteered_at": ""}},
+            session=session,
+        )
+        if not swap:
+            raise HTTPException(409, "The offer has changed. Refresh your swaps.")
+        await notif.swap_notice(db, swap, "withdraw", session)
+
+    await schedules.run(withdraw)
+    return {"withdrawn": True}
+
+
 @api.post("/shift-swaps/{swap_id}/cancel")
-async def cancel_swap(swap_id: str, user=Depends(get_current_user)):
-    r = await db.shift_swaps.update_one(
-        {"id": swap_id, "requester_id": user["id"], "status": {"$in": ["open", "accepted"]}},
-        {"$set": {"status": "cancelled", "resolved_at": iso(now_utc())}, "$unset": {"active_shift_id": ""}},
-    )
-    if r.matched_count == 0:
-        raise HTTPException(404, "Swap not found or cannot be cancelled")
+async def cancel_swap(swap_id: str, user=Depends(swap_guard)):
+    async def cancel(session):
+        swap = await db.shift_swaps.find_one_and_update(
+            {"id": swap_id, "requester_id": user["id"], "status": {"$in": ["open", "accepted"]},
+             **_swap_end_match(scheduling.claim_time(), active=True)},
+            {"$set": {"status": "cancelled", "resolved_at": iso(now_utc())}, "$unset": {"active_shift_id": ""}},
+            session=session,
+        )
+        if not swap:
+            raise HTTPException(404, "Swap not found or cannot be cancelled")
+        await notif.swap_notice(db, swap, "cancel", session)
+
+    await schedules.run(cancel)
     return {"cancelled": True}
 
 
@@ -5773,6 +5886,11 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
         )
         if not swap:
             raise HTTPException(404, "Swap not found or not in 'accepted' state")
+        _check_swap_time(swap)
+        # Older managers may only decide an original offer. A replacement
+        # always requires the identity shown when the review was opened.
+        if (body.offer_id is not None or swap.get("reopened")) and body.offer_id != swap.get("offer_id"):
+            raise HTTPException(409, "The volunteer changed. Review the latest offer.")
         if body.action == "approve":
             current = await db.shifts.find_one(
                 {"id": swap["shift_id"], "user_id": swap["requester_id"], "status": "scheduled"},
@@ -5803,16 +5921,13 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
                         "body": f"{COMPANY['display']}: Shift swap approved. Check your latest schedule in the app.",
                     }, f"swap:{swap_id}:approved:sms:{uid}", session=session)
         else:
-            recipients = [swap["requester_id"], swap["volunteer_id"]]
-            await notif.save_inapp(db, recipients, "Shift swap declined",
-                                   "Your swap was declined. Check your schedule for current assignments.",
-                                   category="swap", session=session, required=True)
-            await enqueue_job(db, "push", {"recipients": recipients}, f"swap:{swap_id}:rejected", session=session)
+            await notif.swap_notice(db, swap, "reject", session)
         await db.shift_swaps.update_one(
             {"id": swap_id, "status": "accepted"},
             {"$set": {
                 "status": "approved" if body.action == "approve" else "rejected",
                 "resolved_at": iso(now_utc()), "approved_by": admin["id"], "manager_note": body.reason,
+                "shared_note": body.reason,
             }, "$unset": {"active_shift_id": "", "decision_started_at": "", "decision_started_by": ""}},
             session=session,
         )
@@ -5822,12 +5937,17 @@ async def admin_swap_decision(swap_id: str, body: SwapActionIn, admin=Depends(re
 
 
 @api.get("/admin/shift-swaps")
-async def admin_list_swaps(admin=Depends(require_admin), status: Optional[str] = None):
+async def admin_list_swaps(admin=Depends(require_admin), status: Optional[str] = None,
+                           page: SchedulePage = 1, size: SwapPageSize = 100):
+    now = scheduling.claim_time()
     q = manager_record_filter(await assigned_site_ids(admin), await assigned_project_ids(admin), scheduling=True)
-    if status:
+    if status == "expired":
+        q.update({"status": {"$in": _SWAP_PENDING}, **_swap_end_match(now, active=False)})
+    elif status:
         q["status"] = status
-    swaps = await db.shift_swaps.find(q, {"_id": 0, "active_shift_id": 0}).sort("created_at", -1).to_list(100)
-    return {"swaps": swaps}
+        if status in _SWAP_PENDING:
+            q.update(_swap_end_match(now, active=True))
+    return await _swap_page(q, {"_id": 0, "active_shift_id": 0, "shared_note": 0}, page, size, now)
 
 
 # ============================================================

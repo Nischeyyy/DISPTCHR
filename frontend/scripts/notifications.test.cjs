@@ -95,3 +95,9 @@ test("attendance links open only the selected record within the guard app", () =
   assert.equal(notificationTarget(notice).params.entryId, "record-1");
   assert.equal(notificationTarget({ ...notice, timeclock_id: "../other" }), null);
 });
+
+test("swap receipts open the right guard tab and ignore arbitrary message URLs", () => {
+  const client = loadNotifications();
+  assert.equal(client.notificationTarget({ category: "swap", link: "/shift-swaps/offers" }).params.view, "offers");
+  assert.equal(client.notificationTarget({ category: "swap", link: "https://example.org/" }).params.view, "mine");
+});

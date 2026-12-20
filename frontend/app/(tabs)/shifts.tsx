@@ -141,6 +141,12 @@ export default function OpenShifts() {
           <Ionicons name="filter" size={18} color={nextSevenDaysOnly ? C.accent : C.text} />
         </Pressable>
       </View>
+      <Pressable testID="view-swaps" accessibilityRole="button" accessibilityLabel="Shift swaps"
+        style={styles.swaps} onPress={() => router.push({ pathname: "/shift-swaps", params: { view: "market" } })}>
+        <Ionicons name="swap-horizontal-outline" size={21} color={C.text} />
+        <Text style={styles.swapLabel}>Shift swaps</Text>
+        <Ionicons name="chevron-forward" size={17} color={C.textSecondary} />
+      </Pressable>
       {loading ? (
         <ActivityIndicator color={C.textSecondary} style={{ marginTop: 40 }} />
       ) : loadError ? (
@@ -297,6 +303,9 @@ const styles = StyleSheet.create({
     flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between",
     paddingHorizontal: 20, paddingTop: 10, paddingBottom: 16,
   },
+  swaps: { marginHorizontal: 20, marginBottom: 14, minHeight: 48, borderRadius: 15, backgroundColor: C.card,
+    flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16 },
+  swapLabel: { flex: 1, color: C.text, fontWeight: "600", fontSize: 15 },
   title: { color: C.text, fontSize: 32, fontWeight: "700", letterSpacing: -0.5 },
   subtitle: { color: C.textSecondary, fontSize: 14, marginTop: 4 },
   filterBtn: {

@@ -44,8 +44,9 @@ async def add_guard_locations(db, shifts, *, marketplace=False):
             locations = {row["id"]: row async for row in collection.find({"id": {"$in": ids}}, fields)}
         for shift in shifts:
             shift[name] = locations.get(shift.get(key))
-            shift.pop("created_by", None)
-            shift.pop("posted_by", None)
+    for shift in shifts:
+        for internal in ("created_by", "posted_by", "swapped_from", "last_swap_requested_at"):
+            shift.pop(internal, None)
 
 
 def valid_shift_rate(rate):

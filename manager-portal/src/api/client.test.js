@@ -115,3 +115,16 @@ test('sites and announcement recipients include the final authorized page', asyn
     expect((await read()).sites.map(site => site.id)).toEqual(['a', 'b']);
   }
 });
+
+test('manager swaps verify paging and bind a review to its displayed volunteer offer', async () => {
+  fetch.mockResolvedValueOnce(Response.json({ page: 3, size: 25, total: 51, swaps: [{ id: "request" }] }));
+  await api.swaps({ status: 'accepted', page: 3, size: 25 });
+  expect(fetch.mock.calls[0][0]).toBe('/api/admin/shift-swaps?page=3&size=25&status=accepted');
+  fetch.mockResolvedValueOnce(Response.json({ action: 'approve' }));
+  await api.swapDecision('request', 'approve', 'Confirmed', 'offer');
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ action: 'approve', reason: 'Confirmed', offer_id: 'offer' });
+  fetch.mockResolvedValueOnce(Response.json({ action: 'reject' }));
+  await expect(api.swapDecision('request', 'approve', null, 'offer')).rejects.toThrow('unconfirmed');
+  fetch.mockResolvedValueOnce(Response.json({ swaps: [] }));
+  await expect(api.swaps({ page: 1, size: 25 })).rejects.toThrow('queue');
+});

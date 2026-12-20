@@ -35,7 +35,11 @@ export function notificationTarget(item: AppNotification) {
     return { pathname: '/announcements' } as const;
   }
   if (item.category === 'payroll') return { pathname: '/payroll' } as const;
-  if (item.category === 'swap') return { pathname: '/shift-swaps' } as const;
+  if (item.category === 'swap') {
+    return item.link === '/shift-swaps/offers'
+      ? { pathname: '/shift-swaps', params: { view: 'offers' } } as const
+      : { pathname: '/shift-swaps', params: { view: 'mine' } } as const;
+  }
   if (item.category === 'incident') {
     const match = /^\/incidents\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.exec(item.link ?? '');
     if (match) return { pathname: '/incidents', params: { reportId: match[1] } } as const;

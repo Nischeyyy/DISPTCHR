@@ -78,16 +78,17 @@ export default function ShiftDetail() {
   };
 
   const submitSwapRequest = async () => {
+    if (submittingSwap || s?.id !== id || s?.status !== 'scheduled') return;
     setSubmittingSwap(true);
     setSwapError("");
     try {
       await api(`/shifts/${id}/request-swap`, {
         method: "POST",
-        body: { reason: swapReason.trim() || null },
+        body: { reason: swapReason.trim() || null, expected_revision: s.instructions_revision ?? 0 },
       });
       setSwapModal(false);
       setSwapReason("");
-      router.push("/shift-swaps" as any);
+      router.push("/shift-swaps");
     } catch (error: any) {
       setSwapError(error.message || "Unable to submit the swap request");
     } finally {
@@ -205,8 +206,12 @@ export default function ShiftDetail() {
           <View style={{ marginTop: 20, gap: 10 }}>
             <Button testID="clock-in-shift" label="Go to Time Clock"
               onPress={() => router.push({ pathname: "/timeclock", params: { shift_id: s.id } })} />
-            <Button testID="request-swap-btn" variant="secondary" label="Request Shift Swap"
-              onPress={() => { setSwapError(""); setSwapModal(true); }} />
+            {s.swap_available && (s.swap_pending ? (
+              <Button variant="secondary" label="View swap request" onPress={() => router.push("/shift-swaps")} />
+            ) : (
+              <Button testID="request-swap-btn" variant="secondary" label="Request Shift Swap"
+                onPress={() => { setSwapError(""); setSwapModal(true); }} />
+            ))}
           </View>
         )}
 
@@ -224,7 +229,7 @@ export default function ShiftDetail() {
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
             <Text style={styles.modalTitle}>Request Shift Swap</Text>
-            <Text style={styles.modalCopy}>Post this scheduled shift to the guard marketplace. A manager must approve the transfer after another guard volunteers.</Text>
+            <Text style={styles.modalCopy}>You keep this shift until a manager approves a volunteer. Only you and authorized managers can see your reason.</Text>
             <Text style={styles.modalLabel}>Reason (optional)</Text>
             <TextInput
               testID="swap-reason"
