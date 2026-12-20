@@ -1,12 +1,12 @@
 import OrbitCta from '@/components/ui/orbit-cta';
 import PlanRadioCards from '@/components/ui/plan-radio-cards';
 import FloatingLabelInput from "@/components/ui/floating-label-input";
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
 import Modal from '../components/Modal.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
-import { Megaphone, Plus, Trash2, AlertTriangle } from 'lucide-react';
+import { RefreshCw, Plus, Trash2, AlertTriangle } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { announcementPayload } from '../domain/adminForms.js';
 
@@ -24,22 +24,31 @@ export default function Announcements() {
   const [deleting, setDeleting] = useState(false);
   const [loadError, setLoadError] = useState('');
 
-  const openCreate = () => { setForm(EMPTY); setError(''); setModal(true); };
+  const [history, setHistory] = useState([]);
+  const [next, setNext] = useState(null);
+  const sequence = useRef(0);
+  const openCreate = () => { setForm({ ...EMPTY, request_id: crypto.randomUUID() }); setError(''); setModal(true); };
 
-  async function load() {
+  async function load(page = []) {
+    const request = ++sequence.current;
+    setLoading(true);
     try {
-      const [ad, sd] = await Promise.all([api.announcements(), api.announcementSites()]);
+      const [ad, sd] = await Promise.all([api.announcements(page[page.length - 1]), api.announcementSites()]);
+      if (request !== sequence.current) return;
+      setNext(ad.next_cursor);
+      setHistory(page);
       setAnnouncements(ad.announcements || []);
       setSites(sd.sites || []);
       setLoadError('');
     } catch (reason) {
+      if (request !== sequence.current) return;
       setLoadError(reason.message || 'Unable to load announcements.');
-    } finally { setLoading(false); }
+    } finally { if (request === sequence.current) setLoading(false); }
   }
   useEffect(() => { load(); }, []);
 
   async function handleSave(e) {
-    e.preventDefault(); setSaving(true); setError('');
+    e.preventDefault(); if (saving) return; setSaving(true); setError('');
     try {
       await api.createAnnouncement(announcementPayload(form));
       setModal(false); await load();
@@ -64,19 +73,21 @@ export default function Announcements() {
   return (
     <div>
       <PageHeader title="Announcements" subtitle="Broadcast messages to guards"
-        action={<button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> New Announcement</button>} />
+        action={<div className="flex items-center gap-2">
+          <button className="btn-secondary" title="Refresh acknowledgements" aria-label="Refresh acknowledgements" disabled={loading} onClick={() => load(history)}><RefreshCw size={16}/></button>
+          <button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> New Announcement</button></div>} />
 
       {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
-        !announcements.length ? <OrbitCta category="messages" title="Post your first announcement" description="Share an update with all guards or choose a site." cta="Write message" onAction={openCreate} /> : (
+        !announcements.length && !history.length ? <OrbitCta category="messages" title="Post your first announcement" description="Share an update with all guards or choose a site." cta="Write message" onAction={openCreate} /> : (
           <div className="space-y-4">
             {announcements.map(ann => (
               <div key={ann.id} className={`card ${severityBg[ann.severity] || severityBg.info} shadow-sm transition-all hover:shadow-md`}>
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-3 mb-2 flex-wrap">
-                      <h3 className="font-bold text-gray-900 text-lg">{ann.title}</h3>
+                      <h3 className="font-bold text-gray-900 text-lg break-words">{ann.title}</h3>
                       {ann.severity && ann.severity !== 'info' && (
                         <span className={`badge ${ann.severity === 'critical' ? 'bg-red-100 text-red-700 border border-red-200' : 'bg-orange-100 text-orange-700 border border-orange-200'}`}>
                           {ann.severity.toUpperCase()}
@@ -84,11 +95,13 @@ export default function Announcements() {
                       )}
                       {ann.site_id && <span className="badge bg-blue-100 text-blue-700 border border-blue-200">{siteMap[ann.site_id]?.name || 'Site-specific'}</span>}
                     </div>
-                    <p className="text-gray-700 text-sm leading-relaxed mb-4">{ann.body}</p>
-                    <div className="flex items-center gap-2 text-xs text-gray-500 font-medium">
+                    <p className="text-gray-700 text-sm leading-relaxed mb-4 whitespace-pre-wrap break-words">{ann.body}</p>
+                    <div className="flex items-center gap-2 flex-wrap text-xs text-gray-600 font-medium">
+                      <span className="font-semibold text-gray-900">{ann.read_count}{ann.total_guards != null && ' of ' + ann.total_guards} acknowledged</span>
+                      <span>·</span>
                       <span>By {ann.posted_by}</span>
                       <span>·</span>
-                      <span>{ann.created_at ? format(parseISO(ann.created_at), 'MMM d yyyy, HH:mm') : '—'}</span>
+                      <span>{ann.posted_at ? format(parseISO(ann.posted_at), 'MMM d yyyy, HH:mm') : '—'}</span>
                     </div>
                   </div>
                   <button onClick={() => setConfirmDelete(ann)} className="text-gray-400 hover:text-red-500 p-2 rounded hover:bg-gray-100 transition-colors flex-shrink-0" title="Delete announcement">
@@ -97,6 +110,14 @@ export default function Announcements() {
                 </div>
               </div>
             ))}
+            {!announcements.length && <p>No older announcements</p>}
+            {(history.length > 0 || next) && (
+              <nav aria-label="Announcement pages" className="flex items-center justify-between gap-3">
+                <button className="btn-secondary" disabled={!history.length} onClick={() => load(history.slice(0, -1))}>Newer</button>
+                <span className="text-sm text-gray-600">Page {history.length + 1}</span>
+                <button className="btn-secondary" disabled={!next} onClick={() => load([...history, next])}>Older</button>
+              </nav>
+            )}
           </div>
         )
       )}
@@ -113,7 +134,7 @@ export default function Announcements() {
                   Are you sure you want to delete this announcement?
                 </p>
                 <p className="text-gray-500 text-sm leading-relaxed">
-                  <span className="font-medium text-gray-700">"{confirmDelete.title}"</span> will be permanently removed and guards will no longer see it.
+                  <span className="font-medium text-gray-700">"{confirmDelete.title}"</span> will be removed from the app. Messages already sent by email cannot be recalled.
                   <span className="block mt-1 font-semibold text-red-600">This cannot be undone.</span>
                 </p>
               </div>
@@ -165,6 +186,9 @@ export default function Announcements() {
                   <option value="">All guards (Global)</option>
                   {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                 </select>
+                <p className="mt-2 text-xs text-gray-600">{form.site_id
+                  ? 'Only guards with active or upcoming shifts at this site within your assignments will receive this.'
+                  : 'Every enabled guard account will receive this announcement.'}</p>
               </div>
             </div>
             <div className="flex justify-end gap-3 pt-4 border-t border-gray-100 mt-2">

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View, Text, FlatList, Pressable, StyleSheet,
-  ActivityIndicator, Alert, RefreshControl,
+  ActivityIndicator, RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -15,6 +15,7 @@ import {
   markAllNotificationsRead,
   notificationTarget,
 } from '@/src/api/notifications';
+import { InboxPager } from '@/src/components/InboxPager';
 import { useNotifications } from '@/src/context/NotificationsContext';
 
 // ── Light palette (matches the rest of the app) ───────────────────────────────
@@ -111,13 +112,29 @@ export default function NotificationsScreen() {
   const { unreadCount, refresh: refreshBadge } = useNotifications();
   const focused = useIsFocused();
   const sequence = useRef(0);
+  const [history, setHistory] = useState<string[]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [marking, setMarking] = useState(false);
+  const before = history[history.length - 1];
+
+  function navigate(page: string[], filter = unreadOnly) {
+    if (page === history && filter === unreadOnly) return;
+    sequence.current++;
+    setActionError('');
+    setLoading(true);
+    setHistory(page);
+    setUnreadOnly(filter);
+  }
 
   const load = useCallback(async () => {
     const request = ++sequence.current;
     try {
-      const data = await fetchNotifications();
+      const data = await fetchNotifications(before, unreadOnly);
       if (request !== sequence.current) return;
-      setItems(data);
+      setItems(data.notifications);
+      setNext(data.next_cursor);
       setLoadError('');
     } catch (error) {
       if (request !== sequence.current) return;
@@ -125,7 +142,7 @@ export default function NotificationsScreen() {
     }
     setLoading(false);
     setRefreshing(false);
-  }, []);
+  }, [before, unreadOnly]);
 
   // Reuse the existing badge poll so an open inbox receives schedule changes.
   useEffect(() => {
@@ -135,24 +152,30 @@ export default function NotificationsScreen() {
   }, [focused, unreadCount, load]);
 
   const markRead = useCallback(async (id: string) => {
+    setActionError('');
     try {
       await markNotificationRead(id);
-      setItems(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
+      setItems(prev => unreadOnly ? prev.filter(n => n.id !== id) : prev.map(n => n.id === id ? { ...n, read: true } : n));
       refreshBadge();
     } catch (error) {
-      Alert.alert('Still unread', errorMessage(error, 'Try again when connected.'));
+      setActionError(errorMessage(error, 'Could not mark this alert read. Try again.'));
     }
-  }, [refreshBadge]);
+  }, [refreshBadge, unreadOnly]);
 
-  const markAll = useCallback(async () => {
+  async function markAll() {
+    if (!items.length || marking || before) return;
+    setActionError('');
+    setMarking(true);
     try {
-      await markAllNotificationsRead();
-      setItems(prev => prev.map(n => ({ ...n, read: true })));
-      refreshBadge();
+      await markAllNotificationsRead(items[0].id);
+      await refreshBadge();
+      if (focused) await load();
     } catch (error) {
-      Alert.alert('Could not mark all as read', errorMessage(error, 'Try again when connected.'));
+      setActionError(errorMessage(error, 'Could not mark alerts read. Try again.'));
+    } finally {
+      setMarking(false);
     }
-  }, [refreshBadge]);
+  }
 
   const unread = Math.max(unreadCount, items.filter(n => !n.read).length);
 
@@ -176,16 +199,30 @@ export default function NotificationsScreen() {
             <Text style={s.sub}>{unread} unread</Text>
           )}
         </View>
-        {unread > 0 && (
-          <Pressable onPress={markAll} style={s.markAllBtn}>
+        {unread > 0 && !before && !loadError && items.length > 0 && (
+          <Pressable accessibilityRole="button" disabled={marking} onPress={markAll} style={s.markAllBtn}>
             <Ionicons name="checkmark-done" size={14} color="#184BB0" style={{ marginRight: 4 }} />
             <Text style={s.markAllText}>Mark all read</Text>
           </Pressable>
         )}
       </View>
 
+      <View style={s.filters}>
+        {[false, true].map(filter => (
+          <Pressable key={String(filter)} accessibilityRole="button" accessibilityState={{ selected: filter === unreadOnly }}
+            disabled={marking} onPress={() => filter !== unreadOnly && navigate([], filter)}
+            style={[s.filter, filter === unreadOnly && s.selected]}>
+            <Text style={[s.label, filter === unreadOnly && s.selectedText]}>{filter ? 'Unread' : 'All alerts'}</Text>
+          </Pressable>
+        ))}
+      </View>
+      {!!actionError && <Text accessibilityRole="alert" style={s.error}>{actionError}</Text>}
+      {loadError && before ? <Pressable accessibilityRole="button" style={s.filter} onPress={() => navigate([])}>
+        <Text style={s.label}>Return to latest alerts</Text>
+      </Pressable> : null}
       {loadError ? <LoadError message={loadError} onRetry={() => load()} /> : <FlatList
         data={items}
+        ListFooterComponent={<InboxPager history={history} next={next} navigate={page => !marking && navigate(page)} />}
         keyExtractor={n => n.id}
         renderItem={({ item }) => <NotificationCard item={item} onRead={markRead} />}
         contentContainerStyle={items.length === 0 ? s.listEmpty : s.list}
@@ -199,7 +236,7 @@ export default function NotificationsScreen() {
         ListEmptyComponent={
           <View style={s.emptyWrap}>
             <Ionicons name="notifications-off-outline" size={56} color={C.textTertiary} />
-            <Text style={s.emptyTitle}>No notifications</Text>
+            <Text style={s.emptyTitle}>{before ? 'No older alerts' : unreadOnly ? 'All caught up' : 'No notifications'}</Text>
             <Text style={s.emptyHint}>
               You’ll see shift updates, payroll alerts, and announcements here.
             </Text>
@@ -212,6 +249,13 @@ export default function NotificationsScreen() {
 
 // ── Styles ────────────────────────────────────────────────────────────────────
 const s = StyleSheet.create({
+  filters: { flexDirection: 'row', gap: 4, marginHorizontal: 16, marginBottom: 10, padding: 3,
+    backgroundColor: '#e5e5ea', borderRadius: 14 },
+  filter: { flex: 1, minHeight: 42, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
+  selected: { backgroundColor: C.card },
+  label: { color: C.textSecondary, fontSize: 14, fontWeight: '600' },
+  selectedText: { color: C.text },
+  error: { color: '#9b1c28', padding: 16 },
   root:        { flex: 1, backgroundColor: C.bg },
   center:      { flex: 1, alignItems: 'center', justifyContent: 'center' },
 
@@ -230,7 +274,7 @@ const s = StyleSheet.create({
   markAllText: { color: C.accent, fontSize: 13, fontWeight: '600' },
 
   list:        { paddingHorizontal: 16, paddingTop: 12, paddingBottom: 100 },
-  listEmpty:   { flex: 1 },
+  listEmpty:   { flexGrow: 1, paddingHorizontal: 16 },
 
   card: {
     flexDirection: 'row', alignItems: 'flex-start',

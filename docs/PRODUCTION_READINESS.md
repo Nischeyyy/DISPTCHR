@@ -133,6 +133,12 @@ Run `DISPTCHR_SCHEDULE_TESTS=1 python -m pytest tests/test_schedule_mongo.py -q`
 
 ## Notification rollout and recovery
 
+Roll out the delivery worker before the API, then update Manager Portal and the guard app. The new worker can read old queue records. Older workers cannot render the new reference-only announcement messages. Production needs a MongoDB replica set or sharded cluster to commit the post, inbox receipts and delivery jobs together. The local standalone launcher only serializes them.
+
+Global announcements target enabled guards at posting time. A site announcement targets guards with active or upcoming shifts there within the manager’s assigned projects, including site shifts with no project. Later staffing changes do not rewrite this audience. Confirm this audience policy before rollout. Opening an alert or clearing unread counts does not acknowledge a broadcast. The explicit acknowledgement updates both records.
+
+Withdrawal removes message content from the app on refresh and suppresses pending deliveries when the worker rechecks the post. Already sent or in-flight messages cannot be recalled. Older unlinked receipts show a generic link to current announcements. Do not infer historical audience sizes for posts without a recipient snapshot.
+
 ### Guard password recovery
 
 Deploy the worker and API together. The updated worker suppresses old queued

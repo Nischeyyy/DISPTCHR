@@ -72,3 +72,18 @@ test("superseded or removed assignments open the schedule without an old shift I
   }
   assert.equal(notificationTarget({ category: "shift", shift_id: "../other" }), null);
 });
+
+test("inbox history encodes scoped cursors and announcement links only open app screens", async () => {
+  const calls = [];
+  const client = loadNotifications(async url => { calls.push(url); return { notifications: [], next_cursor: "next" }; });
+  assert.equal((await client.fetchNotifications("a&b", true)).next_cursor, "next");
+  await client.markAllNotificationsRead("a&b");
+  assert.deepEqual(calls, ["/notifications?limit=25&before=a%26b&unread_only=true", "/notifications/read-all?through=a%26b"]);
+  const id = require("node:crypto").randomUUID();
+  const target = announcement_id => client.notificationTarget({ category: "announcement", announcement_id });
+  assert.equal(target(id).params.announcementId, id);
+  assert.equal(target("../../unknown").params, undefined);
+  assert.equal(target(undefined).pathname, "/announcements");
+  assert.equal(client.notificationTarget({ category: "swap" }).pathname, "/shift-swaps");
+  assert.equal(client.notificationTarget({ category: "payroll" }).pathname, "/payroll");
+});

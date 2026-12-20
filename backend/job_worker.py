@@ -277,6 +277,33 @@ async def current_notice(db, job):
             "category": "community", "post_id": payload["post_id"]}
 
 
+async def deliver_announcement(db, job, push_client):
+    parts = job["idempotency_key"].split(":")
+    if len(parts) < 3 or parts[2] != job["kind"]:
+        raise Suppressed()
+    ann = await db.announcements.find_one({"id": parts[1], "withdrawn_at": None})
+    if not ann:
+        if job.get("tickets"):
+            return  # Still collect receipts for pushes already accepted.
+        raise Suppressed()
+    recipients = set(ann.get("recipient_ids") or [])
+    payload = job["payload"]
+    if job["kind"] == "push" and set(payload["recipients"]) <= recipients:
+        return await send_push_batches(job, push_client, db)
+    if job["kind"] != "email" or len(parts) != 4 or parts[3] not in recipients:
+        raise Suppressed()
+    user = await db.users.find_one({"id": parts[3], "role": "employee", "email": payload["to"],
+                                    "$or": [{"access_status": "active"}, {"access_status": {"$exists": False}}]},
+                                   {"_id": 1})
+    if not user:
+        raise Suppressed()
+    html = notif.email_template(ann["title"], [ann["body"]], cta_text="View in App",
+                                cta_link=f"disptchr://announcements?announcementId={ann['id']}")
+    subject = f"[{notif.COMPANY['display']}] {ann['title']}"
+    if not await notif.send_email(payload["to"], subject, html, ann["body"]):
+        raise RuntimeError("Email provider unavailable or rejected message")
+
+
 async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
     if job.get("phase") == "receipts":
         return await check_receipts(job, push_client, db)
@@ -299,6 +326,8 @@ async def deliver(job: dict, push_client: httpx.AsyncClient, db=None) -> None:
     if job.get("idempotency_key", "").startswith("password-reset:"):
         # Legacy outbox records contain pre-rendered links without account binding.
         raise Suppressed()
+    if job.get("idempotency_key", "").startswith("announcement:"):
+        return await deliver_announcement(db, job, push_client)
     await check_sos_recipient(db, job)
     if job["kind"] == "email":
         if not await notif.send_email(payload["to"], payload["subject"], payload["html"], payload.get("text")):

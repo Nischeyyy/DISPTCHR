@@ -109,7 +109,7 @@ export const api = {
   updatePayrollPreferences: (body) => request('PATCH', '/admin/preferences/payroll', body),
 
   // Announcements
-  announcements: () => request('GET', '/admin/announcements'),
+  announcements: (before) => request('GET', '/admin/announcements?limit=25' + (before ? '&before=' + encodeURIComponent(before) : '')),
   announcementSites: () => request('GET', '/admin/announcements/sites'),
   createAnnouncement: (body) => request('POST', '/admin/announcements', body),
   deleteAnnouncement: (id) => request('DELETE', `/admin/announcements/${id}`),

@@ -1194,3 +1194,98 @@ def test_waitlist_and_swap_receipts_follow_actual_assignment(replica, monkeypatc
         receipt, = (await server.get_notifications({"id": "c"}))["notifications"]
         assert receipt["shift_id"] == promoted["id"] and receipt["shift_revision"] == 1
     exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
+def test_inbox_history_and_scoped_read_boundary(replica, monkeypatch):
+    async def scenario(db):
+        owner, other = {"id": "a"}, {"id": "b"}
+        stamp = server.iso(server.now_utc())
+        await db.notifications.insert_many([{
+            "id": f"msg{i:03}", "created_at": stamp, "user_id": "a", "read": i % 3 == 0,
+        } for i in range(158)])
+        await db.notifications.insert_one({"id": "other", "user_id": "b", "created_at": stamp, "read": False})
+        for unread in (True, False):
+            before, seen = None, []
+            while True:
+                page = await server.get_notifications(owner, 23, before, unread)
+                seen.extend(item["id"] for item in page["notifications"])
+                before = page["next_cursor"]
+                if not before:
+                    break
+                assert before == seen[-1] and len(seen) <= 158
+            assert seen == [f"msg{i:03}" for i in reversed(range(158)) if not unread or i % 3]
+        for request in (server.get_notifications(other, before="msg157"),
+                        server.mark_notification_read("msg157", other),
+                        server.mark_all_notifications_read(other, through="msg157")):
+            with pytest.raises(HTTPException) as err:
+                await request
+            assert err.value.status_code == 404
+        await server.mark_notification_read("msg156", owner)
+        await db.notifications.insert_one({"id": "msg158", "user_id": "a", "created_at": stamp, "read": False})
+        await server.mark_all_notifications_read(owner, through="msg157")
+        assert (await server.get_unread_count(owner))["count"] == 1
+        assert (await server.get_unread_count(other))["count"] == 1
+        assert (await server.get_notifications(owner, unread_only=True))["notifications"][0]["id"] == "msg158"
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_announcement_publish_ack_withdraw_and_retry(replica, monkeypatch):
+    async def scenario(db):
+        owner, other = {"id": "a"}, {"id": "b"}
+        await db.users.update_one({"id": "c"}, {"$set": {"access_status": "disabled"}})
+        await db.shifts.insert_many([
+            {"id": str(i), "user_id": uid, "status": state, "site_id": "site",
+             "end": server.iso(server.now_utc() + timedelta(days=offset)), "project_id": project}
+            for i, (uid, state, offset, project) in enumerate([
+                ("a", "scheduled", 1, None), ("a", "active", 1, None), ("b", "scheduled", -1, None),
+                ("b", "cancelled", 1, None), ("b", "scheduled", 1, "unassigned"), ("c", "active", 1, None),
+            ])
+        ])
+        body = server.AdminCreateAnnouncementIn(title="Update", body="Full message", site_id="site",
+                                                request_id=uuid.uuid4())
+        with monkeypatch.context() as patch:
+            patch.setattr(server.notif, "save_inapp", AsyncMock(side_effect=RuntimeError("offline")))
+            with pytest.raises(RuntimeError):
+                await server.admin_create_announcement(body, ADMIN)
+        assert await db.announcements.count_documents({}) == 0
+        post = await server.admin_create_announcement(body, ADMIN)
+        assert post == await server.admin_create_announcement(body, ADMIN)
+        assert post["total_guards"] == 1
+        for changed in ({"title": "Changed"}, {"site_id": None}):
+            with pytest.raises(HTTPException) as err:
+                await server.admin_create_announcement(body.model_copy(update=changed), ADMIN)
+            assert err.value.status_code == 409
+        aid = post["id"]
+        assert await db.notification_jobs.count_documents({}) == 2
+        receipt, = (await server.get_notifications(owner))["notifications"]
+        assert receipt["announcement_id"] == aid
+        assert (await server.announcements(other, announcement_id=aid))["announcements"] == []
+        with pytest.raises(HTTPException) as err:
+            await server.ack_announcement(aid, other)
+        assert err.value.status_code == 404
+        for _ in range(2):
+            assert (await server.ack_announcement(aid, owner))["read_count"] == 1
+        assert (await server.get_unread_count(owner))["count"] == 0
+        item, = (await server.admin_list_announcements(ADMIN))["announcements"]
+        assert item["read_count"] == 1 and "read_by" not in item and "recipient_ids" not in item
+        email = await db.notification_jobs.find_one({"kind": "email"})
+        send = AsyncMock(return_value=True)
+        monkeypatch.setattr(server.notif, "send_email", send)
+        await worker.deliver(email, None, db)
+        assert aid in send.await_args.args[2]
+        await db.users.update_one(owner, {"$set": {"email": "changed@example.com"}})
+        with pytest.raises(worker.Suppressed):
+            await worker.deliver(email, None, db)
+        await server.admin_delete_announcement(aid, ADMIN)
+        for kind in ["push", "email"]:
+            with pytest.raises(worker.Suppressed):
+                await worker.deliver(await db.notification_jobs.find_one({"kind": kind}), None, db)
+        send.assert_awaited_once()
+        assert not (await server.announcements(owner))["announcements"]
+        assert not (await server.admin_list_announcements(ADMIN))["announcements"]
+        receipt, = (await server.get_notifications(owner))["notifications"]
+        assert receipt["title"] == "Announcement withdrawn" and "announcement_id" not in receipt
+        with pytest.raises(HTTPException) as err:
+            await server.admin_create_announcement(body, ADMIN)
+        assert err.value.status_code == 409
+    exercise(replica, monkeypatch, scenario, real_inbox=True)

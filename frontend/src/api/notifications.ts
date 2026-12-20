@@ -5,6 +5,7 @@ export type AppNotification = {
   title: string;
   body: string;
   category: 'sos' | 'shift' | 'payroll' | 'announcement' | 'swap' | 'incident' | 'general' | 'community';
+  announcement_id?: string;
   sos_alert_id?: string;
   shift_id?: string;
   shift_start?: string;
@@ -22,6 +23,14 @@ export function notificationTarget(item: AppNotification) {
       /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.sos_alert_id)) {
     return { pathname: '/sos', params: { alertId: item.sos_alert_id } } as const;
   }
+  if (item.category === 'announcement') {
+    if (item.announcement_id && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item.announcement_id)) {
+      return { pathname: '/announcements', params: { announcementId: item.announcement_id } } as const;
+    }
+    return { pathname: '/announcements' } as const;
+  }
+  if (item.category === 'payroll') return { pathname: '/payroll' } as const;
+  if (item.category === 'swap') return { pathname: '/shift-swaps' } as const;
   if (item.category === 'incident') {
     const match = /^\/incidents\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/i.exec(item.link ?? '');
     if (match) return { pathname: '/incidents', params: { reportId: match[1] } } as const;
@@ -38,17 +47,19 @@ export function notificationTarget(item: AppNotification) {
   return null;
 }
 
-export async function fetchNotifications(limit = 60): Promise<AppNotification[]> {
-  const data = await api<{ notifications: AppNotification[] }>(`/notifications?limit=${limit}`);
-  return data.notifications ?? [];
+export function fetchNotifications(before?: string, unreadOnly = false) {
+  const query = '/notifications?limit=25' + (before ? '&before=' + encodeURIComponent(before) : '')
+    + (unreadOnly ? '&unread_only=true' : '');
+  return api<{ notifications: AppNotification[]; next_cursor: string | null }>(query);
 }
 
 export async function markNotificationRead(id: string): Promise<void> {
-  await api(`/notifications/${id}/read`, { method: 'POST' });
+  await api('/notifications/' + encodeURIComponent(id) + '/read', { method: 'POST' });
 }
 
-export async function markAllNotificationsRead(): Promise<void> {
-  await api('/notifications/read-all', { method: 'POST' });
+export async function markAllNotificationsRead(through?: string): Promise<void> {
+  const query = through ? '?through=' + encodeURIComponent(through) : '';
+  await api('/notifications/read-all' + query, { method: 'POST' });
 }
 
 export async function fetchUnreadCount(): Promise<number> {

@@ -3,6 +3,7 @@ JWT-based authentication, shift management, time clock, wallet, incidents, payro
 """
 import asyncio
 import agreements
+import inbox
 import io
 import re
 import os
@@ -1152,6 +1153,8 @@ async def ensure_indexes():
         unique=True, partialFilterExpression={"deduplicated": True},
     )
     await db.announcements.create_index("id", unique=True)
+    await db.announcements.create_index([("recipient_ids", 1), ("posted_at", -1), ("id", -1)])
+    await db.announcements.create_index([("posted_at", -1), ("id", -1)])
     await db.incidents.create_index("id", unique=True)
     # SOS and pre-upgrade incidents have no client submission key.
     await db.incidents.create_index(
@@ -1217,7 +1220,9 @@ async def ensure_indexes():
     await db.password_resets.create_index("token_digest", unique=True, sparse=True)
     await db.password_resets.delete_many({"expires_at": {"$type": "string"}})
     await db.password_resets.create_index("expires_at", expireAfterSeconds=0)
-    await db.notifications.create_index([("user_id", 1), ("created_at", -1)])
+    await db.notifications.create_index([("user_id", 1), ("created_at", -1), ("id", -1)])
+    await db.notifications.create_index([("user_id", 1), ("id", 1)])
+    await db.notifications.create_index("announcement_id", sparse=True)
     await db.access_audit.create_index([("occurred_at", -1)])
     await db.stored_files.create_index([("category", 1), ("stored_name", 1)], unique=True)
     await db.stored_files.create_index([("owner_id", 1), ("created_at", -1)])
@@ -1233,7 +1238,7 @@ async def ensure_indexes():
     await db.worker_health.create_index([("worker", 1), ("heartbeat_at", -1)])
     await db.control_request_nonces.create_index("nonce", unique=True)
     await db.control_request_nonces.create_index("expires_at", expireAfterSeconds=0)
-    await db.notifications.create_index([("user_id", 1), ("read", 1)])
+    await db.notifications.create_index([("user_id", 1), ("read", 1), ("created_at", -1), ("id", -1)])
     # One-time compatibility backfill. Once present, missing permission fields
     # are treated as no access rather than silently granting future routes.
     await db.users.update_many(
@@ -1602,11 +1607,21 @@ async def update_settings(body: SettingsIn, user=Depends(get_current_user)):
 # ============================================================
 # IN-APP NOTIFICATIONS
 # ============================================================
+InboxCursor = Annotated[Optional[str], Query(min_length=1, max_length=100)]
+InboxLimit = Annotated[int, Query(ge=1, le=100)]
+
+
 @api.get("/notifications")
-async def get_notifications(user=Depends(get_current_user), limit: int = 60):
-    items = await db.notifications.find(
-        {"user_id": user["id"]}, {"_id": 0}
-    ).sort("created_at", -1).to_list(min(limit, 100))
+async def get_notifications(user=Depends(get_current_user), limit: InboxLimit = 60,
+                            before: InboxCursor = None, unread_only: bool = False):
+    items, next_cursor = await inbox.page(
+        db.notifications, {"user_id": user["id"]}, "created_at", limit, before,
+        {"_id": 0}, {"read": False} if unread_only else None,
+    )
+    # Old receipts had a copy of the announcement but no verifiable link.
+    for item in items:
+        if item.get("category") == "announcement" and not item.get("announcement_id"):
+            item.update(title="Earlier announcement", body="Open Announcements to see current messages.")
     # A receipt can outlive a transfer, time change, newer revision or deletion.
     # Resolve all links against the guard's current assignments in one read.
     ids = [item["shift_id"] for item in items if item.get("shift_id")]
@@ -1627,7 +1642,7 @@ async def get_notifications(user=Depends(get_current_user), limit: int = 60):
                 item.pop("shift_revision", None)
                 item.update(title="Schedule changed", body="Check your schedule for the latest assignments.",
                             open_schedule=True)
-    return {"notifications": items}
+    return {"notifications": items, "next_cursor": next_cursor}
 
 
 @api.get("/notifications/unread-count")
@@ -1637,9 +1652,13 @@ async def get_unread_count(user=Depends(get_current_user)):
 
 
 @api.post("/notifications/read-all")
-async def mark_all_notifications_read(user=Depends(get_current_user)):
+async def mark_all_notifications_read(user=Depends(get_current_user), through: InboxCursor = None):
+    owner = {"user_id": user["id"]}
+    # Old app versions explicitly marked the whole inbox. New versions send
+    # the newest displayed receipt so messages arriving during review stay unread.
+    scope = await inbox.boundary(db.notifications, owner, "created_at", through, inclusive=True) if through else {}
     await db.notifications.update_many(
-        {"user_id": user["id"], "read": False},
+        {**owner, "read": False, **scope},
         {"$set": {"read": True}},
     )
     return {"status": "ok"}
@@ -1647,10 +1666,12 @@ async def mark_all_notifications_read(user=Depends(get_current_user)):
 
 @api.post("/notifications/{notif_id}/read")
 async def mark_notification_read(notif_id: str, user=Depends(get_current_user)):
-    await db.notifications.update_one(
+    result = await db.notifications.update_one(
         {"id": notif_id, "user_id": user["id"]},
         {"$set": {"read": True}},
     )
+    if not result.matched_count:
+        raise HTTPException(404, "Notification not found")
     return {"status": "ok"}
 
 
@@ -2455,25 +2476,37 @@ async def wallet(user=Depends(get_current_user)):
 # ANNOUNCEMENTS
 # ============================================================
 @api.get("/announcements")
-async def announcements(user=Depends(get_current_user)):
+async def announcements(user=Depends(get_current_user), limit: InboxLimit = 50,
+                        before: InboxCursor = None, announcement_id: InboxCursor = None):
     audience = await announcement_audience(db, user["id"])
-    items = await db.announcements.find(audience, {"_id": 0, "recipient_ids": 0}).sort("posted_at", -1).to_list(50)
+    items, cursor = await inbox.page(
+        db.announcements, audience, "posted_at", limit, before,
+        {"_id": 0, "recipient_ids": 0, "posted_by_id": 0},
+        {"id": announcement_id} if announcement_id else None,
+    )
     for a in items:
         readers = a.pop("read_by", None) or []
         a["read"] = user["id"] in readers
         a["read_count"] = len(readers)
-    return {"announcements": items}
+    return {"announcements": items, "next_cursor": cursor}
 
 
 @api.post("/announcements/{ann_id}/acknowledge")
 async def ack_announcement(ann_id: str, user=Depends(get_current_user)):
     audience = await announcement_audience(db, user["id"])
-    r = await db.announcements.update_one(
-        {"id": ann_id, **audience}, {"$addToSet": {"read_by": user["id"]}}
-    )
-    if r.matched_count == 0:
-        raise HTTPException(404, "Announcement not found")
-    return {"acknowledged": True}
+
+    async def acknowledge(session):
+        announcement = await db.announcements.find_one_and_update(
+            {"id": ann_id, **audience}, {"$addToSet": {"read_by": user["id"]}},
+            projection={"read_by": 1}, return_document=ReturnDocument.AFTER, session=session,
+        )
+        if not announcement:
+            raise HTTPException(404, "Announcement not found")
+        await db.notifications.update_many(
+            {"user_id": user["id"], "announcement_id": ann_id}, {"$set": {"read": True}}, session=session)
+        return {"acknowledged": True, "read_count": len(announcement["read_by"])}
+
+    return await schedules.run(acknowledge)
 
 
 # ============================================================
@@ -3652,7 +3685,7 @@ class AdminCreateAnnouncementIn(BaseModel):
     body: str = Field(min_length=1, max_length=5000)
     severity: Literal["info", "warning", "critical"] = "info"
     site_id: Optional[str] = Field(default=None, max_length=100)
-    posted_by: Optional[str] = Field(default=None, max_length=120)
+    request_id: Optional[uuid.UUID] = None
 
 
 class AdminUpdateIncidentIn(BaseModel):
@@ -4132,21 +4165,20 @@ async def admin_delete_open_shift(shift_id: str, admin=Depends(require_admin)):
 # ============================================================
 
 @api.get("/admin/announcements")
-async def admin_list_announcements(admin=Depends(require_admin)):
+async def admin_list_announcements(admin=Depends(require_admin),
+                                   limit: Annotated[int, Query(ge=1, le=200)] = 200,
+                                   before: InboxCursor = None):
     site_ids = await assigned_site_ids(admin)
-    items = await db.announcements.find({"$or": [
-        {"site_id": None}, {"site_id": {"$exists": False}}, {"site_id": {"$in": site_ids}},
-    ]}, {"_id": 0}).sort("posted_at", -1).to_list(200)
-    total_guards = await db.users.count_documents({"role": "employee"})
-    for a in items:
-        a["read_count"] = len(a.get("read_by") or [])
-        if "recipient_ids" in a:
-            a["total_guards"] = len(a.get("recipient_ids") or [])
-        elif a.get("site_id"):
-            a["total_guards"] = len(await db.shifts.distinct("user_id", {"site_id": a["site_id"]}))
-        else:
-            a["total_guards"] = total_guards
-    return {"announcements": items}
+    items, cursor = await inbox.page(
+        db.announcements, {"withdrawn_at": None, "site_id": {"$in": [None, *site_ids]}},
+        "posted_at", limit, before, {"_id": 0, "posted_by_id": 0},
+    )
+    for item in items:
+        item["read_count"] = len(item.pop("read_by", None) or [])
+        recipients = item.pop("recipient_ids", None)
+        # Legacy posts did not record their original audience.
+        item["total_guards"] = len(recipients) if recipients is not None else None
+    return {"announcements": items, "next_cursor": cursor}
 
 
 @api.get("/admin/announcements/sites")
@@ -4161,48 +4193,88 @@ async def admin_announcement_sites(admin=Depends(require_admin)):
 
 @api.post("/admin/announcements", status_code=201)
 async def admin_create_announcement(body: AdminCreateAnnouncementIn, admin=Depends(require_admin)):
-    if body.site_id:
-        await require_assigned_site(admin, body.site_id)
-        scheduled_ids = await db.shifts.distinct("user_id", {"site_id": body.site_id})
-        guard_filter = {"role": "employee", "id": {"$in": scheduled_ids}}
-    else:
-        guard_filter = {"role": "employee"}
-    guard_filter["access_status"] = {"$ne": "disabled"}
-    guards = await db.users.find(guard_filter, {"id": 1, "email": 1, "_id": 0}).to_list(None)
-    guard_ids = [g["id"] for g in guards]
-    ann = {
-        "id": str(uuid.uuid4()), "title": body.title, "body": body.body,
-        "severity": body.severity, "site_id": body.site_id,
-        "posted_by": body.posted_by or admin.get("full_name", "Admin"),
-        "posted_at": iso(now_utc()), "read_by": [], "recipient_ids": guard_ids,
-    }
-    await db.announcements.insert_one(ann); ann.pop("_id", None)
-    await send_push(guard_ids)
-    ann_html = notif.email_template(
-        body.title,
-        [body.body],
-        cta_text="View in App",
-        cta_link="disptchr://notifications",
-    )
-    await asyncio.gather(
-        *[queue_email(g["email"], f"[{COMPANY['display']}] {body.title}", ann_html, body.body,
-            f"announcement:{ann['id']}:email:{g['id']}") for g in guards if g.get("email")],
-        notif.save_inapp(db, guard_ids, body.title, body.body[:300], category="announcement"),
-        return_exceptions=True,
-    )
-    return ann
+    content = {"title": body.title.strip(), "body": body.body.strip(),
+               "site_id": body.site_id, "severity": body.severity}
+    if not content["title"] or not content["body"] or any(c in content["title"] for c in "\r\n"):
+        raise HTTPException(422, "Enter a single-line title and a message.")
+    if body.site_id is not None:
+        site = await require_assigned_site(admin, body.site_id)
+        if site.get("active") is False:
+            raise HTTPException(409, "Choose an active site.")
+        projects = await assigned_project_ids(admin)
+    ann_id = (str(uuid.uuid5(uuid.NAMESPACE_URL, f"disptchr:announcement:{admin['id']}:{body.request_id}"))
+              if body.request_id else str(uuid.uuid4()))
+
+    def result(ann):
+        if ann.get("withdrawn_at") or any(ann.get(k) != v for k, v in content.items()):
+            raise HTTPException(409, "This request was already used. Start a new announcement.")
+        return {**content, "id": ann_id, "posted_at": ann["posted_at"], "posted_by": ann["posted_by"],
+                "read_count": len(ann["read_by"]), "total_guards": len(ann["recipient_ids"])}
+
+    async def publish(session):
+        existing = await db.announcements.find_one({"id": ann_id}, session=session)
+        if existing:
+            return result(existing)
+        now = now_utc()
+        guard_filter = {"role": "employee", "$or": [
+            {"access_status": "active"}, {"access_status": {"$exists": False}},
+        ]}
+        if body.site_id is not None:
+            shifts = db.shifts.find({
+                "site_id": body.site_id, "project_id": {"$in": [None, *projects]},
+                "status": {"$in": ["scheduled", "active"]},
+            }, {"user_id": 1, "status": 1, "end": 1}, session=session)
+            eligible = {row["user_id"] async for row in shifts if row.get("user_id") and (
+                row["status"] == "active" or (row.get("end") and parse_datetime_utc(row["end"]) > now))}
+            guard_filter["id"] = {"$in": list(eligible)}
+        guards = await db.users.find(guard_filter, {"id": 1, "email": 1}, session=session).to_list(None)
+        if not guards:
+            raise HTTPException(409, "No eligible guards for this audience. Check the shift assignments.")
+        ids = [g["id"] for g in guards]
+        ann = {**content, "id": ann_id, "posted_by_id": admin["id"],
+               "posted_by": admin.get("full_name") or "Manager", "posted_at": iso(now),
+               "read_by": [], "recipient_ids": ids}
+        await db.announcements.insert_one(ann, session=session)
+        await notif.save_inapp(db, ids, ann["title"], "Open the announcement to read the full message.",
+                               category="announcement", announcement_id=ann_id, session=session, required=True)
+        jobs = [job_document("push", {"recipients": ids}, f"announcement:{ann_id}:push")]
+        jobs.extend(job_document("email", {"to": g["email"]}, f"announcement:{ann_id}:email:{g['id']}")
+                    for g in guards if g.get("email"))
+        await db.notification_jobs.insert_many(jobs, session=session)
+        return result(ann)
+
+    try:
+        return await schedules.run(publish)
+    except DuplicateKeyError:
+        existing = await db.announcements.find_one({"id": ann_id})
+        if not existing:
+            raise
+        return result(existing)
 
 
 @api.delete("/admin/announcements/{ann_id}", status_code=204)
 async def admin_delete_announcement(ann_id: str, admin=Depends(require_admin)):
-    announcement = await db.announcements.find_one({"id": ann_id}, {"_id": 0})
+    query = {"id": ann_id, "withdrawn_at": None}
+    announcement = await db.announcements.find_one(query, {"site_id": 1})
     if not announcement:
         raise HTTPException(404, "Announcement not found")
     if announcement.get("site_id"):
         await require_assigned_site(admin, announcement["site_id"])
-    r = await db.announcements.delete_one({"id": ann_id})
-    if r.deleted_count == 0:
-        raise HTTPException(404, "Announcement not found")
+
+    async def withdraw(session):
+        # Keep the request identity so delayed retries cannot republish deleted content.
+        removed = await db.announcements.replace_one(query, {
+            "id": ann_id, "withdrawn_at": iso(now_utc()), "withdrawn_by": admin["id"],
+        }, session=session)
+        if not removed.matched_count:
+            raise HTTPException(404, "Announcement not found")
+        await db.notifications.update_many({"announcement_id": ann_id}, {
+            "$set": {"category": "general", "title": "Announcement withdrawn",
+                     "body": "This message is no longer available.", "read": True},
+            "$unset": {"announcement_id": "", "link": ""},
+        }, session=session)
+
+    await schedules.run(withdraw)
 
 
 # ============================================================

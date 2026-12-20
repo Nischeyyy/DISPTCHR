@@ -64,7 +64,7 @@ def available_listing(shift):
 async def announcement_audience(db, uid):
     # Older broadcasts were addressed by site. New broadcasts capture the audience at posting.
     site_ids = await db.shifts.distinct("site_id", {"user_id": uid, "status": {"$ne": "cancelled"}})
-    return {"$or": [
+    return {"withdrawn_at": None, "$or": [
         {"recipient_ids": uid},
         {"recipient_ids": {"$exists": False}, "site_id": {"$in": [None, *site_ids]}},
     ]}
