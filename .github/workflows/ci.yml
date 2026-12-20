@@ -30,10 +30,10 @@ jobs:
           bash scripts/export-dependencies.sh --check
       - run: python -m pip install --require-hashes -r requirements-dev.txt
       - run: python -m pip check
-      - run: python -m py_compile server.py agreements.py scheduling.py guard_schedule.py payroll_records.py timesheet_import.py company_identity.py production_settings.py notifications.py object_storage.py malware_scanner.py migrate_inline_media.py jobs.py job_worker.py worker_healthcheck.py worker_status.py
+      - run: python -m py_compile server.py notification_reviews.py agreements.py scheduling.py guard_schedule.py payroll_records.py timesheet_import.py company_identity.py production_settings.py notifications.py object_storage.py malware_scanner.py migrate_inline_media.py jobs.py job_worker.py worker_healthcheck.py worker_status.py
       - name: Audit workforce dependencies
         run: pip-audit -r requirements-dev.txt
-      - run: bandit -q -r server.py agreements.py scheduling.py guard_schedule.py payroll_records.py timesheet_import.py company_identity.py production_settings.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py worker_status.py verify_recovery.py check_private_storage.py
+      - run: bandit -q -r server.py notification_reviews.py agreements.py scheduling.py guard_schedule.py payroll_records.py timesheet_import.py company_identity.py production_settings.py notifications.py object_storage.py malware_scanner.py jobs.py job_worker.py worker_healthcheck.py worker_status.py verify_recovery.py check_private_storage.py
       - run: pytest tests -q
 
   disposable-api-e2e:

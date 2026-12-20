@@ -854,3 +854,77 @@ def test_approval_feed_requires_continuous_history_across_pages_and_restores(rep
         assert mismatch.value.status_code == 503
 
     exercise(replica, monkeypatch, scenario)
+
+
+def test_notification_failure_review(replica, monkeypatch):
+    from notification_reviews import Decision, Directory, PAGE_SIZE
+    from pydantic import ValidationError
+
+    actor = {"id": str(uuid.uuid4()), "name": "Director"}
+    pending = Directory(role="director")
+    history = Directory(role="director", view="reviewed")
+    with pytest.raises(ValidationError):
+        Directory(role="board")
+    with pytest.raises(ValidationError):
+        Decision(role="director", failed_at="today", confirmed=False, outcome="no_action")
+
+    async def scenario(db):
+        with pytest.raises(HTTPException):
+            await server.require_review_actor({"id": "control-panel-service", "name": "Service"})
+        send = AsyncMock(side_effect=RuntimeError("private-sentinel"))
+        monkeypatch.setattr(worker.notif, "send_email", send)
+        job = jobs.job_document("email", {"to": "private-sentinel", "subject": "test", "html": "test"},
+                                "private-sentinel")
+        job["attempts"] = worker.MAX_ATTEMPTS - 1
+        await db.notification_jobs.insert_one(job)
+        await worker.process_job(db, await worker.claim_job(db), None)
+        found = await db.notification_jobs.find_one({"id": job["id"]})
+        assert found["status"] == "dead" and "payload" not in found
+        await db.notification_jobs.update_one({"id": job["id"]}, {"$set": {"last_error": "private-sentinel"}})
+        other = [{**jobs.job_document("push", {}), "status": state, "updated_at": found["updated_at"]}
+                 for state in ("queued", "processing", "recovery_hold", "suppressed", "completed")]
+        await db.notification_jobs.insert_many(other)
+        assert (await server.collect_delivery_metrics())[::2] == (1, 1)
+        page = await server.notification_failures(pending, actor)
+        assert page["pending"] == 1 and page["items"][0]["send_errors"] == worker.MAX_ATTEMPTS
+        assert "private-sentinel" not in str(page)
+        job_id = uuid.UUID(job["id"])
+        decision = Decision(role="director", failed_at=found["updated_at"], confirmed=True, outcome="no_action")
+        for candidate in [job, *other]:
+            with pytest.raises(HTTPException) as error:
+                await server.review_notification_failure(
+                    uuid.UUID(candidate["id"]), decision.model_copy(update={"failed_at": candidate["updated_at"]}), actor)
+            assert error.value.status_code == 409
+        # Force a real duplicate-key failure on the second write of the transaction.
+        from pymongo.errors import DuplicateKeyError
+        await db.access_audit.create_index("job_id", unique=True)
+        await db.access_audit.insert_one({"job_id": job["id"]})
+        with pytest.raises(DuplicateKeyError):
+            await server.review_notification_failure(job_id, decision, actor)
+        await db.access_audit.delete_one({"job_id": job["id"]})
+        assert (await server.notification_failures(pending, actor))["pending"] == 1
+        results = await asyncio.gather(*(server.review_notification_failure(job_id, decision, actor)
+                                         for _ in range(2)), return_exceptions=True)
+        assert results.count({"status": "reviewed"}) == 1
+        assert [r.status_code for r in results if isinstance(r, HTTPException)] == [409]
+        saved = await db.notification_jobs.find_one({"id": job["id"]})
+        assert saved["status"] == "dead" and saved["purge_at"] == found["purge_at"]
+        assert saved["attempts"] == worker.MAX_ATTEMPTS
+        send.assert_awaited_once()
+        assert (await server.collect_delivery_metrics())[::2] == (0, 1)
+        audit = await db.access_audit.find({"job_id": job["id"]}).to_list(None)
+        assert len(audit) == 1 and audit[0]["actor"] == actor and "private-sentinel" not in str(audit)
+        reviewed = await server.notification_failures(history, actor)
+        assert reviewed["items"][0]["review"]["by"] == actor["name"]
+        assert actor["id"] not in str(reviewed) and "private-sentinel" not in str(reviewed)
+        await db.notification_jobs.insert_many([
+            {**jobs.job_document("push", {}), "status": "dead", "phase": "receipts",
+             "updated_at": found["updated_at"], "accepted_count": 3, "receipt_ok": 2, "receipt_errors": 1}
+            for _ in range(PAGE_SIZE + 1)])
+        first = await server.notification_failures(pending, actor)
+        last = await server.notification_failures(Directory(role="director", page=99), actor)
+        assert first["pages"] == last["page"] == 2
+        assert len({r["id"] for r in first["items"] + last["items"]}) == PAGE_SIZE + 1
+        assert last["items"][0]["receipt_errors"] == 1
+
+    exercise(replica, monkeypatch, scenario)

@@ -43,6 +43,7 @@ from payroll_records import (
 from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period, parse_datetime_utc, valid_shift_rate
 from dotenv import load_dotenv
 from pydantic import BaseModel, EmailStr, Field
+import notification_reviews
 from pymongo import ReturnDocument
 from pymongo.errors import BulkWriteError, DuplicateKeyError, PyMongoError, ServerSelectionTimeoutError  # noqa: F401
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -1047,7 +1048,7 @@ api = APIRouter(prefix="/api")
 async def collect_delivery_metrics():
     now = now_utc()
     dead, due, worker, active, oldest, held = await asyncio.gather(
-        db.notification_jobs.count_documents({"status": "dead"}),
+        db.notification_jobs.count_documents(notification_reviews.PENDING),
         db.notification_jobs.count_documents({"$or": [
             {"status": "queued", "available_at": {"$lte": iso(now)}},
             {"status": "processing", "leased_until": {"$lte": iso(now)}},
@@ -1217,6 +1218,9 @@ async def ensure_indexes():
     await db.notification_jobs.create_index("idempotency_key", unique=True, sparse=True)
     await db.notification_jobs.create_index([("status", 1), ("available_at", 1), ("created_at", 1)])
     await db.notification_jobs.create_index([("status", 1), ("leased_until", 1)])
+    for sort_key in ("updated_at", "review.at"):
+        await db.notification_jobs.create_index([(sort_key, -1), ("id", -1)],
+                                                partialFilterExpression={"status": "dead"})
     await db.notification_jobs.create_index("purge_at", expireAfterSeconds=0, sparse=True)
     await db.worker_health.create_index("expires_at", expireAfterSeconds=0)
     await db.worker_health.create_index([("worker", 1), ("heartbeat_at", -1)])
@@ -2764,7 +2768,7 @@ async def require_control_panel(request: Request):
     actor_name = request.headers.get("x-disptchr-actor-name", "Ds Panel").strip()[:360]
 
     if not all((signature, timestamp_text, nonce, supplied_body_digest)):
-        if IS_PRODUCTION:
+        if IS_PRODUCTION or request.url.path.startswith("/api/control/notification-failures"):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Signed control request required")
     else:
         try:
@@ -2808,6 +2812,23 @@ async def require_control_panel(request: Request):
 async def public_organization():
     """Display-only public values for the two workforce sign-in screens."""
     return COMPANY
+
+
+async def require_review_actor(actor=Depends(require_control_panel)):
+    if not actor["id"] or actor["id"] == "control-panel-service" or not actor["name"]:
+        raise HTTPException(403, "A signed director identity is required")
+    return actor
+
+
+@api.post("/control/notification-failures/directory")
+async def notification_failures(body: notification_reviews.Directory, _actor=Depends(require_review_actor)):
+    return await schedules.run(lambda session: notification_reviews.directory(db, body, session))
+
+
+@api.post("/control/notification-failures/{job_id}/review")
+async def review_notification_failure(job_id: uuid.UUID, body: notification_reviews.Decision,
+                                      actor=Depends(require_review_actor)):
+    return await schedules.run(lambda session: notification_reviews.record(db, job_id, body, actor, session))
 
 
 @api.get("/control/health")
