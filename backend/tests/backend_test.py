@@ -566,7 +566,7 @@ class TestOpenShifts:
 
 # ---- shift swaps ----
 class TestShiftSwaps:
-    def test_request_volunteer_and_manager_approval(self, session, guard_headers):
+    def test_request_volunteer_and_manager_approval(self, session, guard_headers, bootstrap_disposable_environment):
         created = expect(session.post(
             f"{BASE_URL}/api/shifts/{SWAP_SHIFT_ID}/request-swap",
             headers=guard_headers,
@@ -605,6 +605,10 @@ class TestShiftSwaps:
             ), 200)
             options = expect(manager_session.get(f"{BASE_URL}/api/admin/scheduling/options"), 200)
             assert options["guards"] and options["sites"]
+            for key, record_id in zip(("sites", "projects"), bootstrap_disposable_environment):
+                location = next(item for item in options[key] if item["id"] == record_id)
+                assert (location["latitude"], location["longitude"]) == (43.6467, -79.3785)
+                assert not {"manager_ids", "instructions", "contact_phone", "supervisor_phone"} & location.keys()
             assert "hashed_password" not in options["guards"][0]
             assert expect(manager_session.get(f"{BASE_URL}/api/admin/payroll/guards"), 200)["guards"]
             assert expect(manager_session.get(f"{BASE_URL}/api/admin/announcements/sites"), 200)["sites"]

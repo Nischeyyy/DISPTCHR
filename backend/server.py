@@ -4041,12 +4041,12 @@ async def admin_scheduling_options(admin=Depends(require_admin)):
     project_ids = await assigned_project_ids(admin)
     sites = await db.sites.find(
         {"id": {"$in": site_ids}, "active": {"$ne": False}},
-        {"_id": 0, "id": 1, "name": 1, "address": 1},
+        {"_id": 0, "id": 1, "name": 1, "address": 1, "latitude": 1, "longitude": 1},
     ).sort("name", 1).to_list(200)
     projects = await db.projects.find(
         {"id": {"$in": project_ids}, "active": {"$ne": False}},
         {"_id": 0, "id": 1, "site_id": 1, "name": 1, "code": 1, "assignment_type": 1,
-         "start_date": 1, "end_date": 1, "address": 1, "city": 1, "status": 1},
+         "start_date": 1, "end_date": 1, "address": 1, "city": 1, "status": 1, "latitude": 1, "longitude": 1},
     ).sort("name", 1).to_list(1000)
     return {"guards": guards, "sites": sites, "projects": projects}
 

@@ -1,3 +1,4 @@
+import { ScheduleMap } from '@/components/ui/schedule-map';
 import { useEffect, useState } from 'react';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
@@ -42,6 +43,7 @@ export default function Sites() {
     <div className="mb-5 rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm text-blue-800">Ds Panel controls location and assignment access. You can schedule guards only for the records listed here.</div>
 
     {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} /> : (!sites.length && !projects.length) ? <EmptyState icon={MapPin} title="No work locations assigned" subtitle="A director can assign sites or temporary assignments from Ds Panel." /> : <div className="space-y-7">
+      <ScheduleMap sites={sites} projects={projects} />
       <section>
         <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-gray-500">Permanent sites</h2>
         {!sites.length ? <p className="text-sm text-gray-400">No permanent sites assigned.</p> : <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">{sites.map(site => <div key={site.id} className="card flex flex-col gap-4 hover:border-gray-300 transition-colors">

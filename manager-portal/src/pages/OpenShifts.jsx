@@ -1,3 +1,4 @@
+import { ScheduleMap } from '@/components/ui/schedule-map';
 import { RangeFilter } from '@/components/ui/dual-range-slider';
 import OrbitCta from '@/components/ui/orbit-cta';
 import ToggleSwitch from "@/components/ui/toggle-switch-glass";
@@ -11,7 +12,7 @@ import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
 import { Briefcase, Plus, Trash2, Users } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
-import { openShiftPayload } from '../domain/adminForms.js';
+import { openShiftPayload, shiftLocation } from '../domain/adminForms.js';
 
 const EMPTY = { site_id: '', project_id: '', start: '', end: '', role: 'Security Guard', pay_rate: '', spots_available: 1, urgent: false };
 
@@ -28,7 +29,10 @@ export default function OpenShifts() {
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
 
-  const openCreate = () => { setForm(EMPTY); setError(''); setModal(true); };
+  const openCreate = (id, kind) => {
+    setForm({ ...EMPTY, ...shiftLocation(id, kind, sites, projects) });
+    setError(''); setModal(true);
+  };
 
   async function load() {
     try {
@@ -71,6 +75,8 @@ export default function OpenShifts() {
       <PageHeader title="Open Shifts" subtitle="Marketplace for available shifts"
         action={<button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> Post Shift</button>} />
 
+      {!loading && !loadError && <ScheduleMap sites={sites} projects={projects}
+        actionLabel="Post shift" onChoose={openCreate} />}
       {!loading && !loadError && (shifts.length > 1 || duration) &&
         <RangeFilter label="Shift length" max={maxHours} step={0.25} format={v => v + ' h'}
           value={duration} onChange={setDuration} />}

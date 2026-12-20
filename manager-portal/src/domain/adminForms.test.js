@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { announcementPayload, openShiftPayload, selectAssignment, shiftInputTime, shiftPayload, sitePayload } from './adminForms.js';
+import { announcementPayload, openShiftPayload, selectAssignment, shiftLocation, shiftInputTime, shiftPayload, sitePayload } from './adminForms.js';
 
 describe('manager form API contracts', () => {
+  it('prefills only currently available locations when scheduling from the map', () => {
+    const sites = [{ id: 'A' }];
+    const projects = [{ id: 'event', site_id: 'A' }];
+    expect(shiftLocation('A', 'site', sites, projects)).toEqual({ site_id: 'A', project_id: '' });
+    expect(shiftLocation('event', 'project', sites, projects)).toEqual({ site_id: 'A', project_id: 'event' });
+    expect(shiftLocation('event', 'project', [], projects)).toEqual({ site_id: '', project_id: 'event' });
+    expect(shiftLocation('A', 'site', [], projects)).toEqual({ site_id: '', project_id: '' });
+    expect(shiftLocation('event', 'project', sites, [])).toEqual({ site_id: '', project_id: '' });
+  });
   it('sends local wall time as UTC for posted and assigned shifts', () => {
     for (const start of ['2026-12-31T23:15', '2026-07-01T08:30']) {
       const expected = new Date(start).toISOString();

@@ -1,3 +1,4 @@
+import { ScheduleMap } from '@/components/ui/schedule-map';
 import { RangeFilter } from '@/components/ui/dual-range-slider';
 import OrbitCta from '@/components/ui/orbit-cta';
 import FloatingLabelInput from "@/components/ui/floating-label-input";
@@ -12,7 +13,7 @@ import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
 import { Calendar, Plus, Trash2, Edit2, Search, LockKeyhole } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
-import { shiftInputTime, shiftPayload } from '../domain/adminForms.js';
+import { shiftInputTime, shiftPayload, shiftLocation } from '../domain/adminForms.js';
 
 const EMPTY = { user_id: '', site_id: '', project_id: '', start: '', end: '', pay_rate: '', role: 'Security Guard', status: 'scheduled', notes: '' };
 
@@ -46,7 +47,10 @@ export default function Shifts() {
   useEffect(() => { load(); }, []);
   useAutoRefresh(load, 30_000); // catch guard-claimed open shifts
 
-  function openCreate() { setForm(EMPTY); setEditing(null); setError(''); setModal(true); }
+  function openCreate(id, kind) {
+    setForm({ ...EMPTY, ...shiftLocation(id, kind, sites, projects) });
+    setEditing(null); setError(''); setModal(true);
+  }
   function openEdit(s) {
     setForm({ user_id: s.user_id || '', site_id: s.site_id || '', project_id: s.project_id || '', start: shiftInputTime(s.start), end: shiftInputTime(s.end), pay_rate: s.pay_rate ?? '', role: s.role || 'Security Guard', status: s.status || 'scheduled', notes: s.notes || '' });
     setEditing(s); setError(''); setModal(true);
@@ -98,6 +102,8 @@ export default function Shifts() {
         <input value={search} onChange={e => setSearch(e.target.value)} className="input pl-9 rounded-full bg-white shadow-sm" placeholder="Search guards or sites…" />
       </div>
 
+      {!loading && !loadError && <ScheduleMap sites={sites} projects={projects}
+        actionLabel="Schedule shift" onChoose={openCreate} />}
       {!loading && !loadError && (shifts.length > 1 || duration) &&
         <RangeFilter label="Shift length" max={maxHours} step={0.25} format={v => v + ' h'}
           value={duration} onChange={setDuration} />}

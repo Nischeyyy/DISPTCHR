@@ -5,6 +5,12 @@ export function selectAssignment(projectId, projects, sites) {
   return { project_id: project?.id || '', site_id: site?.id || '' };
 }
 
+// A new shift can start at any assigned location, including one without shifts yet.
+export function shiftLocation(id, kind, sites, projects) {
+  if (kind === 'project') return selectAssignment(id, projects, sites);
+  return { site_id: kind === 'site' && sites.some(site => site.id === id) ? id : '', project_id: '' };
+}
+
 export function sitePayload(form) {
   return {
     ...form,
