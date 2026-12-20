@@ -20,6 +20,21 @@ export default function Timeclock() {
   const [photoEntry, setPhotoEntry] = useState(null);
   const [form, setForm] = useState({});
   const [saving, setSaving] = useState(false);
+  const [review, setReview] = useState(null);
+  const [approvalError, setApprovalError] = useState('');
+
+  async function approve() {
+    setSaving(true);
+    try {
+      await api.approveTimeclock(review.id, review.revision ?? 0);
+      setReview(null);
+    } catch (error) {
+      setApprovalError(error.message || 'Unable to approve this shift.');
+    } finally {
+      setSaving(false);
+      await load();
+    }
+  }
   const [loadError, setLoadError] = useState('');
 
   async function load() {
@@ -29,6 +44,7 @@ export default function Timeclock() {
       setLoadError('');
     } catch (reason) {
       setPhotoEntry(null);
+      setReview(null);
       setEditModal(null);
       setLoadError(reason.message || 'Unable to load timeclock entries.');
     } finally { setLoading(false); }
@@ -101,7 +117,11 @@ export default function Timeclock() {
                       <td className="table-cell"><Badge status={e.clock_out ? 'clocked_out' : 'clocked_in'} /></td>
                       <td className="table-cell text-right">
                         {!!e.selfie_captures?.length && <button onClick={() => setPhotoEntry(e)} className="text-blue-700 underline mr-3">Selfies ({e.selfie_captures.length})</button>}
-                        <button aria-label="Edit time entry" onClick={() => openEdit(e)} className="text-gray-500 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>
+                        {e.master_approved_at ? <span className="text-xs font-medium">Approved</span> : <>
+                          {e.clock_out && e.hours_worked != null && <button className="btn-secondary" disabled={saving}
+                            onClick={() => { setApprovalError(''); setReview(e); }}>Approve · {e.hours_worked} h</button>}
+                          <button aria-label="Edit time entry" onClick={() => openEdit(e)} className="text-gray-500 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>
+                        </>}
                       </td>
                     </tr>
                   ))}
@@ -122,6 +142,18 @@ export default function Timeclock() {
         </Modal>
       )}
 
+      {review && <Modal title="Approve worked hours" onClose={() => !saving && setReview(null)}>
+        <div className="space-y-4 text-sm">
+          <p className="font-semibold">{review.user?.full_name} · {review.project?.name || review.site?.name}</p>
+          <p>{format(parseISO(review.clock_in), 'MMM d, yyyy HH:mm')} – {format(parseISO(review.clock_out), 'MMM d, yyyy HH:mm')}</p>
+          <p>Approve <strong>{review.hours_worked} hours</strong> for the Master Timesheet? This locks the time entry. A director reviews any later correction.</p>
+          {approvalError && <p role="alert" className="text-red-700">{approvalError}</p>}
+          <div className="flex justify-end gap-2">
+            <button disabled={saving} className="btn-secondary" onClick={() => setReview(null)}>Cancel</button>
+            <button disabled={saving || !!approvalError} className="btn-primary" onClick={approve}>{saving ? 'Approving…' : 'Approve hours'}</button>
+          </div>
+        </div>
+      </Modal>}
       {editModal && (
         <Modal title="Edit Time Entry" onClose={() => setEditModal(null)}>
           <form onSubmit={handleSave} className="space-y-4">

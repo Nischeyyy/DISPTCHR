@@ -841,6 +841,20 @@ class TestTimeClock:
             corrected = expect(media_manager.put(adjust_url, json=adjustment), 200)
             assert corrected["clock_in"] == row["clock_in"] and "storage_key" not in str(corrected)
             expect(media_manager.put(adjust_url, json=adjustment), 409)
+            if BOOTSTRAP_DISPOSABLE:
+                approve_url = f"{adjust_url}/approve"
+                revision = {"expected_revision": corrected["revision"]}
+                expect(session.post(approve_url, headers=guard_headers, json=revision), 403)
+                expect(media_manager.post(approve_url, json={"expected_revision": row["revision"]}), 409)
+                expect(media_manager.post(approve_url, json=revision), 200)
+                expect(media_manager.post(approve_url, json=revision), 409)
+                expect(media_manager.put(adjust_url, json={"hours_worked": 7}), 409)
+                path = "/api/control/master-approvals/0"
+                expect(media_manager.get(f"{BASE_URL}{path}"), 401)
+                records = expect(session.get(f"{BASE_URL}{path}", headers=signed_control_headers("GET", path)), 200)
+                approved = [item for item in records["rows"] if item["entry_id"] == row["id"]]
+                assert len(approved) == 1 and approved[0]["hours"] == corrected["hours_worked"]
+                assert "selfie" not in str(approved) and "clock_in_lat" not in approved[0]
             for capture in row["selfie_captures"]:
                 url = f"{BASE_URL}/api/admin/timeclock/{row['id']}/selfies/{capture}"
                 assert session.get(url, headers=guard_headers).status_code == 403

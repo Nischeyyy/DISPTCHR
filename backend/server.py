@@ -1151,6 +1151,8 @@ async def ensure_indexes():
     await db.announcements.create_index("id", unique=True)
     await db.incidents.create_index("id", unique=True)
     await db.timeclock.create_index("id", unique=True)
+    await db.master_approvals.create_index("sequence", unique=True)
+    await db.master_approvals.create_index("entry_id", unique=True)
     await db.timeclock.create_index([("shift_id", 1), ("clock_out", 1)])
     # Enforce this across workers even if both requests passed the initial read.
     await db.timeclock.create_index(
@@ -4584,6 +4586,60 @@ async def admin_list_timeclock(
     return {"entries": entries}
 
 
+class ApproveTimeIn(BaseModel):
+    expected_revision: int = Field(ge=0)
+
+
+@api.post("/admin/timeclock/{entry_id}/approve")
+async def approve_time(entry_id: str, body: ApproveTimeIn, admin=Depends(require_admin)):
+    entry = await db.timeclock.find_one({"id": entry_id})
+    if not entry:
+        raise HTTPException(404, "Time entry not found")
+    await require_manager_record_access(admin, entry.get("site_id"), entry.get("project_id"))
+    if entry.get("master_approved_at"):
+        raise HTTPException(409, "Time entry already approved")
+    if entry.get("revision", 0) != body.expected_revision:
+        raise HTTPException(409, "Time entry changed. Review the latest hours.")
+    hours = entry.get("hours_worked")
+    if not entry.get("clock_out") or hours is None or not 0 <= hours <= 24:
+        raise HTTPException(409, "Complete the shift and verify its hours first.")
+    guard = await db.users.find_one({"id": entry["user_id"]}, {"full_name": 1, "licence_number": 1})
+    if not guard or not guard.get("full_name"):
+        raise HTTPException(409, "Check the employee record first.")
+    project = await db.projects.find_one({"id": entry["project_id"]}) if entry.get("project_id") else None
+    site = await db.sites.find_one({"id": entry["site_id"]}) if entry.get("site_id") else None
+    approved_at = iso(now_utc())
+
+    async def approve(session):
+        result = await db.timeclock.update_one(
+            {"id": entry_id, "revision": entry.get("revision"), "master_approved_at": None},
+            {"$set": {"master_approved_at": approved_at}, "$inc": {"revision": 1}}, session=session)
+        if not result.matched_count:
+            raise HTTPException(409, "Time entry changed. Refresh your timeclock.")
+        # This counter serializes commits so a reader can safely resume after its last sequence.
+        counter = await db.master_counters.find_one_and_update(
+            {"_id": "approved"}, {"$inc": {"value": 1}}, upsert=True,
+            return_document=ReturnDocument.AFTER, session=session)
+        await db.master_approvals.insert_one({
+            "sequence": counter["value"], "entry_id": entry_id, "guard_id": entry["user_id"],
+            "approved_by": admin["id"], "approved_at": approved_at,
+            "guard_name": guard["full_name"], "licence_number": guard.get("licence_number"),
+            "project": (project or site or {}).get("name"), "clock_in": entry["clock_in"],
+            "clock_out": entry["clock_out"], "hours": entry["hours_worked"],
+        }, session=session)
+
+    await schedules.run(approve)
+    return {"approved_at": approved_at}
+
+
+@api.get("/control/master-approvals/{after}")
+async def master_approvals(after: int, _actor=Depends(require_control_panel)):
+    if not 0 <= after <= 9007199254740991:
+        raise HTTPException(422, "Invalid approval cursor")
+    rows = await db.master_approvals.find({"sequence": {"$gt": after}}, {"_id": 0}).sort("sequence", 1).to_list(101)
+    return {"rows": rows[:100], "more": len(rows) > 100}
+
+
 @api.put("/admin/timeclock/{entry_id}")
 async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, admin=Depends(require_admin)):
     update = {k: v for k, v in body.model_dump().items() if v is not None}
@@ -4594,6 +4650,8 @@ async def admin_update_timeclock(entry_id: str, body: AdminUpdateTimeclockIn, ad
     if not current:
         raise HTTPException(404, "Timeclock entry not found")
     await require_manager_record_access(admin, current.get("site_id"), current.get("project_id"))
+    if current.get("master_approved_at"):
+        raise HTTPException(409, "Approved time is locked. Submit corrections through the Master Timesheet.")
     if expected_revision is not None and expected_revision != current.get("revision", 0):
         raise HTTPException(409, "Time entry changed. Reopen the latest entry.")
     merged = {**current, **update}

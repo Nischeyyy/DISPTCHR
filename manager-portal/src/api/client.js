@@ -81,6 +81,7 @@ export const api = {
   // Timeclock
   timeclock: (params = '') => request('GET', `/admin/timeclock${params}`),
   updateTimeclock: (id, body) => request('PUT', `/admin/timeclock/${id}`, body),
+  approveTimeclock: (id, revision) => request('POST', `/admin/timeclock/${encodeURIComponent(id)}/approve`, { expected_revision: revision }),
 
   // Incidents
   incidents: (params = '') => request('GET', `/admin/incidents${params}`),
