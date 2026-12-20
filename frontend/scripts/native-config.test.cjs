@@ -11,12 +11,17 @@ const base = require("../app.json").expo;
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-config-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const env = { EXPO_PUBLIC_BACKEND_URL: "https://workforce.company.ca", EAS_PROJECT_ID: randomUUID() };
+  const env = { EXPO_PUBLIC_BACKEND_URL: "https://workforce.company.ca", EAS_PROJECT_ID: randomUUID(),
+    DISPTCHR_EXPO_OWNER: "client-team", DISPTCHR_EXPO_SLUG: "client-guard",
+    DISPTCHR_IOS_BUNDLE_ID: "ca.company.guard.ios", DISPTCHR_ANDROID_PACKAGE: "ca.company.guard.android" };
   const file = join(dir, "google-services.json");
-  const config = { ...base, extra: { eas: { projectId: env.EAS_PROJECT_ID } }, android: { ...base.android, googleServicesFile: file } };
+  const config = { ...base, owner: env.DISPTCHR_EXPO_OWNER, slug: env.DISPTCHR_EXPO_SLUG,
+    extra: { eas: { projectId: env.EAS_PROJECT_ID } },
+    ios: { ...base.ios, bundleIdentifier: env.DISPTCHR_IOS_BUNDLE_ID },
+    android: { ...base.android, package: env.DISPTCHR_ANDROID_PACKAGE, googleServicesFile: file } };
   const client = {
     project_info: { project_number: "12345", project_id: "disposable" },
-    client: [{ client_info: { mobilesdk_app_id: "1:12345:android:abcdef", android_client_info: { package_name: base.android.package } },
+    client: [{ client_info: { mobilesdk_app_id: "1:12345:android:abcdef", android_client_info: { package_name: config.android.package } },
       api_key: [{ current_key: "fixture" }] }],
   };
   writeFileSync(file, JSON.stringify(client));
@@ -74,4 +79,31 @@ test("the production build worker runs validation while resolving app.config.js"
   assert.equal(resolve({ config: base }).extra.eas.projectId, env.EAS_PROJECT_ID);
   delete process.env.EXPO_PUBLIC_BACKEND_URL;
   assert.throws(() => resolve({ config: base }), /HTTPS workforce/);
+});
+
+test("store identity is explicit before signing and never inherited from another client", t => {
+  const resolve = require("../app.config.js");
+  const original = process.env;
+  t.after(() => { process.env = original; });
+  process.env = {};
+  const web = resolve({ config: base });
+  assert.equal(web.owner, undefined);
+  assert.equal(web.ios.bundleIdentifier, undefined);
+  assert.equal(web.android.package, undefined);
+  const { env, config } = fixture(t);
+  process.env = { ...env, EAS_BUILD_PROFILE: "production" };
+  const resolved = resolve({ config: base });
+  assert.equal(resolved.owner, env.DISPTCHR_EXPO_OWNER);
+  assert.equal(resolved.slug, env.DISPTCHR_EXPO_SLUG);
+  assert.equal(resolved.ios.bundleIdentifier, env.DISPTCHR_IOS_BUNDLE_ID);
+  assert.equal(resolved.android.package, env.DISPTCHR_ANDROID_PACKAGE);
+  for (const key of Object.keys(env).filter(key => key.startsWith("DISPTCHR_"))) {
+    delete process.env[key];
+    assert.throws(() => resolve({ config: base }), new RegExp(key));
+    process.env[key] = env[key];
+    assert.throws(() => validateNative(config, { ...env, [key]: "another" }), new RegExp(key));
+  }
+  process.env.DISPTCHR_ANDROID_PACKAGE = "ca..guard";
+  assert.throws(() => resolve({ config: base }), /DISPTCHR_ANDROID_PACKAGE/);
+  assert.throws(() => validateNative(config, { ...env, EAS_PROJECT_ID: randomUUID() }), /EAS_PROJECT_ID/);
 });

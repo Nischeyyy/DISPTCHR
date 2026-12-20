@@ -9,7 +9,6 @@
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.skyhawksecurity.disptchr.guard",
       "buildNumber": "1",
       "infoPlist": {
         "NSCameraUsageDescription": "Take a clock-in selfie or photograph a document for onboarding.",
@@ -55,7 +54,6 @@
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#000000"
       },
-      "package": "com.skyhawksecurity.disptchr.guard",
       "versionCode": 1,
       "permissions": [
         "CAMERA",
@@ -132,7 +130,6 @@
     ],
     "experiments": {
       "typedRoutes": true
-    },
-    "owner": "skyhawksecurity"
+    }
   }
 }

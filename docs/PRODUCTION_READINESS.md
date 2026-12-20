@@ -1,13 +1,15 @@
 # Production readiness report
 
-**Assessment date** 2026-12-19
+**Assessment date** 2026-12-20
 **Scope:** `Nischeyyy/DISPTCHR` workforce API, Manager Portal, guard application, and the integrated `Nischeyyy/disptchr-panel` directors' website.
 
 ## Release decision
 
-**Production remains on hold.** The code checks below cover disposable test systems. Live credentials, provider delivery, backup recovery, device signing and a deployed staging environment still need verification.
+**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50631964949) passed external HTTPS and anonymous access checks. The new client databases started empty. Provision the first director through the private operator flow. Do not copy earlier company data or preview accounts.
 
-Production must exclude preview accounts, synthetic records, default passwords and development authentication bypasses. The local workforce preview contains isolated test accounts. Ds Panel uses managed PostgreSQL. The managed connection was restored and the dashboard query matched the latest completed timesheet import in a read-only check. The source workbook is absent from the current Git tree.
+Use `APP_ENV=staging` for the web trial. It enforces hosted authentication, storage, scanning, database transactions and worker readiness. It suppresses external email, SMS and push delivery even if credentials are supplied. Test real providers in a separate, restricted environment using production settings and approved recipients. Never promote the trial by changing the mode with pending delivery jobs.
+
+An isolated Azure rehearsal restored synthetic databases and private objects, rejected changed bytes and revoked restored sessions. No independent client recovery point exists yet. Recheck the exact release after every deployment.
 
 ## Verified application gates
 
@@ -249,10 +251,10 @@ These items cannot truthfully be marked green from source code or a local machin
 1. **Credential rotation:** rotate every MongoDB password and signing/control secret ever pasted into a chat before using production.
 2. Provision managed MongoDB, PostgreSQL, Redis, private S3-compatible storage, ClamAV, backups, point-in-time recovery, monitoring, log retention and alert escalation. Back up the panel database before applying schema 26. Verify recovery in an isolated environment.
 3. **Delivery providers and dispatch line:** configure verified SendGrid, Twilio, Expo Push, and Sentry accounts, provide the real company `DISPATCH_PHONE`, and prove real email, SMS, push, call-link, and error delivery in staging.
-4. The managed panel database has an enrolled director. Confirm sign-in, MFA and account recovery on the hosted origin. No default director exists.
-5. **Business data** — Approve and import real manager, guard, site, rate, invoice and operational data. Keep preview records out of the import.
+4. Confirm first-director enrollment, sign-in, MFA and account recovery on the hosted origin. No default director exists.
+5. **Business data** — Start with empty databases for this client. Enter only approved accounts, agreements, rates and sites. Keep preview and prior companies’ records out.
 6. **Native ownership:** bind the Expo project, add company-owned Apple and Google signing credentials, validate on physical devices, complete privacy declarations, and submit through company store accounts.
-7. **Network edge:** configure production DNS, TLS, CDN/WAF, exact HTTPS origins, uptime probes, and the public API hostname.
+7. **Network edge:** verify production DNS, TLS, CDN/WAF, exact HTTPS origins, independent uptime probes and the public API hostname. The public trial uses separate HTTPS origins and keeps signed control endpoints private.
 8. **Operational validation:** run the automated API workflow against the deployed staging environment, plus concurrency/load tests, penetration testing, accessibility review, physical-device checks, notification delivery tests, and a documented disaster-restore exercise.
 9. **Licence verification** — Ds Panel parses the Ontario public registry page. Confirm permission and reliability before relying on automated results. Use authorized manual verification for missing fields or inconclusive results.
 10. **Git history privacy:** the Master Timesheet workbook and three historical upload artifacts are removed from the current tree, but remain in older Git commits. Purging them requires an approved history rewrite and force-push, followed by fresh clones for all collaborators.
@@ -263,7 +265,7 @@ These items cannot truthfully be marked green from source code or a local machin
 2. Rotate exposed credentials and create separate staging and production secrets in the deployment platform.
 3. Provision and verify the managed services, backups, alerting, DNS, TLS, and WAF.
 4. Deploy immutable images to staging and run the API E2E workflow against that deployment plus provider, load, security, accessibility, device, and restore tests.
-5. Provision the director, manager, and guard identities through the real controlled flows and import approved business data.
+5. Provision the director, manager, and guard identities through the real controlled flows and confirm that the new tenant starts without imported company data.
 6. Record sign-off, promote the same image digests to production, and retain the known-good rollback images.
 
 Production must remain closed until every external blocker above has named evidence and an accountable owner. Passing source-code tests alone is not a production launch approval.

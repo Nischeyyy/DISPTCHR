@@ -4,6 +4,7 @@ const { readFileSync } = require("node:fs");
 const assert = require("node:assert/strict");
 
 const config = JSON.parse(readFileSync(0, "utf8"));
+require("./native-config.cjs").validateIdentity(config, process.env);
 const { ios, android } = config._internal.modResults;
 const project = process.env.EAS_PROJECT_ID || process.env.EXPO_PUBLIC_EAS_PROJECT_ID;
 assert(project && config.extra?.eas?.projectId === project, "Expo project binding is missing or inconsistent.");

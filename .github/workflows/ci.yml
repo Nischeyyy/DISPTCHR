@@ -168,13 +168,17 @@ jobs:
           {
             "project_info":{"project_number":"123456","project_id":"guard-fixture"},
             "client":[{
-              "client_info":{"mobilesdk_app_id":"1:123456:android:abcd","android_client_info":{"package_name":"com.skyhawksecurity.disptchr.guard"}},
+              "client_info":{"mobilesdk_app_id":"1:123456:android:abcd","android_client_info":{"package_name":"invalid.disptchr.ci.android"}},
               "api_key":[{"current_key":"test-only"}]
             }]
           }
           JSON
           {
             echo "EXPO_NO_DOTENV=1"
+            echo "DISPTCHR_EXPO_OWNER=disptchr-ci"
+            echo "DISPTCHR_EXPO_SLUG=guard-ci"
+            echo "DISPTCHR_IOS_BUNDLE_ID=invalid.disptchr.ci.ios"
+            echo "DISPTCHR_ANDROID_PACKAGE=invalid.disptchr.ci.android"
             echo "EXPO_PUBLIC_BACKEND_URL=https://guard-$GITHUB_RUN_ID.example.invalid"
             echo "EAS_PROJECT_ID=00000000-0000-4000-8000-000000000001"
             echo "GOOGLE_SERVICES_JSON=$RUNNER_TEMP/guard-client.json"
