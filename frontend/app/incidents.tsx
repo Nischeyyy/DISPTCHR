@@ -42,6 +42,10 @@ function ReportChoices({ label, prefix, options, value, disabled, onChange }: {
             tabIndex: selected && !disabled ? 0 : -1,
             onKeyDown(event) {
               if (disabled) return;
+              if (event.nativeEvent.key === " ") {
+                event.preventDefault();
+                return; // This group only tabs to the selected option.
+              }
               const step = ["ArrowRight", "ArrowDown"].includes(event.nativeEvent.key) ? 1
                 : ["ArrowLeft", "ArrowUp"].includes(event.nativeEvent.key) ? -1 : 0;
               if (!step) return;
@@ -230,7 +234,18 @@ export default function Incidents() {
             </View>
 
             <Text style={styles.label}>Certification</Text>
-            <Pressable testID="incident-attestation" disabled={locked} onPress={() => setAttested((v) => !v)} style={[styles.sigPad, attested && styles.sigPadSigned]} accessibilityRole="checkbox" aria-checked={attested}>
+            <Pressable testID="incident-attestation" disabled={locked}
+              onPress={() => setAttested(v => !v)}
+              onKeyDown={Platform.OS === "web" ? event => {
+                // React Native Web only maps Space to a press for buttons.
+                const key = event.nativeEvent;
+                if (!locked && key.key === " ") {
+                  event.preventDefault();
+                  if (!("repeat" in key && key.repeat)) setAttested(v => !v);
+                }
+              } : undefined}
+              style={[styles.sigPad, attested && styles.sigPadSigned]}
+              accessibilityRole="checkbox" aria-checked={attested}>
               <Text style={[styles.sigText, attested && { color: theme.colors.text }]}>
                 {attested ? "✓ Certified as complete and accurate" : "I certify this report is complete and accurate to the best of my knowledge"}
               </Text>
