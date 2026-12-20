@@ -235,7 +235,9 @@ export default function Payroll() {
           <Text accessibilityRole="alert" style={s.error}>{error}</Text><Text style={s.bold}>Try again</Text>
         </Pressable>}
       </ScrollView>
-      <Modal visible={!!selected} onRequestClose={close} animationType="slide" presentationStyle="pageSheet">
+      {/* On web, the slide defers the dialog role and focus trap until the animation ends. */}
+      <Modal visible={!!selected} onRequestClose={close} animationType={Platform.OS === "web" ? "none" : "slide"}
+        accessibilityLabel="Pay details" presentationStyle="pageSheet">
         <SafeAreaView style={s.screen}>
           <View style={s.header}>
             <Text accessibilityRole="header" style={s.title}>{!stub ? "Pay details" : issued ? "Pay stub" : "Pay preview"}</Text>
