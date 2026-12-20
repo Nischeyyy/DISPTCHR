@@ -72,6 +72,8 @@ export default function Community() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState("all");
   const [draft, setDraft] = useState("");
+  const submittingPost = useRef(false);
+  const submittingReply = useRef(false);
   const [posting, setPosting] = useState(false);
   const [openComments, setOpenComments] = useState<string | null>(null);
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
@@ -147,7 +149,8 @@ export default function Community() {
 
   const submitPost = async () => {
     const body = draft.trim();
-    if (!body || posting || attaching) return;
+    if (!body || submittingPost.current || attaching) return;
+    submittingPost.current = true;
     setPosting(true);
     try {
       const attachments = pendingAttachment
@@ -164,6 +167,7 @@ export default function Community() {
     } catch (error) {
       Alert.alert("Post failed", errorMessage(error, "Unable to publish your post."));
     } finally {
+      submittingPost.current = false;
       setPosting(false);
     }
   };
@@ -246,7 +250,8 @@ export default function Community() {
 
   const submitComment = async (id: string) => {
     const body = commentDrafts[id]?.trim();
-    if (!body || sendingReply) return;
+    if (!body || submittingReply.current) return;
+    submittingReply.current = true;
     setSendingReply(id);
     try {
       const updated = await api(`/community/posts/${id}/comments`, { method: "POST", body: { body } });
@@ -255,6 +260,7 @@ export default function Community() {
     } catch (error) {
       Alert.alert("Comment failed", errorMessage(error, "Unable to publish your comment."));
     } finally {
+      submittingReply.current = false;
       setSendingReply(null);
     }
   };

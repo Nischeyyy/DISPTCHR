@@ -17,6 +17,7 @@ export default function Community() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const sequence = useRef(0);
+  const submitting = useRef(false);
 
   async function load(before) {
     const current = ++sequence.current;
@@ -41,16 +42,17 @@ export default function Community() {
   }, []);
 
   function show(value) {
-    if (saving) return;
+    if (submitting.current) return;
     setError('');
     setDialog(value);
   }
   async function submit(event) {
     event.preventDefault();
-    if (saving) return;
+    if (submitting.current) return;
     const fields = new FormData(event.currentTarget);
     const body = String(fields.get('body') || '').trim();
     if (!dialog.id && !body) return setError('Write an update before posting.');
+    submitting.current = true;
     setSaving(true);
     setError('');
     try {
@@ -61,6 +63,7 @@ export default function Community() {
     } catch (cause) {
       setError(cause.message);
     } finally {
+      submitting.current = false;
       setSaving(false);
     }
   }

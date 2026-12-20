@@ -8,25 +8,24 @@ interface Props {
 
 interface State {
   hasError: boolean;
-  error: Error | null;
 }
 
 export class ErrorBoundary extends Component<Props, State> {
   constructor(props: Props) {
     super(props);
-    this.state = { hasError: false, error: null };
+    this.state = { hasError: false };
   }
 
-  static getDerivedStateFromError(error: Error): State {
-    return { hasError: true, error };
+  static getDerivedStateFromError(): State {
+    return { hasError: true };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('[ErrorBoundary] Caught error:', error.message, info.componentStack);
+    if (__DEV__) console.error('[ErrorBoundary] Caught error:', error.message, info.componentStack);
   }
 
   reset = () => {
-    this.setState({ hasError: false, error: null });
+    this.setState({ hasError: false });
   };
 
   render() {
@@ -34,11 +33,11 @@ export class ErrorBoundary extends Component<Props, State> {
       if (this.props.fallback) return this.props.fallback;
       return (
         <View style={styles.container}>
-          <Text style={styles.title}>Something went wrong</Text>
-          <Text style={styles.message}>
-            {this.state.error?.message || 'An unexpected error occurred.'}
+          <Text accessibilityRole="header" style={styles.title}>Guard couldn’t load this screen</Text>
+          <Text accessibilityRole="alert" style={styles.message}>
+            Live updates are unavailable. Reconnect and check your latest records before repeating an action.
           </Text>
-          <Pressable style={styles.btn} onPress={this.reset}>
+          <Pressable accessibilityRole="button" style={styles.btn} onPress={this.reset}>
             <Text style={styles.btnText}>Try Again</Text>
           </Pressable>
         </View>
@@ -64,7 +63,7 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   message: {
-    color: '#888',
+    color: '#ccc',
     fontSize: 14,
     textAlign: 'center',
     marginBottom: 32,

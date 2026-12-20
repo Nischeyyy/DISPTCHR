@@ -1,6 +1,6 @@
 import { WorkspaceNames } from "@/components/ui/rotating-words";
 import { NAV_GROUPS, workspaceNames } from '../components/navigation.js';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client.js';
 import { firstAllowedManagerPath } from '../auth/permissions.js';
@@ -14,11 +14,14 @@ export default function Login({ company, monogram }) {
   const [password, setPassword] = useState('');
   const [mfaCode, setMfaCode] = useState('');
   const [error, setError] = useState('');
+  // Block a second submit even before React commits the disabled button.
+  const signingIn = useRef(false);
   const [loading, setLoading] = useState(false);
 
   async function handleSubmit(e) {
     e.preventDefault();
-    if (loading) return;
+    if (signingIn.current) return;
+    signingIn.current = true;
     setError('');
     setLoading(true);
     try {
@@ -31,6 +34,7 @@ export default function Login({ company, monogram }) {
     } catch (err) {
       setError(err.message || 'Invalid credentials');
     } finally {
+      signingIn.current = false;
       setMfaCode('');
       setLoading(false);
     }
