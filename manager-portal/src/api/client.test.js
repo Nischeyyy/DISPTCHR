@@ -72,3 +72,26 @@ test('timeouts never replay sign-in credentials or writes', async () => {
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(replace).not.toHaveBeenCalled();
 });
+
+test('employee searches stay in request bodies and incomplete results cannot look empty', async () => {
+  const search = { query: 'Roster.name', page: 2, size: 25 };
+  fetch.mockResolvedValueOnce(Response.json({ guards: [], total: 25, page: 2 }));
+  await api.guards(search);
+  expect(fetch).toHaveBeenCalledWith('/api/admin/guards/directory',
+    expect.objectContaining({ method: 'POST', body: JSON.stringify(search), cache: 'no-store' }));
+  fetch.mockResolvedValueOnce(Response.json({ guards: [], total: 25, page: 2 }));
+  await expect(api.compliance({ ...search, status: 'expiring' })).rejects.toThrow('roster');
+  expect(fetch.mock.calls[1][0]).toBe('/api/admin/compliance/directory');
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ ...search, status: 'expiring' });
+});
+
+test('scheduling joins multiple pages and never silently presents a partial list', async () => {
+  const options = { guards: [{ id: 'a' }], sites: [{ id: 'site' }], projects: [] };
+  fetch.mockImplementationOnce(async () => Response.json({ ...options, page: 1, has_more: true }))
+    .mockImplementationOnce(async () => Response.json({ ...options, page: 2, has_more: false, guards: [{ id: 'b' }] }));
+  expect(await api.schedulingOptions()).toEqual({ ...options, guards: [{ id: 'a' }, { id: 'b' }] });
+  expect(fetch.mock.calls[1][0]).toBe('/api/admin/scheduling/options?page=2');
+  fetch.mockImplementationOnce(async () => Response.json({ ...options, page: 1, has_more: true }))
+    .mockImplementationOnce(async () => Response.json({ page: 2, has_more: false }));
+  await expect(api.schedulingOptions()).rejects.toThrow('Incomplete scheduling');
+});

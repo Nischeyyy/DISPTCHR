@@ -1,7 +1,8 @@
 import FloatingLabelInput from "@/components/ui/floating-label-input";
-import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react';
+import { lazy, Suspense, useRef, useState } from 'react';
 import { api } from '../api/client.js';
-import { useAutoRefresh } from '../hooks/useAutoRefresh.js';
+import { useRosterPage } from '../hooks/useRosterPage.js';
+import RosterPages from '../components/RosterPages.jsx';
 import PageHeader from '../components/PageHeader.jsx';
 import Modal from '../components/Modal.jsx';
 import Badge from '../components/Badge.jsx';
@@ -68,9 +69,11 @@ function DocumentCard({ doc }) {
           <p className="text-sm font-medium text-gray-900">{label}</p>
           {Number.isFinite(uploaded.getTime()) && (
             <p className="text-xs text-gray-400 mt-0.5">
-              {format(uploaded, 'MMM d, yyyy')}
+              Uploaded {format(uploaded, 'MMM d, yyyy')}
             </p>
           )}
+          <p className="text-xs mt-1">{doc.days_until_expiry == null ? 'Expiry unknown' : `Expires ${doc.expiry.slice(0, 10)}`}</p>
+          <Badge status={doc.compliance_status} />
         </div>
         {url && (
           <a
@@ -89,9 +92,8 @@ function DocumentCard({ doc }) {
 }
 
 export default function Guards() {
-  const [guards, setGuards] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
+  const roster = useRosterPage(api.guards);
+  const { guards, loading, loadError, search, setSearch, total, load } = roster;
   const [modal, setModal] = useState(null); // null | 'create' | 'edit' | 'view'
   const [editing, setEditing] = useState(null);
   const viewRequest = useRef(0);
@@ -103,19 +105,6 @@ export default function Guards() {
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [loadError, setLoadError] = useState('');
-
-  async function load() {
-    try {
-      const data = await api.guards();
-      setGuards(data.guards || []);
-      setLoadError('');
-    } catch (reason) {
-      setLoadError(reason.message || 'Unable to load guards.');
-    } finally { setLoading(false); }
-  }
-  useEffect(() => { load(); }, []);
-  useAutoRefresh(load, 60_000); // guards change infrequently
 
   function openCreate() {
     setForm(EMPTY_FORM);
@@ -128,8 +117,8 @@ export default function Guards() {
     setForm({
       full_name: g.full_name || '', email: g.email || '', password: '',
       phone: g.phone || '', employee_number: g.employee_number || '',
-      licence_number: g.licence_number || '', licence_expiry: g.licence_expiry || '',
-      employment_status: g.employment_status || 'active',
+      licence_number: g.licence_number || '', licence_expiry: g.licence_expiry?.slice(0, 10) || '',
+      employment_status: g.employment_status || 'unknown',
       certifications: g.certifications || [],
     });
     setEditing(g);
@@ -178,40 +167,36 @@ export default function Guards() {
     }
   }
 
-  const filtered = guards.filter(g =>
-    `${g.full_name} ${g.email} ${g.employee_number}`.toLowerCase().includes(search.toLowerCase())
-  );
-
   return (
     <div>
       <PageHeader
         title="Guards"
-        subtitle={`${guards.length} employee${guards.length !== 1 ? 's' : ''}`}
+        subtitle={total == null ? 'Employee directory' : `${total} ${search ? 'matching ' : ''}employee${total !== 1 ? 's' : ''}`}
         action={<button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> Add Guard</button>}
       />
 
       {/* Search */}
-      <div className="relative mb-5 w-80">
+      <div className="relative mb-5 w-full max-w-sm">
         <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-        <input value={search} onChange={e => setSearch(e.target.value)} className="input pl-9 rounded-full bg-white shadow-sm" placeholder="Search by name, email, or employee #…" />
+        <input type="search" maxLength={120} aria-label="Search guards" value={search} onChange={e => setSearch(e.target.value)} className="input pl-9 rounded-full bg-white shadow-sm" placeholder="Name, email, employee # or licence #" />
       </div>
 
       {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
-        <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
+        <LoadFailure message={loadError} onRetry={load} />
       ) : (
-        !filtered.length ? <EmptyState icon={Users} title="No guards found" /> : (
+        !guards.length ? <EmptyState icon={Users} title="No guards found" /> : (
           <div className="card p-0 overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full">
                 <thead className="bg-gray-50 border-b border-gray-100">
                   <tr>
-                    {['Guard', 'Employee #', 'Role', 'Licence', 'Onboarding', 'Status', 'Joined', ''].map(h => (
+                    {['Guard', 'Employee #', 'Sign-in', 'Licence', 'Onboarding', 'Employment', 'Joined', ''].map(h => (
                       <th key={h} className="table-head">{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {filtered.map(g => (
+                  {guards.map(g => (
                     <tr key={g.id} className="hover:bg-gray-50/50 transition-colors">
                       <td className="table-cell">
                         <div className="flex items-center gap-3">
@@ -225,12 +210,12 @@ export default function Guards() {
                         </div>
                       </td>
                       <td className="table-cell font-mono text-xs text-gray-600">{g.employee_number || '—'}</td>
-                      <td className="table-cell"><Badge status={g.role} /></td>
+                      <td className="table-cell"><Badge status={g.access_status === 'disabled' ? 'disabled' : 'enabled'} /></td>
                       <td className="table-cell text-xs text-gray-600">
                         {g.licence_number ? (
                           <div>
                             <p className="font-medium text-gray-900">{g.licence_number}</p>
-                            {g.licence_expiry && <p className="text-gray-500">{g.licence_expiry}</p>}
+                            {g.licence_expiry && <p className="text-gray-500">{g.licence_expiry.slice(0, 10)}</p>}
                           </div>
                         ) : '—'}
                       </td>
@@ -240,14 +225,14 @@ export default function Guards() {
                           : <span className="inline-flex items-center gap-1 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-full px-2 py-0.5"><Clock size={11} /> Pending</span>
                         }
                       </td>
-                      <td className="table-cell"><Badge status={g.employment_status || 'active'} /></td>
+                      <td className="table-cell"><Badge status={g.employment_status || 'unknown'} /></td>
                       <td className="table-cell text-xs text-gray-500">{g.created_at ? format(new Date(g.created_at), 'MMM d, yyyy') : '—'}</td>
                       <td className="table-cell text-right">
                         <div className="flex items-center justify-end gap-1">
-                          <button onClick={() => openView(g)} className="text-gray-400 hover:text-gray-900 transition-colors p-1" title="View profile & documents">
+                          <button onClick={() => openView(g)} className="text-gray-400 hover:text-gray-900 transition-colors p-1" aria-label={`View profile for ${g.full_name}`} title="View profile & documents">
                             <Eye size={16} />
                           </button>
-                          <button onClick={() => openEdit(g)} className="text-gray-400 hover:text-gray-900 transition-colors p-1" title="Edit guard">
+                          <button onClick={() => openEdit(g)} className="text-gray-400 hover:text-gray-900 transition-colors p-1" aria-label={`Edit guard ${g.full_name}`} title="Edit guard">
                             <Edit2 size={16} />
                           </button>
                         </div>
@@ -257,6 +242,7 @@ export default function Guards() {
                 </tbody>
               </table>
             </div>
+            <RosterPages {...roster} />
           </div>
         )
       )}

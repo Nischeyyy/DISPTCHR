@@ -1535,3 +1535,101 @@ def test_community_moderation_pagination_and_concurrent_reactions(replica, monke
         await server.admin_delete_community_post(post_id, manager)
         assert await db.community_posts.count_documents({}) == 2
     exercise(replica, monkeypatch, scenario)
+
+
+def test_roster_beyond_first_page_and_credential_counts(replica, monkeypatch):
+    async def scenario(db):
+        now = datetime(2026, 12, 21, 3, 30, tzinfo=timezone.utc)
+        monkeypatch.setattr(server, "now_utc", lambda: now)
+        await db.users.insert_many([
+            {"id": f"guard-{n:04}", "email": f"guard-{n}@example.com", "role": "employee", "full_name": "Roster",
+             "employee_number": f"R.{n}", "licence_expiry": "2027-02-01", "phone": "private phone",
+             "manager_permissions": ["payroll.manage"], "hashed_password": "private", "hourly_rate": 22}
+            for n in range(503)
+        ])
+        await db.users.insert_many([
+            {"id": f"manager-{n}", "role": "admin", "email": f"manager-{n}@example.com",
+             "full_name": "Roster", "hashed_password": "private"} for n in range(501)
+        ])
+        managers = (await server.control_list_managers())["managers"]
+        assert len(managers) == 501 and all("hashed_password" not in item for item in managers)
+        uid = "guard-0502"
+        await db.users.update_one({"id": uid}, {"$set": {"licence_expiry": "2026-12-20", "licence_number": "ONT[52]"}})
+        await db.users.update_one({"id": "a"}, {"$set": {"licence_expiry": "invalid", "access_status": "disabled"}})
+        await db.users.update_one({"id": "b"}, {"$set": {"licence_expiry": "2026-12-19"}})
+        await db.sites.insert_many([{"id": f"location-{i}", "name": "City", "assignment_scope": "all"} for i in range(201)])
+        await db.sites.insert_one({"id": "other", "name": "Secret", "assignment_scope": "specific",
+                                   "manager_ids": ["different-manager"]})
+        page = await server.admin_guard_directory(server.GuardDirectoryRequest(query="Roster", page=6, size=100), ADMIN)
+        assert page["total"] == 503 and not page["has_more"]
+        assert [g["id"] for g in page["guards"]] == ["guard-0500", "guard-0501", uid]
+        assert not {"hashed_password", "hourly_rate", "manager_permissions"} & page["guards"][-1].keys()
+        assert (await server.admin_guard_directory(server.GuardDirectoryRequest(query=".*"), ADMIN))["total"] == 0
+        options = [await server.admin_scheduling_options(ADMIN, n) for n in (1, 2)]
+        assert options[0]["has_more"] and not options[1]["has_more"]
+        assert {u["id"] for u in options[1]["guards"]} == {"guard-0500", "guard-0501", uid, "b", "c"}
+        assert len(options[1]["sites"]) == 2 and all(s["id"] != "other" for p in options for s in p["sites"])
+        assert all("licence_number" not in u for p in options for u in p["guards"])
+        guard = await db.users.find_one({"id": uid})
+        assert (await server.my_compliance({"id": "c"}))["overall_status"] == "unknown"
+        assert (await server.my_compliance(guard))["overall_status"] == "expiring_soon"
+        await db.wallet_documents.insert_many([
+            {"id": str(i), "user_id": uid, "type": "cpr", "expiry": "2027-05-03", "status": "expired"}
+            for i in range(51)
+        ] + [{"id": "copy", "user_id": uid, "type": "security_licence", "number": "ONT[52]", "expiry": "2026-12-20"},
+             {"id": "old", "user_id": uid, "expiry": "2026-12-10", "status": "valid"},
+             {"id": "bad", "user_id": uid, "expiry": "2026-02-30"},
+             {"id": "other", "user_id": "c", "expiry": "2026-12-10"}])
+        wallet = await server.wallet(guard)
+        assert wallet["expired_count"] == wallet["expiring_soon_count"] == wallet["unknown_count"] == 1
+        assert wallet["overall_status"] == "expired" and wallet["account_licence"] is None
+        by_id = {doc["id"]: doc for doc in wallet["documents"]}
+        assert len(by_id) == 54 and by_id["old"]["status"] == "expired" and by_id["0"]["status"] == "valid"
+        assert by_id["copy"]["days_until_expiry"] == 0 and by_id["bad"]["days_until_expiry"] is None
+        compliance = await server.admin_compliance_directory(server.ComplianceRequest(size=2), ADMIN)
+        assert compliance["total"] == 506 and compliance["has_more"]
+        assert compliance["counts"] == {"expiring": 502, "expired": 1, "expiring_soon": 1, "valid": 0, "unknown": 2}
+        assert [g["id"] for g in compliance["guards"]] == ["b", uid]
+        filtered = await server.admin_compliance_directory(server.ComplianceRequest(query="ont[52]", status="expiring_soon"), ADMIN)
+        assert filtered["total"] == 1 and filtered["counts"]["expired"] == 0
+        record = filtered["guards"][0]
+        assert record["total_docs"] == 54 and record["expired_docs"] == record["expiring_soon_docs"] == 1
+        assert record["days_until_expiry"] == 0 and "phone" not in record and "hashed_password" not in record
+
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_access_grid_uses_one_transaction_for_permissions_revocations_and_audit(replica, monkeypatch):
+    async def scenario(db):
+        ids = sorted(str(uuid.uuid4()) for _ in range(2))
+        await db.users.insert_many([
+            {"id": uid, "full_name": "Manager", "role": "admin", "email": uid + "@example.com",
+             "access_revision": i, "access_status": "active", "manager_permissions": ["dashboard.view"]}
+            for i, uid in enumerate(ids)
+        ])
+        await db.manager_sessions.insert_one({"id": "session", "user_id": ids[0]})
+        actor = {"id": "director", "name": "Reviewer"}
+        changes = [{"manager_id": uid, "status": "active" if i else "disabled",
+                    "expected_revision": 0, "permissions": [] if not i else ["payroll.manage"]}
+                   for i, uid in enumerate(ids)]
+
+        for invalid, status in [([changes[0]] * 2, 422), ([{**changes[0], "permissions": ["unknown"]}], 422), (changes, 409)]:
+            with pytest.raises(HTTPException) as exc:
+                await server.control_access_grid(server.GridRequest(changes=invalid), actor)
+            assert exc.value.status_code == status
+            assert await db.manager_sessions.count_documents({"user_id": ids[0]}) == 1
+            assert await db.access_audit.count_documents({}) == 0
+            assert (await db.users.find_one({"id": ids[0]}))["access_status"] == "active"
+
+        changes[1]["expected_revision"] = 1
+        result = await server.control_access_grid(server.GridRequest(changes=changes), actor)
+        first, second = result["managers"]
+        assert (first["status"], first["permissions"], first["access_revision"]) == ("disabled", [], 1)
+        assert (second["status"], second["permissions"], second["access_revision"]) == ("active", ["payroll.manage"], 2)
+        assert await db.manager_sessions.count_documents({"user_id": ids[0]}) == 0
+        assert await db.access_audit.count_documents({"actor.id": "director", "action": "manager.access_updated"}) == 2
+        with pytest.raises(HTTPException) as exc:
+            await server.control_access_grid(server.GridRequest(changes=changes), actor)
+        assert exc.value.status_code == 409
+        assert await db.access_audit.count_documents({}) == 2
+    exercise(replica, monkeypatch, scenario)

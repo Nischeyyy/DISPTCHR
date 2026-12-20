@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, ActivityIndicator, Pressable } from "react-native";
+import React, { useCallback, useRef, useState } from "react";
+import { View, Text, StyleSheet, ScrollView, ActivityIndicator, AppState, Pressable } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { api } from "@/src/api/client";
-import { formatDate } from "@/src/utils/format";
+import { credentialDate } from "@/src/utils/credentials";
+import { LoadError } from "@/src/components/LoadError";
 import QRCode from "react-native-qrcode-svg";
 
 // ─── Light palette (matches Profile / Schedule) ─────────────────────────────
@@ -25,33 +26,49 @@ const C = {
 export default function Wallet() {
   const router = useRouter();
   const [data, setData] = useState<any>(null);
-  const [compliance, setCompliance] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
+  const retry = useRef<() => void>(() => {});
   const [error, setError] = useState(false);
 
-  const load = useCallback(async () => {
-    try {
-      const [walletData, complianceData] = await Promise.all([
-        api("/wallet"),
-        api("/compliance/status"),
-      ]);
-      setData(walletData);
-      setCompliance(complianceData);
-      setError(false);
-    } catch {
-      setError(true);
+  useFocusEffect(useCallback(() => {
+    let generation = 0;
+    let refresh: ReturnType<typeof setTimeout>;
+    let expire: ReturnType<typeof setTimeout>;
+    function invalidate() {
+      generation++;
+      clearTimeout(refresh);
+      clearTimeout(expire);
+      setData(null);
     }
-    setLoading(false);
-  }, []);
-  useFocusEffect(useCallback(() => { load(); }, [load]));
-  useEffect(() => {
-    if (!data?.qr_expires_in_seconds) return;
-    const refreshAfterMs = Math.max(30, Number(data.qr_expires_in_seconds) - 30) * 1000;
-    const timer = setTimeout(() => { void load(); }, refreshAfterMs);
-    return () => clearTimeout(timer);
-  }, [data?.qr_payload, data?.qr_expires_in_seconds, load]);
+    async function load() {
+      const current = ++generation;
+      const started = Date.now();
+      setError(false);
+      try {
+        const wallet = await api("/wallet");
+        if (current !== generation) return;
+        const remaining = Number(wallet?.qr_expires_in_seconds) * 1000 - (Date.now() - started);
+        if (!wallet?.employee || !wallet.qr_payload || !Array.isArray(wallet.documents) ||
+            !Number.isFinite(remaining) || remaining < 30000) throw new Error("Badge unavailable");
+        clearTimeout(expire);
+        setData(wallet);
+        refresh = setTimeout(load, remaining - 30000);
+        expire = setTimeout(() => setData(null), remaining);
+      } catch {
+        if (current !== generation) return;
+        invalidate();
+        setError(true);
+      }
+    }
+    retry.current = load;
+    void load();
+    const subscription = AppState.addEventListener("change", state => {
+      invalidate();
+      if (state === "active") void load();
+    });
+    return () => { subscription.remove(); retry.current = () => {}; invalidate(); };
+  }, []));
 
-  if (loading) {
+  if (!data && !error) {
     return (
       <SafeAreaView style={styles.safe} edges={["top"]}>
         <Header router={router} />
@@ -64,21 +81,22 @@ export default function Wallet() {
     return (
       <SafeAreaView style={styles.safe} edges={["top"]}>
         <Header router={router} />
-        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 20 }}>
-          <Text style={{ color: C.textSecondary, fontSize: 15, textAlign: "center" }}>
-            Couldn’t load your wallet. Pull to refresh.
-          </Text>
-        </View>
+        <LoadError message="Couldn’t load your wallet. Check your connection and try again."
+          onRetry={() => retry.current()} />
       </SafeAreaView>
     );
   }
 
   const emp = data.employee;
-  const docs: any[] = compliance?.documents ?? data.documents ?? [];
-  const overallStatus: string = compliance?.overall_status ?? "compliant";
-  const expiredCount: number = compliance?.expired_count ?? 0;
-  const expiringSoonCount: number = compliance?.expiring_soon_count ?? 0;
-  const hasAlert = overallStatus !== "compliant";
+  const docs = data.account_licence ? [data.account_licence, ...data.documents] : data.documents;
+  const overallStatus = data.overall_status ?? "unknown";
+  const alerts = [
+    [data.expired_count, "expired"],
+    [data.expiring_soon_count, "due within 30 days"],
+    [data.expiring_count, "due in 31–60 days"],
+    [data.unknown_count, "with unknown expiry"],
+  ].filter(([count]) => count > 0).map(([count, label]) => `${count} ${label}`);
+  const hasAlert = docs.length > 0 && overallStatus !== "compliant";
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
@@ -107,12 +125,10 @@ export default function Wallet() {
                   { color: overallStatus === "expired" ? C.danger : C.warning },
                 ]}
               >
-                {overallStatus === "expired" ? "Credential Expired" : "Credential Expiring Soon"}
+                {overallStatus === "expired" ? "Expired credentials" : "Check your credentials"}
               </Text>
               <Text style={styles.bannerSub}>
-                {expiredCount > 0 && `${expiredCount} expired. `}
-                {expiringSoonCount > 0 && `${expiringSoonCount} expiring within 30 days. `}
-                Contact HR to renew.
+                {alerts.length ? alerts.join(" · ") : "Expiry information unavailable"}. Contact HR for updates.
               </Text>
             </View>
           </View>
@@ -144,20 +160,20 @@ export default function Wallet() {
         <Text style={styles.groupLabel}>Credentials</Text>
         <View style={styles.docList}>
           {docs.map((doc: any, i: number) => {
-            const cs: string = doc.compliance_status ?? doc.status ?? "valid";
+            const cs: string = doc.compliance_status ?? "unknown";
             const daysLeft: number | null = doc.days_until_expiry ?? null;
             const dotColor =
               cs === "expired" ? C.danger
               : cs === "expiring_soon" ? C.warning
               : cs === "expiring" ? C.warning
-              : C.verified;
+              : cs === "valid" ? C.verified : C.textSecondary;
             const expiryColor =
               cs === "expired" ? C.danger
               : cs === "expiring_soon" ? C.warning
               : C.textSecondary;
             return (
               <View
-                key={doc.id}
+                key={doc.id ?? "account-licence"}
                 testID={`doc-${doc.type}`}
                 style={[styles.docRow, i < docs.length - 1 && styles.docRowBorder]}
               >
@@ -168,10 +184,10 @@ export default function Wallet() {
                 </View>
                 <View style={{ alignItems: "flex-end" }}>
                   <Text style={[styles.docExpiry, { color: expiryColor }]}>
-                    {cs === "expired" ? "EXPIRED" : `Exp. ${formatDate(doc.expiry)}`}
+                    {cs === "unknown" ? "Expiry unknown" : `${cs === "expired" ? "Expired" : "Exp."} ${credentialDate(doc.expiry)}`}
                   </Text>
                   {daysLeft !== null && daysLeft >= 0 && daysLeft <= 60 && (
-                    <Text style={[styles.daysLeft, { color: expiryColor }]}>{daysLeft}d left</Text>
+                    <Text style={[styles.daysLeft, { color: expiryColor }]}>{daysLeft === 0 ? "Expires today" : `${daysLeft}d left`}</Text>
                   )}
                 </View>
               </View>
@@ -191,7 +207,7 @@ export default function Wallet() {
 function Header({ router }: { router: ReturnType<typeof useRouter> }) {
   return (
     <View style={styles.header}>
-      <Pressable testID="back-btn" onPress={() => router.back()} hitSlop={12} style={{ paddingRight: 12 }}>
+      <Pressable accessibilityLabel="Back" accessibilityRole="button" testID="back-btn" onPress={() => router.back()} hitSlop={12} style={{ paddingRight: 12 }}>
         <Ionicons name="chevron-back" size={26} color={C.text} />
       </Pressable>
       <Text style={styles.title}>Wallet</Text>

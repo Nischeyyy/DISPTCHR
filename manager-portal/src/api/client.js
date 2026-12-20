@@ -5,7 +5,7 @@ export class AccessDenied extends Error {}
 function unavailable(path, method) {
   if (path === '/auth/logout') return new Error('Sign-out could not be confirmed. Check your connection and try again.');
   if (path === '/auth/manager-login') return new Error('Sign-in could not be confirmed. Check your connection and try again with a fresh code.');
-  if (method === 'GET') return new Error('The service is temporarily unavailable. Try again shortly.');
+  if (method === 'GET' || path.endsWith('/directory')) return new Error('The service is temporarily unavailable. Try again shortly.');
   return new Error('We couldn’t confirm this change. Check the latest records before trying again.');
 }
 
@@ -13,7 +13,7 @@ async function request(method, path, body, formData) {
   const headers = {};
   if (body && !formData) headers['Content-Type'] = 'application/json';
   const auth = path.startsWith('/auth/');
-  const urgent = path.startsWith('/sos/') || (method === 'GET' && path === '/ops/live-locations');
+  const urgent = path.endsWith('/directory') || path.startsWith('/admin/scheduling/options') || path.startsWith('/sos/') || (method === 'GET' && path === '/ops/live-locations');
   const options = {
     method, headers, credentials: 'include',
     ...(auth || urgent ? { cache: 'no-store', signal: AbortSignal.timeout(auth && method !== 'GET' ? 20000 : 10000) } : {}),
@@ -52,6 +52,29 @@ async function request(method, path, body, formData) {
   return data;
 }
 
+async function roster(path, options) {
+  const page = await request('POST', path, options);
+  if (!Array.isArray(page?.guards) || !Number.isInteger(page.total) || page.total < 0 ||
+      page.page !== options.page || (path.includes('compliance') && !page.counts)) {
+    throw new Error('The roster could not be verified. Try again.');
+  }
+  return page;
+}
+
+async function schedulingOptions() {
+  const options = { guards: new Map(), sites: new Map(), projects: new Map() };
+  for (let page = 1; ; page++) {
+    const data = await request('GET', '/admin/scheduling/options' + (page === 1 ? '' : '?page=' + page));
+    if (!data || (page > 1 || data.has_more) && data.page !== page) throw new Error('Unable to load scheduling options.');
+    for (const [key, list] of Object.entries(options)) {
+      if (!Array.isArray(data[key])) throw new Error('Incomplete scheduling options. Try again.');
+      for (const item of data[key]) list.set(item.id, item);
+    }
+    if (!data.has_more) break;
+  }
+  return Object.fromEntries(Object.entries(options).map(([key, list]) => [key, [...list.values()]]));
+}
+
 export const api = {
   get: (path) => request('GET', path),
   post: (path, body) => request('POST', path, body),
@@ -72,7 +95,7 @@ export const api = {
   dashboard: () => request('GET', '/admin/dashboard?time_zone=' + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')),
 
   // Guards
-  guards: () => request('GET', '/admin/guards'),
+  guards: ({ query, page, size }) => roster('/admin/guards/directory', { query, page, size }),
   guard: (id) => request('GET', `/admin/guards/${id}`),
   createGuard: (body) => request('POST', '/admin/guards', body),
   updateGuard: (id, body) => request('PUT', `/admin/guards/${id}`, body),
@@ -85,7 +108,7 @@ export const api = {
   deleteSite: (id) => request('DELETE', `/admin/sites/${id}`),
 
   // Shifts
-  schedulingOptions: () => request('GET', '/admin/scheduling/options'),
+  schedulingOptions,
   shifts: (params = '') => request('GET', `/admin/shifts${params}`),
   createShift: (body) => request('POST', '/admin/shifts', body),
   updateShift: (id, body) => request('PUT', `/admin/shifts/${id}`, body),
@@ -140,7 +163,7 @@ export const api = {
   deleteAnnouncement: (id) => request('DELETE', `/admin/announcements/${id}`),
 
   // Compliance
-  compliance: () => request('GET', '/admin/compliance'),
+  compliance: options => roster('/admin/compliance/directory', options),
 
   // Live locations
   liveLocations: () => request('GET', '/ops/live-locations'),

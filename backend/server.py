@@ -43,7 +43,7 @@ from payroll_records import (
 )
 from guard_schedule import add_guard_locations, announcement_audience, available_listing, local_period, parse_datetime_utc, valid_shift_rate
 from dotenv import load_dotenv
-from pydantic import BaseModel, EmailStr, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, EmailStr, Field, StringConstraints
 import notification_reviews
 from pymongo import ReturnDocument
 from pymongo.errors import BulkWriteError, DuplicateKeyError, PyMongoError, ServerSelectionTimeoutError  # noqa: F401
@@ -883,11 +883,24 @@ class PayrollCalculateIn(BaseModel):
     time_zone: str = Field(min_length=1, max_length=100)
 
 
+def _validate_expiry(value: str) -> str:
+    try:
+        if date.fromisoformat(value).isoformat() == value:
+            return value
+    except ValueError:
+        pass
+    raise ValueError("Enter a valid expiry date in YYYY-MM-DD format")
+
+
+ExpiryDate = Annotated[str, AfterValidator(_validate_expiry)]
+OptionalExpiry = ExpiryDate | Literal[""] | None
+
+
 class WalletDocIn(BaseModel):
     type: str = Field(max_length=50)
     name: str = Field(max_length=200)
     number: str = Field(max_length=100)
-    expiry: str = Field(max_length=50)
+    expiry: ExpiryDate
 
 
 class CommunityPostIn(BaseModel):
@@ -1991,10 +2004,7 @@ async def dashboard(request: Request, user=Depends(get_current_user), time_zone:
     ))
 
     # Licence expiry
-    licence_days_remaining = None
-    if user.get("licence_expiry"):
-        expiry = parse_datetime_utc(user["licence_expiry"])
-        licence_days_remaining = (expiry - now).days
+    licence_days_remaining = _expiry_days(user.get("licence_expiry"), _credential_today(now))
 
     emergency_contacts = []
     if DISPATCH_PHONE:
@@ -2506,14 +2516,14 @@ async def guard_time_adjustments(entry_id: str, user=Depends(get_current_user), 
 # ============================================================
 @api.get("/wallet")
 async def wallet(user=Depends(get_current_user)):
-    docs = await db.wallet_documents.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    summary = await _credential_summary(user)
     qr_payload = jwt.encode({
         "sub": user["id"], "employee_number": user.get("employee_number"),
         "typ": "employee_badge", "aud": "disptchr-manager",
         "iat": now_utc(), "exp": now_utc() + timedelta(minutes=5),
     }, JWT_SECRET, algorithm=JWT_ALGORITHM)
     return {
-        "documents": docs,
+        **summary,
         "employee": {
             "id": user["id"],
             "full_name": user["full_name"],
@@ -3097,7 +3107,7 @@ class ControlEmployeeCreateIn(BaseModel):
     phone: Optional[str] = Field(default=None, max_length=40)
     employee_number: Optional[str] = Field(default=None, max_length=40)
     licence_number: Optional[str] = Field(default=None, max_length=80)
-    licence_expiry: Optional[str] = Field(default=None, max_length=10)
+    licence_expiry: OptionalExpiry = None
     employment_status: str = Field(default="Employee", min_length=2, max_length=80)
     status: Literal["active", "disabled"] = "active"
 
@@ -3200,6 +3210,10 @@ async def create_account(account, actor, source):
 
 
 async def change_account(uid, role, revision, fields, action, actor, source):
+    return await schedules.run(_account_write(uid, role, revision, fields, action, actor, source))
+
+
+def _account_write(uid, role, revision, fields, action, actor, source):
     """Condition the write on the revision shown to the editor, including legacy accounts."""
     manager = role == "admin"
     kind = "manager" if manager else "employee"
@@ -3254,14 +3268,53 @@ async def change_account(uid, role, revision, fields, action, actor, source):
         await db.access_audit.insert_one(audit, session=session)
         return updated
 
+    return commit
+
+
+class GridAccountChange(AccessChange):
+    manager_id: uuid.UUID
+    permissions: List[str] = Field(max_length=50)
+    status: Literal["active", "disabled"]
+
+
+class GridRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    changes: List[GridAccountChange] = Field(min_length=1, max_length=50)
+
+
+@api.post("/control/managers/access-grid")
+async def control_access_grid(body: GridRequest, actor=Depends(require_control_panel)):
+    # Reject invalid requests before starting any account or session updates.
+    if len({row.manager_id for row in body.changes}) != len(body.changes):
+        raise HTTPException(422, "Each manager must appear once per review.")
+    writes = []
+    for row in sorted(body.changes, key=lambda item: item.manager_id):
+        permissions = normalize_manager_permissions(row.permissions)
+        if len(permissions) != len(row.permissions):
+            raise HTTPException(422, "The tool list changed. Reload before reviewing access.")
+        writes.append(_account_write(
+            str(row.manager_id), "admin", row.expected_revision,
+            {"manager_permissions": permissions, "access_status": row.status},
+            "manager.access_updated", actor, "disptchr-panel",
+        ))
+
+    async def commit(session):
+        # The local standalone MongoDB fallback cannot roll back a batch.
+        if session is None and len(writes) > 1:
+            raise HTTPException(409, "This installation supports saving one manager at a time.")
+        return {"managers": [manager_access_view(await write(session)) for write in writes]}
+
     return await schedules.run(commit)
 
 
 @api.get("/control/managers")
 async def control_list_managers(_control_actor=Depends(require_control_panel)):
+    # The access editor and site assignment picker require the complete catalogue.
     managers = await db.users.find(
-        {"role": "admin"}, SENSITIVE_USER_PROJECTION
-    ).sort("full_name", 1).to_list(500)
+        {"role": "admin"},
+        {"_id": 0, "id": 1, "email": 1, "full_name": 1, "phone": 1, "access_status": 1,
+         "manager_permissions": 1, "mfa_enabled": 1, "created_at": 1, "access_updated_at": 1, "access_revision": 1},
+    ).sort([("full_name", 1), ("id", 1)]).to_list(None)
     return {
         "managers": [manager_access_view(manager) for manager in managers],
         "permission_catalog": MANAGER_PERMISSION_CATALOG,
@@ -3313,17 +3366,21 @@ class GuardDirectoryRequest(BaseModel):
     size: int = Field(default=50, ge=1, le=100, strict=True)
 
 
-@api.post("/control/employees/directory")
-async def control_employee_directory(body: GuardDirectoryRequest, _control_actor=Depends(require_control_panel)):
-    # Keep searches in the signed body and out of URLs. Never return manager accounts.
+def _employee_search(query: str) -> dict:
+    # Keep employee identifiers in the request body and out of access logs.
     criteria = {"role": "employee"}
-    query = body.query.strip()
+    query = query.strip()
     if query:
         criteria["$or"] = [
             {field: {"$regex": re.escape(query), "$options": "i"}}
             for field in ("full_name", "employee_number", "email", "licence_number")
         ]
-    cursor = db.users.find(criteria, SENSITIVE_USER_PROJECTION).sort([("full_name", 1), ("id", 1)])
+    return criteria
+
+
+@api.post("/control/employees/directory")
+async def control_employee_directory(body: GuardDirectoryRequest, _control_actor=Depends(require_control_panel)):
+    cursor = db.users.find(_employee_search(body.query), SENSITIVE_USER_PROJECTION).sort([("full_name", 1), ("id", 1)])
     rows = await cursor.skip((body.page - 1) * body.size).to_list(body.size + 1)
     return {
         "employees": [employee_access_view(row) for row in rows[:body.size]],
@@ -3345,11 +3402,6 @@ async def control_create_employee(body: ControlEmployeeCreateIn, control_actor=D
     email = body.email.lower()
     if await db.users.find_one({"email": email}):
         raise HTTPException(400, "Email already registered")
-    if body.licence_expiry:
-        try:
-            date.fromisoformat(body.licence_expiry)
-        except ValueError:
-            raise HTTPException(422, "Licence expiry must use YYYY-MM-DD")
     employee = {
         "id": str(uuid.uuid4()),
         "email": email,
@@ -3663,7 +3715,7 @@ class AdminCreateGuardIn(BaseModel):
     phone: Optional[str] = None
     employee_number: Optional[str] = None
     licence_number: Optional[str] = None
-    licence_expiry: Optional[str] = None
+    licence_expiry: OptionalExpiry = None
     certifications: List[str] = []
     employment_status: str = "Active - Full Time"
 
@@ -3674,7 +3726,7 @@ class AdminUpdateGuardIn(AccessChange):
     phone: Optional[str] = None
     employee_number: Optional[str] = None
     licence_number: Optional[str] = None
-    licence_expiry: Optional[str] = None
+    licence_expiry: OptionalExpiry = None
     certifications: Optional[List[str]] = None
     employment_status: Optional[str] = None
     # Onboarding completion is derived exclusively from guard submissions.
@@ -3900,12 +3952,31 @@ async def admin_dashboard(admin=Depends(require_admin), time_zone: str = "UTC"):
 # ADMIN ROUTES — Guards
 # ============================================================
 
+DIRECTORY_ORDER = [("full_name", 1), ("id", 1)]
+COMPLIANCE_FIELDS = {"_id": 0, "id": 1, "full_name": 1, "email": 1, "employee_number": 1,
+                     "licence_number": 1, "licence_expiry": 1, "certifications": 1}
+ROSTER_FIELDS = {**COMPLIANCE_FIELDS, "role": 1, "phone": 1, "employment_status": 1,
+                "onboarding_complete": 1, "created_at": 1, "access_revision": 1, "access_status": 1}
+
+
+async def _guard_page(query: str, page: int, size: int):
+    criteria = _employee_search(query)
+    cursor = db.users.find(criteria, ROSTER_FIELDS).sort(DIRECTORY_ORDER)
+    total, guards = await asyncio.gather(
+        db.users.count_documents(criteria), cursor.skip((page - 1) * size).limit(size).to_list(size)
+    )
+    return {"guards": guards, "page": page, "size": size, "total": total, "has_more": page * size < total}
+
+
 @api.get("/admin/guards")
-async def admin_list_guards(admin=Depends(require_admin)):
-    guards = await db.users.find(
-        {"role": "employee"}, SENSITIVE_USER_PROJECTION
-    ).sort("full_name", 1).to_list(500)
-    return {"guards": guards}
+async def admin_list_guards(admin=Depends(require_admin), page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+                            size: Annotated[int, Query(ge=1, le=500)] = 500):
+    return await _guard_page("", page, size)
+
+
+@api.post("/admin/guards/directory")
+async def admin_guard_directory(body: GuardDirectoryRequest, admin=Depends(require_admin)):
+    return await _guard_page(body.query, body.page, body.size)
 
 
 @api.post("/admin/guards", status_code=201)
@@ -3951,7 +4022,7 @@ async def admin_get_guard(guard_id: str, admin=Depends(require_admin)):
                 {**NO_DUTY_PINGS, "_id": 0, "selfie_in": 0, "selfie_out": 0, "selfie_in_media": 0, "selfie_out_media": 0},
             ).sort("clock_in", -1).to_list(10)
     equipment = await db.equipment.find({"user_id": guard_id}, {"_id": 0}).to_list(20)
-    documents = await db.wallet_documents.find({"user_id": guard_id}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    documents = await _wallet_documents(guard_id, _credential_today())
     onboarding = await db.onboarding.find_one({"user_id": guard_id}, {"_id": 0})
     if onboarding or guard.get("emergency_contact"):
         onboarding = {**onboarding_progress(guard, onboarding)["status"],
@@ -4021,24 +4092,27 @@ async def admin_download_assignment_attachment(attachment_id: str, admin=Depends
 # ============================================================
 
 @api.get("/admin/scheduling/options")
-async def admin_scheduling_options(admin=Depends(require_admin)):
+async def admin_scheduling_options(admin=Depends(require_admin), page: Annotated[int, Query(ge=1, le=1_000_000)] = 1):
     """Supply limited scheduling choices without granting broad record access."""
-    guards = await db.users.find(
+    guards = db.users.find(
         {"role": "employee", "access_status": {"$ne": "disabled"}},
         {"_id": 0, "id": 1, "full_name": 1, "email": 1, "employee_number": 1},
-    ).sort("full_name", 1).to_list(500)
-    site_ids = await assigned_site_ids(admin)
-    project_ids = await assigned_project_ids(admin)
-    sites = await db.sites.find(
-        {"id": {"$in": site_ids}, "active": {"$ne": False}},
+    ).sort(DIRECTORY_ORDER)
+    sites = db.sites.find(
+        {**manager_assignment_filter(admin["id"]), "active": {"$ne": False}},
         {"_id": 0, "id": 1, "name": 1, "address": 1, "latitude": 1, "longitude": 1},
-    ).sort("name", 1).to_list(200)
-    projects = await db.projects.find(
-        {"id": {"$in": project_ids}, "active": {"$ne": False}},
+    ).sort([("name", 1), ("id", 1)])
+    projects = db.projects.find(
+        {**manager_assignment_filter(admin["id"]), "active": {"$ne": False}, "status": {"$nin": ["completed", "cancelled"]}},
         {"_id": 0, "id": 1, "site_id": 1, "name": 1, "code": 1, "assignment_type": 1,
          "start_date": 1, "end_date": 1, "address": 1, "city": 1, "status": 1, "latitude": 1, "longitude": 1},
-    ).sort("name", 1).to_list(1000)
-    return {"guards": guards, "sites": sites, "projects": projects}
+    ).sort([("name", 1), ("id", 1)])
+    # Retain the existing first page sizes for older clients.
+    sources = [("guards", guards, 500), ("sites", sites, 200), ("projects", projects, 1000)]
+    batches = await asyncio.gather(*(cursor.skip((page - 1) * size).limit(size + 1).to_list(size + 1)
+                                     for _, cursor, size in sources))
+    result = {key: rows[:size] for (key, _, size), rows in zip(sources, batches)}
+    return {**result, "page": page, "has_more": any(len(rows) > size for (_, _, size), rows in zip(sources, batches))}
 
 @api.get("/admin/shifts")
 async def admin_list_shifts(
@@ -5786,63 +5860,129 @@ async def payroll_stub(period_id: str, user=Depends(get_current_user)):
 # COMPLIANCE / CREDENTIAL MANAGEMENT
 # ============================================================
 
-def _compliance_status(expiry_iso: str) -> str:
+# The printed expiry day is inclusive. An Ontario licence must have the
+# same status on the server and on phones outside the issuing time zone.
+CREDENTIAL_ZONE = ZoneInfo("America/Toronto")
+LICENCE_STATES = ("expired", "expiring_soon", "expiring", "unknown", "valid")
+
+
+def _credential_today(now: datetime | None = None) -> date:
+    return (now or now_utc()).astimezone(CREDENTIAL_ZONE).date()
+
+
+def _expiry_days(value: str | None, today: date) -> int | None:
+    if not isinstance(value, str):
+        return None
     try:
-        expiry_dt = parse_datetime_utc(expiry_iso)
-        days_left = (expiry_dt - now_utc()).days
-        if days_left < 0:
-            return "expired"
-        if days_left <= 30:
-            return "expiring_soon"
-        if days_left <= 60:
-            return "expiring"
-        return "valid"
-    except Exception:
+        # Preserve the date component of legacy ISO timestamps.
+        day = date.fromisoformat(value[:10])
+        if day.isoformat() != value[:10]:
+            return None
+        if len(value) > 10:
+            if value[10] not in ("T", " "):
+                return None
+            datetime.fromisoformat(value)
+        return (day - today).days
+    except ValueError:
+        return None
+
+
+def _expiry_status(days: int | None) -> str:
+    if days is None:
         return "unknown"
+    if days < 0:
+        return "expired"
+    if days <= 30:
+        return "expiring_soon"
+    if days <= 60:
+        return "expiring"
+    return "valid"
+
+
+def _compliance_status(expiry_iso: str) -> str:
+    return _expiry_status(_expiry_days(expiry_iso, _credential_today()))
+
+
+async def _wallet_documents(user_id: str, today: date):
+    docs = []
+    cursor = db.wallet_documents.find({"user_id": user_id}, {"_id": 0}).sort([("created_at", -1), ("id", 1)])
+    async for doc in cursor:
+        days = _expiry_days(doc.get("expiry"), today)
+        status = _expiry_status(days)
+        docs.append({**doc, "status": status, "compliance_status": status, "days_until_expiry": days})
+    return docs
+
+
+async def _credential_summary(user: dict):
+    today = _credential_today()
+    docs = await _wallet_documents(user["id"], today)
+    number, expiry = user.get("licence_number"), user.get("licence_expiry")
+    days = _expiry_days(expiry, today)
+    licence = None
+    if number or expiry:
+        licence = {"type": "security_licence", "name": "Security licence on file", "number": number,
+                   "expiry": expiry, "compliance_status": _expiry_status(days), "days_until_expiry": days}
+    statuses = [doc["compliance_status"] for doc in docs]
+    # The account licence and an uploaded copy may describe the same credential.
+    if licence and not any(d.get("type") == "security_licence" and d.get("number") == number
+                           and d["days_until_expiry"] == days for d in docs):
+        statuses.append(licence["compliance_status"])
+    else:
+        licence = None
+    overall = next((state for state in LICENCE_STATES if state in statuses), "unknown")
+    return {"overall_status": "compliant" if overall == "valid" else overall,
+            "documents": docs, "account_licence": licence,
+            **{state + "_count": statuses.count(state) for state in LICENCE_STATES}}
 
 
 @api.get("/compliance/status")
 async def my_compliance(user=Depends(get_current_user)):
-    docs = await db.wallet_documents.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    for doc in docs:
-        if doc.get("expiry"):
-            doc["compliance_status"] = _compliance_status(doc["expiry"])
-            try:
-                doc["days_until_expiry"] = (parse_datetime_utc(doc["expiry"]) - now_utc()).days
-            except Exception:
-                doc["days_until_expiry"] = None
-    expired = [d for d in docs if d.get("compliance_status") == "expired"]
-    expiring_soon = [d for d in docs if d.get("compliance_status") == "expiring_soon"]
-    expiring = [d for d in docs if d.get("compliance_status") == "expiring"]
-    overall = "expired" if expired else ("expiring_soon" if expiring_soon else ("expiring" if expiring else "compliant"))
-    return {"overall_status": overall, "documents": docs, "expired_count": len(expired), "expiring_soon_count": len(expiring_soon)}
+    return await _credential_summary(user)
+
+
+class ComplianceRequest(GuardDirectoryRequest):
+    status: Literal["all", "expired", "expiring_soon", "expiring", "valid", "unknown"] = "all"
+
+
+async def _compliance_page(query: str, status: str, page: int, size: int):
+    today = _credential_today()
+    # Count all matching licences before filtering by status. Keep only IDs
+    # for sorting, then fetch details for the requested page.
+    groups = {key: [] for key in LICENCE_STATES}
+    cursor = db.users.find(_employee_search(query), {"_id": 0, "id": 1, "licence_expiry": 1}).sort(DIRECTORY_ORDER)
+    async for guard in cursor:
+        days = _expiry_days(guard.get("licence_expiry"), today)
+        groups[_expiry_status(days)].append(guard["id"])
+    counts = {key: len(rows) for key, rows in groups.items()}
+    rows = groups[status] if status != "all" else [item for group in groups.values() for item in group]
+    ids = rows[(page - 1) * size:page * size]
+    records = {}
+    if ids:
+        async for guard in db.users.find({"role": "employee", "id": {"$in": ids}}, COMPLIANCE_FIELDS):
+            days = _expiry_days(guard.get("licence_expiry"), today)
+            records[guard["id"]] = {**guard, "user_id": guard["id"], "licence_status": _expiry_status(days),
+                                   "days_until_expiry": days, "expired_docs": 0, "expiring_soon_docs": 0,
+                                   "total_docs": 0}
+        async for doc in db.wallet_documents.find({"user_id": {"$in": ids}}, {"_id": 0, "user_id": 1, "expiry": 1}):
+            record = records.get(doc["user_id"])
+            if record:
+                record["total_docs"] += 1
+                doc_status = _expiry_status(_expiry_days(doc.get("expiry"), today))
+                if doc_status in ("expired", "expiring_soon"):
+                    record[doc_status + "_docs"] += 1
+    return {"guards": [records[uid] for uid in ids if uid in records], "counts": counts,
+            "page": page, "size": size, "total": len(rows), "has_more": page * size < len(rows)}
 
 
 @api.get("/admin/compliance")
-async def admin_compliance(admin=Depends(require_admin)):
-    guards = await db.users.find({"role": "employee"}, SENSITIVE_USER_PROJECTION).to_list(200)
-    results = []
-    for g in guards:
-        docs = await db.wallet_documents.find({"user_id": g["id"]}, {"_id": 0}).to_list(50)
-        expired = sum(1 for d in docs if d.get("expiry") and _compliance_status(d["expiry"]) == "expired")
-        expiring_soon = sum(1 for d in docs if d.get("expiry") and _compliance_status(d["expiry"]) == "expiring_soon")
-        lic_status = _compliance_status(g["licence_expiry"]) if g.get("licence_expiry") else "unknown"
-        results.append({
-            "id": g["id"],
-            "user_id": g["id"],
-            "full_name": g["full_name"],
-            "email": g.get("email"),
-            "employee_number": g.get("employee_number"),
-            "licence_number": g.get("licence_number"),
-            "licence_expiry": g.get("licence_expiry"),
-            "certifications": g.get("certifications") or [],
-            "licence_status": lic_status,
-            "expired_docs": expired,
-            "expiring_soon_docs": expiring_soon,
-            "total_docs": len(docs),
-        })
-    results.sort(key=lambda x: (x["licence_status"] not in ("expired",), x["licence_status"] not in ("expiring_soon",)))
-    return {"guards": results}
+async def admin_compliance(admin=Depends(require_admin), page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+                           size: Annotated[int, Query(ge=1, le=200)] = 200):
+    return await _compliance_page("", "all", page, size)
+
+
+@api.post("/admin/compliance/directory")
+async def admin_compliance_directory(body: ComplianceRequest, admin=Depends(require_admin)):
+    return await _compliance_page(body.query, body.status, body.page, body.size)
 
 
 @api.post("/wallet/documents", status_code=201)

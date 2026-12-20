@@ -5,7 +5,9 @@
 
 ## Release decision
 
-**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50647598991) passed external HTTPS and anonymous access checks. The new client databases started empty. The first director has enrolled through the private operator flow. Do not copy earlier company data or preview accounts.
+**Production remains on hold.** The Azure trial is online. On December 20 the [paired release](https://github.com/Nischeyyy/disptchr-panel/actions/runs/50651125117) passed external HTTPS and anonymous access checks. The new client databases started empty. The first director has enrolled through the private operator flow. Do not copy earlier company data or preview accounts.
+
+The director permission grid posts a signed batch of at most 50 reviewed accounts. In hosted environments all changes, disabled sessions and audit records commit together. A missing account, stale revision or invalid tool rejects the review. Standalone development databases accept one manager per save. The manager roster and licence searches require separate permissions. Expiry includes the full printed calendar day in Toronto. The date check does not establish registry status.
 
 Deploy the workforce API, Manager Portal and pinned panel together. Account edits and credential resets require `expected_revision` from the displayed record. Existing accounts start at revision zero. On a conflict, load the latest record and review the differences before resubmitting. Hosted writes commit the account, session cleanup and audit event in one MongoDB transaction. The standalone local development database does not support transaction rollback.
 

@@ -3,6 +3,7 @@ import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator } from
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
+import { credentialDate, isActiveEmployment } from "@/src/utils/credentials";
 import { StatusPill } from "@/src/ui";
 import { api } from "@/src/api/client";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
@@ -18,11 +19,6 @@ const C = {
   textTertiary: "#AEAEB2",
   accent: "#0A84FF",
 };
-
-function fmt(iso?: string) {
-  if (!iso) return "—";
-  return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-}
 
 export default function Employment() {
   const router = useRouter();
@@ -52,19 +48,19 @@ export default function Employment() {
     );
   }
 
-  if (loadError && !data) {
+  if (loadError) {
     return <SafeAreaView style={styles.safe}><LoadError message={loadError} onRetry={load} /></SafeAreaView>;
   }
 
   const u = data?.user || {};
-  const status = u.employment_status || "Active";
-  const isActive = status.toLowerCase().includes("active");
+  const status = u.employment_status || "Unavailable";
+  const isActive = isActiveEmployment(status);
 
   const ROWS = [
     { label: "Employee Number", value: u.employee_number || "—" },
     { label: "Role", value: u.role ? u.role.replace(/^\w/, (c: string) => c.toUpperCase()) : "—" },
     { label: "Licence Number", value: u.licence_number || "—" },
-    { label: "Licence Expiry", value: fmt(u.licence_expiry) },
+    { label: "Licence Expiry", value: credentialDate(u.licence_expiry) },
   ];
 
   return (

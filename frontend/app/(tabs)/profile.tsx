@@ -1,11 +1,12 @@
 import React, { useCallback, useState } from "react";
 import {
   View, Text, StyleSheet, ScrollView, Pressable,
-  ActivityIndicator, Linking, Animated,
+  ActivityIndicator, Animated,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
+import { isActiveEmployment, profileCredentials } from "@/src/utils/credentials";
 import { Avatar } from "@/src/ui";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/auth/AuthContext";
@@ -83,7 +84,7 @@ export default function Profile() {
     </SafeAreaView>
   );
 
-  if (loadError && !data) return (
+  if (loadError) return (
     <SafeAreaView style={s.safe}>
       <LoadError message={loadError} onRetry={load} />
     </SafeAreaView>
@@ -91,11 +92,11 @@ export default function Profile() {
 
   const u = data?.user || user;
   const eq = data?.equipment || [];
-  const certs = u?.certifications || [];
+  const certs = profileCredentials(u);
+  const active = isActiveEmployment(u?.employment_status);
 
   const handleAction = (item: typeof ACTIONS[0]) => {
-    if (item.route) router.push(item.route as any);
-    else if ((item as any).phone) Linking.openURL(`tel:${(item as any).phone}`);
+    router.push(item.route as any);
   };
 
   return (
@@ -104,10 +105,10 @@ export default function Profile() {
       <View style={s.navbar}>
         <Text style={s.navTitle}>Profile</Text>
         <View style={s.navIcons}>
-          <Pressable hitSlop={10} style={s.navIconBtn} onPress={() => router.push("/(tabs)/notifications")}>
+          <Pressable accessibilityLabel="Notifications" accessibilityRole="button" hitSlop={10} style={s.navIconBtn} onPress={() => router.push("/(tabs)/notifications")}>
             <Ionicons name="notifications-outline" size={22} color={C.text} />
           </Pressable>
-          <Pressable hitSlop={10} style={s.navIconBtn} onPress={() => router.push("/settings")}>
+          <Pressable accessibilityLabel="Settings" accessibilityRole="button" hitSlop={10} style={s.navIconBtn} onPress={() => router.push("/settings")}>
             <Ionicons name="settings-outline" size={22} color={C.text} />
           </Pressable>
         </View>
@@ -121,22 +122,16 @@ export default function Profile() {
         <View style={s.hero}>
           <View style={s.avatarContainer}>
             <Avatar name={u?.full_name} size={88} testID="profile-avatar" />
-            <View style={s.cameraBtn}>
-              <Ionicons name="camera" size={13} color={C.textSecondary} />
-            </View>
           </View>
           <Text style={s.heroName}>{u?.full_name}</Text>
-          <Text style={s.heroSub}>
-            @{(u?.full_name || "").toLowerCase().replace(/\s+/g, "")} · {u?.employment_status || "Full-Time"}
-          </Text>
           <View style={s.heroBadges}>
-            <View style={s.activeBadge}>
-              <View style={s.greenDot} />
-              <Text style={s.activeBadgeText}>{u?.employment_status || "Active"}</Text>
+            <View style={active ? s.activeBadge : s.idBadge}>
+              {active && <View style={s.greenDot} />}
+              <Text style={active ? s.activeBadgeText : s.idBadgeText}>{u?.employment_status || "Status unavailable"}</Text>
             </View>
-            <View style={s.idBadge}>
-              <Text style={s.idBadgeText}>{u?.employee_number || "—"}</Text>
-            </View>
+            {!!u?.employee_number && <View style={s.idBadge}>
+              <Text style={s.idBadgeText}>{u.employee_number}</Text>
+            </View>}
           </View>
         </View>
 
@@ -148,27 +143,19 @@ export default function Profile() {
         </View>
 
         {/* Credentials */}
-        <SectionLabel label="Credentials" actionLabel="View all" />
+        <SectionLabel label="Credentials" onWallet={() => router.push("/wallet")} />
         <View style={s.card}>
-          <CredRow
-            icon="shield-checkmark-outline"
-            title="Ontario Security Guard Licence"
-            number={u?.licence_number || "—"}
-            expiry={u?.licence_expiry ? fmt(u.licence_expiry) : "—"}
-          />
-          {certs.map((c: any, i: number) => (
+          {certs.map((c, i) => (
             <CredRow
               key={i}
-              icon="document-outline"
-              title={typeof c === "string" ? c : (c.name || c)}
-              number={typeof c === "object" ? (c.number || "") : ""}
-              expiry={typeof c === "object" && c.expiry ? fmt(c.expiry) : ""}
+              icon={c.licence ? "shield-checkmark-outline" : "document-outline"}
+              title={c.title}
+              number={c.number}
+              expiry={c.expiry}
               last={i === certs.length - 1}
             />
           ))}
-          {certs.length === 0 && (
-            <CredRow icon="document-outline" title="First Aid & CPR" number="FA-2024-88112" expiry="Feb 6, 2026" />
-          )}
+          {!certs.length && <Text style={[s.credTitle, { padding: 18 }]}>No credentials listed on your profile.</Text>}
         </View>
 
         {/* Contact */}
@@ -190,7 +177,7 @@ export default function Profile() {
         {/* Equipment */}
         {eq.length > 0 && (
           <>
-            <SectionLabel label="Equipment" actionLabel="View all" />
+            <SectionLabel label="Equipment" />
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
               <View style={{ flexDirection: "row", gap: 10, paddingHorizontal: 20 }}>
                 {eq.map((e: any) => (
@@ -224,15 +211,13 @@ export default function Profile() {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-function fmt(iso: string) {
-  return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-}
-
-function SectionLabel({ label, actionLabel }: { label: string; actionLabel?: string }) {
+function SectionLabel({ label, onWallet }: { label: string; onWallet?: () => void }) {
   return (
     <View style={s.sectionRow}>
       <Text style={s.sectionLabel}>{label}</Text>
-      {actionLabel && <Text style={s.sectionAction}>{actionLabel}</Text>}
+      {onWallet && <Pressable accessibilityRole="button" onPress={onWallet} hitSlop={10}>
+        <Text style={s.sectionAction}>Open wallet</Text>
+      </Pressable>}
     </View>
   );
 }
@@ -249,7 +234,6 @@ function CredRow({ icon, title, number, expiry, last }: { icon: any; title: stri
         {expiry ? <Text style={s.credExpLabel}>Expires</Text> : null}
         {expiry ? <Text style={s.credExpiry}>{expiry}</Text> : null}
       </View>
-      <Ionicons name="chevron-forward" size={14} color={C.textTertiary} style={{ marginLeft: 6 }} />
     </View>
   );
 }
@@ -289,9 +273,7 @@ const s = StyleSheet.create({
   // Hero
   hero:            { alignItems: "center", paddingBottom: 24, paddingTop: 8 },
   avatarContainer: { position: "relative", marginBottom: 14 },
-  cameraBtn:       { position: "absolute", bottom: 0, right: 0, width: 28, height: 28, borderRadius: 14, backgroundColor: C.card, borderWidth: 1.5, borderColor: C.bg, alignItems: "center", justifyContent: "center", shadowColor: "#000", shadowOpacity: 0.08, shadowRadius: 4, shadowOffset: { width: 0, height: 1 } },
   heroName:        { color: C.text, fontSize: 24, fontWeight: "700", letterSpacing: -0.3 },
-  heroSub:         { color: C.textSecondary, fontSize: 13.5, marginTop: 4 },
   heroBadges:      { flexDirection: "row", gap: 8, marginTop: 12 },
   activeBadge:     { flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: "rgba(47,174,89,0.12)", paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20 },
   greenDot:        { width: 7, height: 7, borderRadius: 3.5, backgroundColor: C.green },

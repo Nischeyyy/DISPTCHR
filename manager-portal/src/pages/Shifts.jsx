@@ -21,6 +21,7 @@ export default function Shifts() {
   const [duration, setDuration] = useState(null);
   const [shifts, setShifts] = useState([]);
   const [guards, setGuards] = useState([]);
+  const [guardQuery, setGuardQuery] = useState('');
   const [sites, setSites] = useState([]);
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -48,10 +49,12 @@ export default function Shifts() {
   useAutoRefresh(load, 30_000); // catch guard-claimed open shifts
 
   function openCreate(id, kind) {
+    setGuardQuery('');
     setForm({ ...EMPTY, ...shiftLocation(id, kind, sites, projects) });
     setEditing(null); setError(''); setModal(true);
   }
   function openEdit(s) {
+    setGuardQuery('');
     setForm({ user_id: s.user_id || '', site_id: s.site_id || '', project_id: s.project_id || '', start: shiftInputTime(s.start), end: shiftInputTime(s.end), pay_rate: s.pay_rate ?? '', role: s.role || 'Security Guard', status: s.status || 'scheduled', notes: s.notes || '' });
     setEditing(s); setError(''); setModal(true);
   }
@@ -71,7 +74,13 @@ export default function Shifts() {
     try { await api.deleteShift(s.id, s.instructions_revision ?? 0); await load(); } catch (err) { alert(err.message); await load(); }
   }
 
-  const guardMap = Object.fromEntries(guards.map(g => [g.id, g]));
+  const guardMap = Object.fromEntries([
+    ...shifts.filter(s => s.user).map(s => [s.user_id, s.user]),
+    ...guards.map(g => [g.id, g]),
+  ]);
+  const term = guardQuery.trim().toLowerCase();
+  const choices = !term ? guards : guards.filter(g => g.id === form.user_id ||
+    [g.full_name, g.employee_number, g.email].some(field => field?.toLowerCase().includes(term)));
   const siteMap  = Object.fromEntries(sites.map(s => [s.id, s]));
   const projectMap = Object.fromEntries(projects.map(p => [p.id, p]));
   const f = (k) => (e) => setForm(p => ({ ...p, [k]: e.target.value }));
@@ -178,10 +187,13 @@ export default function Shifts() {
             </div> : error && <p role="alert" className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</p>}
             <div className="grid grid-cols-2 gap-4">
               <div className="col-span-2">
-                <label className="label">Guard</label>
-                <select className="input" value={form.user_id} onChange={f('user_id')} required>
-                  <option value="">— Select guard —</option>
-                  {guards.map(g => <option key={g.id} value={g.id}>{g.full_name}</option>)}
+                <label htmlFor="shift-guard" className="label">Guard</label>
+                {guards.length > 25 && <input type="search" className="input mb-2" aria-label="Filter guard choices"
+                  placeholder="Search by name, email or employee number" value={guardQuery}
+                  onChange={event => setGuardQuery(event.target.value)} />}
+                <select id="shift-guard" className="input" value={form.user_id} onChange={f('user_id')} required>
+                  <option value="">{choices.length ? '— Select guard —' : 'No matching guards'}</option>
+                  {choices.map(g => <option key={g.id} value={g.id}>{g.full_name} · {g.employee_number || g.email}</option>)}
                 </select>
               </div>
               <AssignmentFields form={form} setForm={setForm} sites={sites} projects={projects} />

@@ -1,4 +1,7 @@
 const COLORS = {
+  enabled:      'text-green-700',
+  disabled:     'text-gray-600',
+  expiring:     'text-amber-700',
   active:       'text-green-600',
   inactive:     'text-gray-500',
   submitted:    'text-yellow-700',

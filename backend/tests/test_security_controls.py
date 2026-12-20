@@ -402,3 +402,43 @@ def test_community_shared_routes_enforce_disabled_manager_access():
         with pytest.raises(HTTPException) as denied:
             asyncio.run(method(*args, user))
         assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize(("offset", "expected"), [
+    (-1, "expired"), (0, "expiring_soon"), (30, "expiring_soon"),
+    (31, "expiring"), (60, "expiring"), (61, "valid"),
+])
+def test_ontario_expiry_is_inclusive_and_uses_local_calendar(monkeypatch, offset, expected):
+    # UTC is already the next day. The clocks also change that weekend in Toronto.
+    now = datetime(2026, 3, 9, 3, 59, tzinfo=timezone.utc)
+    monkeypatch.setattr(server, "now_utc", lambda: now)
+    today = datetime(2026, 3, 8).date()
+    printed = (today + timedelta(days=offset)).isoformat()
+    assert server._credential_today() == today
+    assert server._expiry_days(printed, today) == offset
+    assert server._compliance_status(printed + "T00:00:00Z") == expected
+    assert server._compliance_status(printed) == expected
+    assert server._credential_today(now + timedelta(minutes=1)) == today + timedelta(days=1)
+
+
+@pytest.mark.parametrize("invalid", ["2026-02-29", "20261210", "2026-01-01Tbad", "unknown"])
+def test_credential_inputs_reject_invalid_calendar_dates(invalid):
+    assert server._compliance_status(invalid) == "unknown"
+    with pytest.raises(ValueError):
+        server.WalletDocIn(type="cpr", name="CPR", number="A", expiry=invalid)
+    with pytest.raises(ValueError):
+        server.AdminUpdateGuardIn(expected_revision=0, licence_expiry=invalid)
+    assert server.AdminUpdateGuardIn(expected_revision=0, licence_expiry="").licence_expiry == ""
+
+
+@pytest.mark.parametrize(("path", "permission"), [
+    ("/api/admin/guards/directory", "guards.manage"),
+    ("/api/admin/compliance/directory", "compliance.view"),
+])
+def test_roster_search_requires_its_own_permission(path, permission):
+    manager = {"role": "admin", "manager_permissions": ["scheduling.manage"]}
+    with pytest.raises(HTTPException) as denied:
+        asyncio.run(server.require_admin(request(path), manager))
+    assert denied.value.status_code == 403
+    manager["manager_permissions"] = [permission]
+    assert asyncio.run(server.require_admin(request(path), manager)) == manager
