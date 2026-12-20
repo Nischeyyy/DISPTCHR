@@ -170,6 +170,7 @@ if SENTRY_DSN:
 HTTP_REQUESTS = Counter("disptchr_http_requests_total", "HTTP requests", ["method", "route", "status"])
 HTTP_LATENCY = Histogram("disptchr_http_request_duration_seconds", "HTTP request duration", ["method", "route"])
 NOTIFICATION_DEAD_JOBS = Gauge("disptchr_notification_dead_jobs", "Notification jobs awaiting operator review")
+NOTIFICATION_HELD_JOBS = Gauge("disptchr_notification_held_jobs", "Restored notification jobs awaiting review")
 NOTIFICATION_DUE = Gauge("disptchr_notification_due_jobs", "Jobs ready to send or waiting on an expired lease")
 SOS_UNACKNOWLEDGED = Gauge("disptchr_sos_unacknowledged", "Alerts awaiting acknowledgement")
 SOS_OLDEST = Gauge("disptchr_sos_oldest_seconds", "Age of the oldest unacknowledged alert")
@@ -1045,7 +1046,7 @@ api = APIRouter(prefix="/api")
 
 async def collect_delivery_metrics():
     now = now_utc()
-    dead, due, worker, active, oldest = await asyncio.gather(
+    dead, due, worker, active, oldest, held = await asyncio.gather(
         db.notification_jobs.count_documents({"status": "dead"}),
         db.notification_jobs.count_documents({"$or": [
             {"status": "queued", "available_at": {"$lte": iso(now)}},
@@ -1055,14 +1056,16 @@ async def collect_delivery_metrics():
                                   {"_id": 0, "heartbeat_at": 1}, sort=[("heartbeat_at", -1)]),
         db.sos_alerts.count_documents({"status": "active"}),
         db.sos_alerts.find_one({"status": "active"}, {"_id": 0, "created_at": 1}, sort=[("created_at", 1)]),
+        db.notification_jobs.count_documents({"status": "recovery_hold"}),
     )
     age = heartbeat_age(worker, now)
     NOTIFICATION_WORKER_AGE_SECONDS.set(age if age is not None else float("inf"))
     NOTIFICATION_DEAD_JOBS.set(dead)
+    NOTIFICATION_HELD_JOBS.set(held)
     NOTIFICATION_DUE.set(due)
     SOS_UNACKNOWLEDGED.set(active)
     SOS_OLDEST.set(max(0.0, (now - parse_datetime_utc(oldest["created_at"])).total_seconds()) if oldest else 0)
-    return dead, age
+    return dead, age, held
 
 
 @app.get("/internal/metrics", include_in_schema=False)
@@ -1100,8 +1103,11 @@ async def health():
         elif IS_PRODUCTION:
             raise RuntimeError("Shared Redis is not configured")
 
-        dead_jobs, worker_age = await collect_delivery_metrics()
+        dead_jobs, worker_age, held_jobs = await collect_delivery_metrics()
         dependencies["notification_dead_jobs"] = dead_jobs
+        dependencies["notification_held_jobs"] = held_jobs
+        if IS_PRODUCTION and held_jobs:
+            raise RuntimeError("Restored notifications require review")
 
         if worker_age is not None:
             dependencies["notification_worker_age_seconds"] = round(worker_age, 1)

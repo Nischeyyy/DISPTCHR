@@ -185,7 +185,7 @@ def test_delivery_metrics_exclude_future_retries_and_acknowledged_alerts(monkeyp
             {"status": "active", "created_at": (now - timedelta(minutes=2)).isoformat()},
             {"status": "acknowledged", "created_at": (now - timedelta(days=1)).isoformat()},
         ])
-        assert await server.collect_delivery_metrics() == (1, None)
+        assert await server.collect_delivery_metrics() == (1, None, 0)
         assert server.NOTIFICATION_DUE._value.get() == 2
         assert server.SOS_UNACKNOWLEDGED._value.get() == 1
         assert 120 <= server.SOS_OLDEST._value.get() < 300

@@ -10,8 +10,9 @@ import pytest
 from test_schedule_mongo import exercise, replica  # noqa: F401
 
 import job_worker
+import jobs
 import server
-from verify_recovery import invalidate_access
+from verify_recovery import VerificationFailure, apply_review, held_jobs, invalidate_access, review_row
 
 pytestmark = pytest.mark.skipif(os.getenv("DISPTCHR_SCHEDULE_TESTS") != "1", reason="Requires mongod")
 
@@ -67,12 +68,80 @@ def test_restored_access_is_invalidated_without_disabling_accounts(replica, monk
             await db.worker_health.insert_one({"worker": "notifications"})
             counts = await asyncio.to_thread(invalidate_access, db.delegate)
             assert counts == {"manager_sessions": 1, "refresh_tokens": 1, "password_resets": 1,
-                              "push_devices": 1, "worker_health": 1}
+                              "push_devices": 1, "worker_health": 1, "notifications_held": 0}
             assert (await api.get("me", headers=headers)).status_code == 401
             assert (await api.post("refresh", json={"refresh_token": auth["refresh_token"]})).status_code == 401
             reset = await api.post("reset-password", json={"token": code, "new_password": "rejected-test-password"})
             assert reset.status_code == 400
             assert (await api.post("login", json=login)).status_code == 200
+
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_restored_jobs_require_exact_review_before_resume(replica, monkeypatch):
+    async def scenario(db):
+        now = datetime.now(timezone.utc)
+        shift = {"id": "later", "start": (now + timedelta(days=51)).isoformat(), "user_id": "a", "status": "scheduled"}
+        await db.shifts.insert_one(shift)
+        await jobs.schedule_reminder(db, shift, None)
+        email = jobs.job_document("email", {"to": "hidden@example.com", "html": "private content"})
+        push = jobs.job_document("push", {})
+        push.update(status="processing", phase="receipts", lease_id="old", leased_until=now.isoformat(),
+                    tickets=[{"ticket": "hidden-ticket"}], attempts=2)
+        reset = jobs.job_document("password_reset", {"user_id": "a"})
+        done = jobs.job_document("sms", {})
+        done["status"] = "completed"
+        await db.notification_jobs.insert_many([email, push, reset, done])
+        result = await asyncio.to_thread(invalidate_access, db.delegate)
+        assert result["notifications_held"] == 4
+        assert await job_worker.claim_job(db) is None
+        assert await server.collect_delivery_metrics() == (0, None, 4)
+        assert server.NOTIFICATION_HELD_JOBS._value.get() == 4
+        monkeypatch.setattr(server, "IS_PRODUCTION", True)
+        monkeypatch.setattr(server, "redis_client", AsyncMock())
+        monkeypatch.setattr(server.storage, "healthcheck", AsyncMock())
+        monkeypatch.setattr(server.malware_scanner, "healthcheck", AsyncMock())
+        await job_worker.heartbeat(db)
+        async with client(22) as api:
+            assert (await api.get("http://test/api/health")).status_code == 503
+        assert await db.notification_jobs.find_one({"id": done["id"]}) == done
+        with pytest.raises(job_worker.LostLease):
+            await job_worker.checkpoint(db, push, {"$set": {"status": "completed"}})
+
+        def review():
+            return [{**review_row(j), "decision": "resume" if j["kind"] == "push" else "discard"}
+                    for j in held_jobs(db.delegate)]
+
+        first = await asyncio.to_thread(review)
+        for private in ("hidden@example.com", "private content", "hidden-ticket"):
+            assert private not in str(first)
+        await asyncio.to_thread(invalidate_access, db.delegate)
+        rows = await asyncio.to_thread(review)
+        await db.notification_jobs.update_one({"id": email["id"]}, {"$set": {"payload.html": "edited"}})
+        with pytest.raises(VerificationFailure):
+            await asyncio.to_thread(apply_review, db.delegate, rows)
+        rows = await asyncio.to_thread(review)
+        invalid_reset = [{**r, "decision": "resume"} if r["kind"] == "password_reset" else r for r in rows]
+        for invalid in (first, rows[1:], rows + rows[:1], invalid_reset, [{**rows[0], "decision": None}, *rows[1:]]):
+            with pytest.raises(VerificationFailure):
+                await asyncio.to_thread(apply_review, db.delegate, invalid)
+            assert await db.notification_jobs.count_documents({"status": "recovery_hold"}) == 4
+        assert await asyncio.to_thread(apply_review, db.delegate, rows) == {"resume": 1, "discard": 3}
+        with pytest.raises(VerificationFailure):
+            await asyncio.to_thread(apply_review, db.delegate, rows)
+        assert (await server.collect_delivery_metrics())[2] == 0
+        await job_worker.heartbeat(db)
+        async with client(22) as api:
+            status = await api.get("http://test/api/health")
+            assert status.status_code == 200 and status.json()["dependencies"]["notification_held_jobs"] == 0
+        assert not await db.notification_jobs.find_one({"status": "discarded", "payload": {"$exists": True}})
+        reminder = await db.notification_jobs.find_one({"kind": "shift_reminder"})
+        assert reminder["purge_at"].replace(tzinfo=timezone.utc) > now + timedelta(days=51)
+        await jobs.backfill_reminders(db)
+        resumed = await job_worker.claim_job(db)
+        assert resumed["id"] == push["id"] and resumed["lease_id"] != "old"
+        assert resumed["phase"] == "receipts" and resumed["tickets"] == push["tickets"] and resumed["attempts"] == 2
+        assert await job_worker.claim_job(db) is None
 
     exercise(replica, monkeypatch, scenario)
 
