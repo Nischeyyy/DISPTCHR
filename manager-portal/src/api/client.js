@@ -1,26 +1,48 @@
 const BASE = '/api';
 
+export class AccessDenied extends Error {}
+
+function unavailable(path, method) {
+  if (path === '/auth/logout') return new Error('Sign-out could not be confirmed. Check your connection and try again.');
+  if (path === '/auth/manager-login') return new Error('Sign-in could not be confirmed. Check your connection and try again with a fresh code.');
+  if (method === 'GET') return new Error('The service is temporarily unavailable. Try again shortly.');
+  return new Error('We couldn’t confirm this change. Check the latest records before trying again.');
+}
+
 async function request(method, path, body, formData) {
   const headers = {};
   if (body && !formData) headers['Content-Type'] = 'application/json';
-
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers,
-    credentials: 'include',
-    ...(path.startsWith('/sos/') || (method === 'GET' && path === '/ops/live-locations')
-      ? { cache: 'no-store', signal: AbortSignal.timeout(10000) } : {}),
+  const auth = path.startsWith('/auth/');
+  const urgent = path.startsWith('/sos/') || (method === 'GET' && path === '/ops/live-locations');
+  const options = {
+    method, headers, credentials: 'include',
+    ...(auth || urgent ? { cache: 'no-store', signal: AbortSignal.timeout(auth && method !== 'GET' ? 20000 : 10000) } : {}),
     body: formData ? formData : body ? JSON.stringify(body) : undefined,
-  });
+  };
+  let res;
+  try {
+    res = await fetch(`${BASE}${path}`, options);
+  } catch {
+    throw unavailable(path, method);
+  }
 
   if (res.status === 401 && path !== '/auth/login' && path !== '/auth/manager-login') {
     window.location.replace('/manager/');
-    throw new Error('Your session has expired. Sign in again.');
+    throw new AccessDenied('Your session has expired. Sign in again.');
   }
 
-  if (res.status === 204) return null;
+  if (res.status === 403 && path === '/auth/me') throw new AccessDenied('Manager account required.');
+  if (res.status === 204 && !['/auth/me', '/auth/manager-login'].includes(path)) return null;
+  if (res.status >= 500) throw unavailable(path, method);
 
-  const data = await res.json();
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    // An edge proxy can return HTML or an empty body during an outage.
+    throw unavailable(path, method);
+  }
+  if (data == null && (auth || !res.ok)) throw unavailable(path, method);
   if (!res.ok) {
     const detail = Array.isArray(data.detail)
       ? data.detail.map(item => [item.loc?.slice(1).join('.'), item.msg].filter(Boolean).join(' — ')).join(', ')
@@ -42,7 +64,7 @@ export const api = {
   logout: () => request('POST', '/auth/logout'),
   me: async () => {
     const user = await request('GET', '/auth/me');
-    if (!user?.id || user.role !== 'admin') throw new Error('Manager account required.');
+    if (typeof user?.id !== 'string' || !user.id.trim() || user.role !== 'admin') throw new AccessDenied('Manager account required.');
     return user;
   },
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { api } from './client.js';
+import { AccessDenied, api } from './client.js';
 
 const replace = vi.fn();
 beforeEach(() => {
@@ -35,7 +35,40 @@ test('only a validated manager profile can mount the protected layout', async ()
 
 test('an unsuccessful logout is surfaced to the user', async () => {
   fetch.mockRejectedValueOnce(new Error('Offline'));
-  await expect(api.logout()).rejects.toThrow('Offline');
+  await expect(api.logout()).rejects.toThrow('Sign-out could not be confirmed');
   fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
   await expect(api.logout()).resolves.toBeNull();
+});
+
+test.each([
+  [502, '<html>Gateway error</html>'],
+  [503, '{"detail":"database address"}'],
+  [200, '<html>Unexpected maintenance response</html>'],
+  [200, 'null'],
+  [204, null],
+])('an unavailable session response (%s) stays on the current page for retry', async (status, body) => {
+  fetch.mockResolvedValueOnce(new Response(body, { status }));
+  await expect(api.me()).rejects.toThrow('temporarily unavailable');
+  expect(replace).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledWith('/api/auth/me', expect.objectContaining({
+    cache: 'no-store', credentials: 'include', signal: expect.any(AbortSignal),
+  }));
+});
+
+test('a refused session is different from an unavailable service', async () => {
+  fetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
+  await expect(api.me()).rejects.toBeInstanceOf(AccessDenied);
+  fetch.mockResolvedValueOnce(Response.json({ role: 'admin', id: ' ' }));
+  await expect(api.me()).rejects.toBeInstanceOf(AccessDenied);
+});
+
+test('timeouts never replay sign-in credentials or writes', async () => {
+  fetch.mockRejectedValueOnce(new DOMException('Timeout', 'TimeoutError'));
+  await expect(api.login('test@example.invalid', 'unused', 'unused')).rejects.toThrow('fresh code');
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  fetch.mockResolvedValueOnce(new Response('upstream details', { status: 502 }));
+  await expect(api.post('/admin/shifts', {})).rejects.toThrow('Check the latest records');
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(replace).not.toHaveBeenCalled();
 });

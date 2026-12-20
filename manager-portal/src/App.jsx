@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { WorkspaceDirectory } from './components/WorkspaceBreadcrumb.jsx';
-import Layout from './components/Layout.jsx';
-import { api } from './api/client.js';
+import { AccessDenied, api } from './api/client.js';
+import Login from './pages/Login.jsx';
 
-const Login = lazy(() => import('./pages/Login.jsx'));
+const Layout = lazy(() => import('./components/Layout.jsx'));
+const WorkspaceDirectory = lazy(() => import('./components/WorkspaceBreadcrumb.jsx')
+  .then(module => ({ default: module.WorkspaceDirectory })));
 const Dashboard = lazy(() => import('./pages/Dashboard.jsx'));
 const Guards = lazy(() => import('./pages/Guards.jsx'));
 const BadgeVerify = lazy(() => import('./pages/BadgeVerify.jsx'));
@@ -20,23 +21,88 @@ const Announcements = lazy(() => import('./pages/Announcements.jsx'));
 const Compliance = lazy(() => import('./pages/Compliance.jsx'));
 const LiveLocations = lazy(() => import('./pages/LiveLocations.jsx'));
 
-// Pathless layout wrapper — only protects its children, doesn't compete with "/"
+// Verify the original identity on recovery, including after another tab signs in.
 function ProtectedLayout({ company, monogram }) {
-  const [user, setUser] = useState(undefined);
+  const [session, setSession] = useState({ status: 'checking' });
+  const [attempt, setAttempt] = useState(0);
+  const [signOut, setSignOut] = useState(null);
+  async function logout() {
+    setSignOut('pending');
+    try {
+      await api.logout();
+      setSession({ status: 'denied' });
+    } catch {
+      setSignOut('failed');
+    }
+  }
   useEffect(() => {
+    // Once sign-out starts, a background check must never reopen the workspace.
+    if (signOut) return;
     let active = true;
-    api.me().then((user) => {
-      if (!active) return;
-      setUser(user);
-    }).catch(() => {
-      if (!active) return;
-      setUser(null);
-    });
-    return () => { active = false; };
-  }, []);
-  if (user === undefined) return <div className="min-h-screen grid place-items-center text-sm text-gray-500">Verifying your session…</div>;
-  if (!user) return <Navigate to="/" replace />;
-  return <Layout initialUser={user} company={company} monogram={monogram} />;
+    let checking = false;
+    async function verify() {
+      if (checking) return;
+      checking = true;
+      try {
+        const user = await api.me();
+        if (!active) return;
+        setSession(previous => previous.id && previous.id !== user.id
+          ? { status: 'denied' }
+          : { status: 'verified', id: user.id, user });
+      } catch (error) {
+        if (!active) return;
+        setSession(previous => error instanceof AccessDenied
+          ? { status: 'denied' }
+          : { status: 'unavailable', id: previous.id });
+      } finally {
+        checking = false;
+      }
+    }
+    verify();
+    window.addEventListener('focus', verify);
+    window.addEventListener('online', verify);
+    window.addEventListener('pageshow', verify);
+    const timer = setInterval(verify, 15000);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', verify);
+      window.removeEventListener('online', verify);
+      window.removeEventListener('pageshow', verify);
+      clearInterval(timer);
+    };
+  }, [attempt, signOut]);
+
+  if (session.status === 'denied') return <Navigate to="/" replace />;
+  if (signOut) return (
+    <main className="portal-login">
+      <section className="loginPanel">
+        <h1>Sign out</h1>
+        {signOut === 'failed' ? <>
+          <p role="alert">Sign-out could not be confirmed. Check your connection before leaving this device.</p>
+          <div className="loginForm"><button type="button" onClick={logout}>Retry sign-out</button></div>
+        </> : <p role="status">Signing out…</p>}
+      </section>
+    </main>
+  );
+  if (session.status === 'checking') return <main role="status" className="portal-login text-sm">Verifying your session…</main>;
+  if (session.status === 'unavailable') return (
+    <main className="portal-login">
+      <section className="loginPanel" aria-labelledby="outage-title">
+        <div className="loginWordmark"><span className="logoMark" aria-hidden>{monogram}</span>{company}</div>
+        <h1 id="outage-title">Connection interrupted</h1>
+        <p role="alert">We couldn’t verify your session. Live updates, including SOS alerts, are unavailable here.</p>
+        <div className="loginForm">
+          <button type="button" onClick={() => {
+            setSession(previous => ({ status: 'checking', id: previous.id }));
+            setAttempt(n => n + 1);
+          }}>Try again</button>
+          <button type="button" className="loginSecondary" onClick={logout}>Sign out</button>
+        </div>
+        <small>We’ll check again automatically. Unsaved changes may be lost.</small>
+      </section>
+    </main>
+  );
+  return <Layout logout={logout} user={session.user} company={company} monogram={monogram} />;
 }
 
 export default function App() {

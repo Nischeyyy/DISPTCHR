@@ -28,13 +28,11 @@ function playAlarm() {
   } catch (_) {}
 }
 
-export default function Layout({ initialUser, company, monogram }) {
+export default function Layout({ user, company, monogram, logout }) {
   const navigate = useNavigate();
   const location = useLocation();
   const [sosAlerts, setSosAlerts] = useState([]);
   const [sosBannerDismissed, setSosBannerDismissed] = useState(false);
-  const [user, setUser] = useState(initialUser);
-  const [logoutFailed, setLogoutFailed] = useState(false);
   const previousSos = useRef(new Set());
   const [sosUnavailable, setSosUnavailable] = useState(false);
   const canUseSos = hasManagerPermission(user, MANAGER_PERMISSIONS.sos);
@@ -76,47 +74,6 @@ export default function Layout({ initialUser, company, monogram }) {
     poll();
     return () => { cancelled = true; clearTimeout(timer); };
   }, [canUseSos]);
-
-  useEffect(() => {
-    let active = true;
-    let checking = false;
-    async function syncAccess() {
-      if (checking) return;
-      checking = true;
-      try {
-        const currentUser = await api.me();
-        if (!active) return;
-        if (currentUser.id !== initialUser.id) {
-          // A different manager signed in from another tab. Discard the old page.
-          window.location.replace('/manager/');
-          return;
-        }
-        setUser(currentUser);
-      } catch {
-        // A 401 redirects in the API client. Retry transient network failures.
-      } finally {
-        checking = false;
-      }
-    }
-    window.addEventListener('focus', syncAccess);
-    window.addEventListener('pageshow', syncAccess);
-    const timer = setInterval(syncAccess, 15000);
-    return () => {
-      active = false;
-      window.removeEventListener('focus', syncAccess);
-      window.removeEventListener('pageshow', syncAccess);
-      clearInterval(timer);
-    };
-  }, [initialUser.id]);
-
-  async function logout() {
-    try {
-      await api.logout();
-      navigate('/', { replace: true });
-    } catch {
-      setLogoutFailed(true);
-    }
-  }
 
   let currentPageTitle;
   for (const group of visibleNavGroups) {
@@ -163,10 +120,6 @@ export default function Layout({ initialUser, company, monogram }) {
       <CollapsibleSidebar {...sidebar} stageRef={stageRef} className="hidden lg:flex" />
       {/* Main */}
       <div ref={stageRef} className="flex-1 flex flex-col overflow-hidden bg-white">
-        {logoutFailed && <div role="alert" className="bg-red-50 p-3 text-sm text-red-900">
-          Sign-out could not be confirmed. Check your connection and <button className="underline" onClick={logout}>try again</button>.
-        </div>}
-
         {/* === GLOBAL SOS EMERGENCY BANNER === */}
         {canUseSos && sosUnavailable && (
           <div role="alert" className="px-4 py-2 bg-amber-100 text-amber-950">
