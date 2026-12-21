@@ -3443,12 +3443,63 @@ def _employee_search(query: str) -> dict:
     return criteria
 
 
+def coverage_period(now):
+    # Open clocks still need review after their planned end. Compare instants
+    # for legacy shifts with explicit offsets, using a coarse indexed bound.
+    return {"$or": [
+        {"status": "active"},
+        {"status": "scheduled", "end": {"$gte": (now.date() - timedelta(days=1)).isoformat()},
+         "$expr": {"$gt": [{"$convert": {"input": "$end", "to": "date", "onError": None}}, now]}},
+    ]}
+
+
+async def coverage_counts(scope, now, *, unavailable_only):
+    group = {"_id": "$user_id", "count": {"$sum": 1}}
+    if not unavailable_only:
+        group["first"] = {"$min": {"$convert": {"input": "$start", "to": "date", "onError": None}}}
+    pipeline = [
+        {"$match": {"$and": [scope, coverage_period(now)]}},
+        {"$group": group},
+    ]
+    if unavailable_only:
+        # Group within the manager's locations first. Return no account details.
+        pipeline.extend([
+            {"$lookup": {"from": "users", "localField": "_id", "foreignField": "id",
+                         "pipeline": [{"$match": {"role": "employee", "access_status": {"$in": ["active", None]}}},
+                                      {"$project": {"_id": 1}}], "as": "eligible"}},
+            {"$match": {"eligible.0": {"$exists": False}}},
+        ])
+    return {r["_id"]: r async for r in db.shifts.aggregate(pipeline)}
+
+
+def flag_coverage(shift, now, *, recorded):
+    if shift["status"] == "active":
+        shift["coverage_action"] = "timeclock" if recorded else "check_status"
+    elif shift["status"] == "scheduled" and parse_datetime_utc(shift["end"]) > now:
+        shift["coverage_action"] = "timeclock" if recorded else "reassign"
+
+
+async def employee_access_rows(rows):
+    if not rows:
+        return []
+    counts = await coverage_counts({"user_id": {"$in": [r["id"] for r in rows]}}, now_utc(), unavailable_only=False)
+    result = []
+    for row in rows:
+        stats = counts.get(row["id"], {})
+        employee = {**employee_access_view(row), "coverage_count": stats.get("count", 0)}
+        if first := stats.get("first"):
+            # Motor returns UTC datetimes without tzinfo by default.
+            employee["coverage_date"] = first.replace(tzinfo=timezone.utc).astimezone(SCHEDULE_ZONE).date().isoformat()
+        result.append(employee)
+    return result
+
+
 @api.post("/control/employees/directory")
 async def control_employee_directory(body: GuardDirectoryRequest, _control_actor=Depends(require_control_panel)):
     cursor = db.users.find(_employee_search(body.query), SENSITIVE_USER_PROJECTION).sort([("full_name", 1), ("id", 1)])
     rows = await cursor.skip((body.page - 1) * body.size).to_list(body.size + 1)
     return {
-        "employees": [employee_access_view(row) for row in rows[:body.size]],
+        "employees": await employee_access_rows(rows[:body.size]),
         "page": body.page,
         "has_more": len(rows) > body.size,
     }
@@ -3459,7 +3510,7 @@ async def control_employee_detail(employee_id: uuid.UUID, _control_actor=Depends
     row = await db.users.find_one({"role": "employee", "id": str(employee_id)}, SENSITIVE_USER_PROJECTION)
     if not row:
         raise HTTPException(404, "Employee account not found")
-    return employee_access_view(row)
+    return (await employee_access_rows([row]))[0]
 
 
 @api.post("/control/employees", status_code=201)
@@ -4183,7 +4234,7 @@ async def admin_download_assignment_attachment(attachment_id: str, admin=Depends
 async def admin_scheduling_options(admin=Depends(require_admin), page: SchedulePage = 1):
     """Supply limited scheduling choices without granting broad record access."""
     guards = db.users.find(
-        {"role": "employee", "access_status": {"$ne": "disabled"}},
+        {"role": "employee", "access_status": {"$in": ["active", None]}},
         {"_id": 0, "id": 1, "full_name": 1, "email": 1, "employee_number": 1},
     ).sort(DIRECTORY_ORDER)
     sites = db.sites.find(
@@ -4201,7 +4252,7 @@ async def admin_scheduling_options(admin=Depends(require_admin), page: ScheduleP
 
 
 class ShiftDirectoryRequest(GuardDirectoryRequest):
-    period: Literal["all", "current", "past"] = "all"
+    period: Literal["all", "current", "past", "review"] = "all"
     duration: Optional[tuple[float, float]] = None
 
 
@@ -4211,8 +4262,14 @@ async def _shift_page(admin, body, *, marketplace):
         raise HTTPException(422, "Invalid shift duration range")
     site_ids, project_ids = await asyncio.gather(assigned_site_ids(admin), assigned_project_ids(admin))
     scope = manager_record_filter(site_ids, project_ids, scheduling=True)
-    if body.period != "all":
-        scope["end"] = {"$gt" if body.period == "current" else "$lte": iso(now_utc())}
+    now = now_utc()
+    unavailable = {} if marketplace else await coverage_counts(scope, now, unavailable_only=True)
+    if body.period == "review":
+        if marketplace:
+            raise HTTPException(422, "Only assigned shifts have coverage reviews.")
+        scope = {"$and": [scope, coverage_period(now), {"user_id": {"$in": list(unavailable)}}]}
+    elif body.period != "all":
+        scope["end"] = {"$gt" if body.period == "current" else "$lte": iso(now)}
     if term := body.query.strip():
         literal = {"$regex": re.escape(term), "$options": "i"}
         matches = [
@@ -4225,7 +4282,7 @@ async def _shift_page(admin, body, *, marketplace):
         scope = {"$and": [scope, {"$or": matches}]}
 
     collection = db.open_shifts if marketplace else db.shifts
-    direction = 1 if marketplace and body.period != "past" else -1
+    direction = 1 if body.period == "review" or (marketplace and body.period != "past") else -1
     duration_filter = []
     if body.duration:
         low, high = body.duration
@@ -4250,7 +4307,11 @@ async def _shift_page(admin, body, *, marketplace):
     shifts = await collection.find({**scope, "id": {"$in": ids}}, {"_id": 0}).sort(
         [("start", direction), ("id", direction)]).to_list(body.size)
     await _describe_shifts(shifts, site_ids, marketplace=marketplace)
+    for shift in shifts:
+        if shift.get("user_id") in unavailable:
+            flag_coverage(shift, now, recorded=shift["has_time_record"])
     return {"shifts": shifts, "total": total, "page": body.page, "size": body.size,
+            **({} if marketplace else {"review_total": sum(r["count"] for r in unavailable.values())}),
             "max_hours": max(0, (max_ms or 0) / 3600000)}
 
 
@@ -4355,6 +4416,11 @@ async def control_calendar(body: CalendarWindow, actor=Depends(require_review_ac
     ).sort(DIRECTORY_ORDER).to_list(10001)
     if len(guards) > 10000:
         raise HTTPException(422, "The guard directory exceeds the schedule limit.")
+    enabled = {g["id"] for g in guards if g.get("access_status") in ("active", None)}
+    now = now_utc()
+    for row in rows:
+        if row.get("user_id") not in enabled:
+            flag_coverage(row, now, recorded=row["id"] in locked)
     return {"guards": [{"id": g["id"], "name": g["full_name"], "number": str(g.get("employee_number") or ""),
                         "active": g.get("access_status") in ("active", None)} for g in guards],
             "shifts": sorted(rows, key=lambda s: (s["start"], s["id"]))}

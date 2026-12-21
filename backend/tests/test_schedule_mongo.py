@@ -234,6 +234,62 @@ def test_swap_conflict_rollback_and_open_claim_transfer(replica, monkeypatch):
     exercise(replica, monkeypatch, scenario)
 
 
+def test_disabled_guard_coverage_is_scoped_and_preserves_time(replica, monkeypatch):
+    async def scenario(db):
+        now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+        monkeypatch.setattr(server, "now_utc", lambda: now)
+        actor = {"id": "director", "name": "Operator"}
+        window = server.CalendarWindow(first="2026-12-10", days=1, actor_role="director")
+        upcoming = await assign("a")
+        active = await assign("c", "2026-12-10T06:00:00Z", "2026-12-10T11:00:00Z")
+        entry = {"id": "clock", "user_id": "c", "shift_id": active["id"], "clock_out": None}
+        await server.schedules.run(lambda s: server.schedules.start_clock(active, entry, s))
+        await db.projects.insert_one({"id": "private", "name": "Private", "assignment_scope": "selected",
+                                      "manager_ids": ["other"]})
+        await db.shifts.insert_many([
+            {**upcoming, "id": "private", "project_id": "private"},
+            {**upcoming, "id": "old", "start": "2026-12-10T06:00:00Z", "end": "2026-12-10T13:00:00+01:00"},
+            {**upcoming, "id": "cancelled", "status": "cancelled"},
+        ])
+        employees = await server.control_employee_directory(server.GuardDirectoryRequest(), actor)
+        assert {r["id"]: r["coverage_count"] for r in employees["employees"]} == {"a": 2, "b": 0, "c": 1}
+        assert employees["employees"][0]["coverage_date"] == "2026-12-10"
+        for uid in ("a", "c"):
+            await server.control_update_employee(uid, server.ControlEmployeeUpdateIn(
+                expected_revision=0, status="disabled"), actor)
+        with pytest.raises(HTTPException) as denied:
+            await server.schedules.run(lambda s: server.schedules.start_clock(upcoming, {"id": "late"}, s))
+        assert denied.value.status_code == 409 and "disabled" in denied.value.detail
+        assert await db.timeclock.find({}, {"_id": 0}).to_list(2) == [entry]
+        rows = (await server.control_calendar(window, actor))["shifts"]
+        assert {r["id"]: r["coverage_action"] for r in rows if "coverage_action" in r} == {
+            "private": "reassign", upcoming["id"]: "reassign", active["id"]: "timeclock"}
+        query = server.ShiftDirectoryRequest
+        for page, action in [(1, "timeclock"), (2, "reassign")]:
+            results = await server.admin_shift_directory(query(period="review", page=page, size=1), ADMIN)
+            assert results["review_total"] == results["total"] == 2
+            assert results["shifts"][0]["coverage_action"] == action
+        results = await server.admin_shift_directory(query(), ADMIN)
+        assert results["total"] == 4 and sum("coverage_action" in s for s in results["shifts"]) == 2
+        with pytest.raises(HTTPException) as protected:
+            await server.admin_update_shift(active["id"], server.AdminUpdateShiftIn(expected_revision=0, user_id="b"), ADMIN)
+        assert protected.value.status_code == 409
+        await server.admin_update_shift(upcoming["id"], server.AdminUpdateShiftIn(expected_revision=0, user_id="b"), ADMIN)
+        await server.schedules.run(lambda s: server.schedules.update_clock(
+            entry, {"clock_out": "2026-12-10T11:00:00Z", "hours_worked": 5}, s))
+        assert (await server.admin_shift_directory(query(period="review"), ADMIN))["total"] == 0
+        await server.control_update_employee("a", server.ControlEmployeeUpdateIn(expected_revision=1, status="active"), actor)
+        assert all("coverage_action" not in r for r in (await server.control_calendar(window, actor))["shifts"])
+        assert await db.timeclock.count_documents({"user_id": "c", "hours_worked": 5}) == 1
+        await db.shifts.insert_one({**active, "id": "manual", "status": "active"})
+        review = await server.admin_shift_directory(query(period="review"), ADMIN)
+        assert review["shifts"][0]["coverage_action"] == "check_status"
+        with pytest.raises(HTTPException) as invalid:
+            await server.admin_open_shift_directory(query(period="review"), ADMIN)
+        assert invalid.value.status_code == 422
+    exercise(replica, monkeypatch, scenario)
+
+
 def test_on_duty_shift_cannot_be_swapped_deleted_or_reassigned(replica, monkeypatch):
     async def scenario(db):
         shift = await assign("a")

@@ -33,7 +33,8 @@ export function useShiftPage(marketplace = false) {
     loadError: options?.error || directory.loadError,
     retry: () => { refreshOptions(); directory.load(); },
     duration, setDuration: value => directory.change({ duration: value }),
-    period, setPeriod: value => directory.change({ period: value, duration: null }),
+    reviewTotal: directory.previous?.review_total,
+    period, setPeriod: value => directory.change({ period: value, duration: null, ...(value === 'review' && { query: '' }) }),
     maxHours: Math.max(duration?.[1] || 0, Math.ceil(directory.previous?.max_hours || 0)),
   };
 }

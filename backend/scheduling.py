@@ -55,14 +55,17 @@ class ScheduleStore:
             except TimeoutError as exc:
                 raise HTTPException(503, "Update timed out. Refresh before retrying.") from exc
 
-    async def available(self, user_id, start, end, session, exclude=None):
-        # A shared write forces competing transactions for the same person to
-        # restart with a fresh snapshot, even when inserting different shifts.
+    async def lock_active_guard(self, user_id, session):
+        # Serialize assignments and clock-ins with access changes on the same
+        # user. A concurrent revocation forces a retry with a fresh snapshot.
         active = await self.db.users.update_one(
             {"id": user_id, "role": "employee", "access_status": {"$in": ["active", None]}},
             {"$inc": {"schedule_revision": 1}}, session=session,
         )
-        if not active.matched_count:
+        return bool(active.matched_count)
+
+    async def available(self, user_id, start, end, session, exclude=None):
+        if not await self.lock_active_guard(user_id, session):
             return False
         start_at, end_at = parse_datetime_utc(start), parse_datetime_utc(end)
         query = {"user_id": user_id, "status": {"$ne": "cancelled"}}
@@ -86,6 +89,8 @@ class ScheduleStore:
             raise HTTPException(409, "This shift has a time record. Review corrections in Timeclock.")
 
     async def start_clock(self, shift, entry, session):
+        if not await self.lock_active_guard(shift["user_id"], session):
+            raise HTTPException(409, "Guard sign-in is disabled. Contact your manager.")
         expected = {k: shift.get(k) for k in ("id", "user_id", "site_id", "project_id", "start", "end")}
         expected["status"] = "scheduled"
         if not await self.db.shifts.find_one(expected, {"_id": 1}, session=session):

@@ -40,7 +40,9 @@ export default function Shifts() {
   }
 
   async function handleSave(e) {
-    e.preventDefault(); setSaving(true); setError('');
+    e.preventDefault();
+    if (changed || needsReplacement || saving) return;
+    setSaving(true); setError('');
     if (!form.site_id && !form.project_id) { setError('Select a permanent site or a temporary assignment.'); setSaving(false); return; }
     try {
       const payload = shiftPayload(form, editing);
@@ -59,14 +61,16 @@ export default function Shifts() {
     ...guards.map(g => [g.id, g]),
   ]);
   const term = guardQuery.trim().toLowerCase();
-  const choices = !term ? guards : guards.filter(g => g.id === form.user_id ||
-    [g.full_name, g.employee_number, g.email].some(field => field?.toLowerCase().includes(term)));
+  const reassign = editing?.coverage_action === 'reassign' || editing?.coverage_action === 'check_status';
+  const needsReplacement = reassign && editing.user_id === form.user_id && form.status !== 'cancelled';
+  const choices = guards.filter(g => !(reassign && g.id === editing.user_id) && (!term || g.id === form.user_id ||
+    [g.full_name, g.employee_number, g.email].some(field => field?.toLowerCase().includes(term))));
   const siteMap  = Object.fromEntries(sites.map(s => [s.id, s]));
   const projectMap = Object.fromEntries(projects.map(p => [p.id, p]));
   const f = (k) => (e) => setForm(p => ({ ...p, [k]: e.target.value }));
 
   const latest = editing && shifts.find(shift => shift.id === editing.id);
-  const changed = editing && (!latest || latest.has_time_record ||
+  const changed = editing && (!latest || latest.has_time_record || latest.coverage_action !== editing.coverage_action ||
     (latest.instructions_revision ?? 0) !== (editing.instructions_revision ?? 0));
 
   return (
@@ -83,7 +87,8 @@ export default function Shifts() {
         !shifts.length && !search && !duration && period === 'all' ? (guards.length && (sites.length || projects.length)
           ? <OrbitCta title="Schedule your first shift" description="Choose a guard, their work location and their shift times." cta="Schedule shift" onAction={() => openCreate()} />
           : <EmptyState icon={Calendar} title="No shifts scheduled" subtitle="Scheduling requires a guard and an assigned site or project." />)
-        : !shifts.length ? <EmptyState icon={Calendar} title="No matching shifts" /> : (
+        : !shifts.length ? <EmptyState icon={Calendar} title={period === 'review' && !search && !duration
+          ? 'No shifts need coverage review' : 'No matching shifts'} /> : (
           <div className="card p-0 overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full">
@@ -111,19 +116,24 @@ export default function Shifts() {
                       <td className="table-cell text-xs text-gray-500 uppercase tracking-wide">{s.role}</td>
                       <td className="table-cell">
                         <Badge status={s.status} />
-                        {s.status === 'scheduled' && (
+                        {s.coverage_action ? <p className="mt-1 text-xs font-medium text-amber-900">
+                          Guard unavailable · {s.coverage_action === 'timeclock' ? 'Review in Timeclock' :
+                            s.coverage_action === 'check_status' ? 'Check duty status' : 'Needs coverage'}
+                        </p> : s.status === 'scheduled' && (
                           <p className="mt-1 text-xs text-gray-600">
                             {s.instructions_acknowledged ? 'Instructions acknowledged' : 'Awaiting acknowledgement'}
                           </p>
                         )}
                       </td>
                       <td className="table-cell text-right">
-                        {s.has_time_record ? (
+                        {s.has_time_record || s.coverage_action === 'timeclock' ? (
                           <span className="inline-flex items-center gap-1.5 text-xs text-gray-600">
                             <LockKeyhole size={14} aria-hidden="true" /> Time recorded
                           </span>
                         ) : <div className="flex gap-1 justify-end">
-                          <button aria-label={`Edit shift for ${guardMap[s.user_id]?.full_name || 'guard'}`} onClick={() => openEdit(s)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>
+                          {s.coverage_action === 'reassign' ?
+                            <button type="button" className="btn-secondary" onClick={() => openEdit(s)}>Reassign</button> :
+                            <button aria-label={`Edit shift for ${guardMap[s.user_id]?.full_name || 'guard'}`} onClick={() => openEdit(s)} className="text-gray-400 hover:text-gray-900 p-1.5 rounded transition-colors"><Edit2 size={15} /></button>}
                           <button aria-label={`Remove shift for ${guardMap[s.user_id]?.full_name || 'guard'}`} onClick={() => handleDelete(s)} className="text-gray-400 hover:text-red-500 p-1.5 rounded transition-colors"><Trash2 size={15} /></button>
                         </div>}
                       </td>
@@ -154,7 +164,9 @@ export default function Shifts() {
                 {guards.length > 25 && <input type="search" className="input mb-2" aria-label="Filter guard choices"
                   placeholder="Search by name, email or employee number" value={guardQuery}
                   onChange={event => setGuardQuery(event.target.value)} />}
-                <select id="shift-guard" className="input" value={form.user_id} onChange={f('user_id')} required>
+                {needsReplacement && <p className="mb-2 text-sm text-amber-900">The assigned guard is unavailable. Choose another guard or cancel the shift.</p>}
+                <select id="shift-guard" className="input" value={form.user_id} onChange={f('user_id')} disabled={form.status === 'cancelled'} required>
+                  {reassign && <option disabled value={editing.user_id}>{editing.user?.full_name || 'Guard'} · Unavailable</option>}
                   <option value="">{choices.length ? '— Select guard —' : 'No matching guards'}</option>
                   {choices.map(g => <option key={g.id} value={g.id}>{g.full_name} · {g.employee_number || g.email}</option>)}
                 </select>
@@ -165,8 +177,11 @@ export default function Shifts() {
               <div><FloatingLabelInput label="End" type="datetime-local" value={form.end} onChange={f('end')} required /></div>
               <div><FloatingLabelInput label="Role / Position" value={form.role} onChange={f('role')} /></div>
               <div>
-                <label className="label">Status</label>
-                <select className="input" value={form.status} onChange={f('status')} disabled={!editing}>
+                <label htmlFor="shift-status" className="label">Status</label>
+                <select id="shift-status" className="input" value={form.status} onChange={e => {
+                  const status = e.target.value;
+                  setForm(p => ({ ...p, status, ...(status === 'cancelled' && { user_id: editing.user_id }) }));
+                }} disabled={!editing}>
                   {['scheduled','active','completed','cancelled'].map(s => <option key={s}>{s}</option>)}
                 </select>
               </div>
@@ -175,7 +190,7 @@ export default function Shifts() {
             </div>
             <div className="flex justify-end gap-3 pt-2">
               <button type="button" className="btn-secondary" onClick={() => setModal(false)}>Cancel</button>
-              <button type="submit" className="btn-primary" disabled={saving || Boolean(changed)}>{saving ? 'Saving…' : 'Save'}</button>
+              <button type="submit" className="btn-primary" disabled={saving || Boolean(changed) || needsReplacement}>{saving ? 'Saving…' : 'Save'}</button>
             </div>
           </form>
         </Modal>
