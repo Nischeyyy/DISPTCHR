@@ -7,7 +7,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { Button } from "@/src/ui";
 import { api } from "@/src/api/client";
 import { assignmentDetails } from "@/src/utils/assignment";
-import { formatShiftTime, formatDate, hoursBetween, formatCurrency, hourlyRate, isShiftRate } from "@/src/utils/format";
+import { formatShiftRange, formatDate, hoursBetween, formatCurrency, hourlyRate, isShiftRate } from "@/src/utils/format";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
 const C = {
@@ -139,7 +139,7 @@ export default function ShiftDetail() {
       <ScrollView contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
         <View style={styles.hero}>
           <Text style={styles.date}>{formatDate(s.start)}</Text>
-          <Text style={styles.time}>{formatShiftTime(s.start)} – {formatShiftTime(s.end)}</Text>
+          <Text style={styles.time}>{formatShiftRange(s.start, s.end)}</Text>
           <Text style={styles.site}>{location.name}</Text>
           <Text style={styles.role}>{s.role}</Text>
         </View>

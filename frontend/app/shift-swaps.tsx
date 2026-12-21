@@ -9,7 +9,7 @@ import { changeSwap, initialSwapView, type Swap, type SwapAction } from "@/src/a
 import { useSwapPage } from "@/src/hooks/useSwapPage";
 import { SwapPages } from "@/src/components/SwapPages";
 import { light } from "@/src/theme/light";
-import { formatShiftTime, formatDate, hourlyRate } from "@/src/utils/format";
+import { formatShiftRange, formatDate, hourlyRate } from "@/src/utils/format";
 import { success } from "@/src/utils/haptics";
 
 const TABS = [
@@ -27,11 +27,6 @@ const ACTIONS = {
   withdraw: ["Withdraw offer", "Another guard will be able to offer coverage.", "Offer withdrawn."],
 } as const;
 
-function shiftTime(swap: Swap) {
-  const overnight = new Date(swap.start).toDateString() !== new Date(swap.end).toDateString();
-  return formatShiftTime(swap.start) + " – " + (overnight ? formatDate(swap.end) + " " : "") + formatShiftTime(swap.end);
-}
-
 export default function ShiftSwaps() {
   const router = useRouter();
   const { view: requested } = useLocalSearchParams<{ view?: string }>();
@@ -42,7 +37,7 @@ export default function ShiftSwaps() {
 
   function confirm(swap: Swap, action: SwapAction) {
     const [label, description, done] = ACTIONS[action];
-    Alert.alert(label + "?", [swap.project_name || swap.site_name, formatDate(swap.start), shiftTime(swap)]
+    Alert.alert(label + "?", [swap.project_name || swap.site_name, formatDate(swap.start), formatShiftRange(swap.start, swap.end)]
       .filter(Boolean).join(" · ") + "\n" + description, [
       { text: "Go back", style: "cancel" },
       { text: label, style: action === "volunteer" ? "default" : "destructive", onPress: async () => {
@@ -112,7 +107,7 @@ export default function ShiftSwaps() {
                     <Text style={styles.detail}>{formatDate(swap.start)}</Text>
                     <Text style={styles.badge}>{view === "market" ? hourlyRate(swap.pay_rate) : STATUS[swap.status] || swap.status}</Text>
                   </View>
-                  <Text style={styles.time}>{shiftTime(swap)}</Text>
+                  <Text style={styles.time}>{formatShiftRange(swap.start, swap.end)}</Text>
                   <Text style={styles.detail}>{[swap.project_name || swap.site_name || "Work location unavailable", swap.role].filter(Boolean).join(" · ")}</Text>
                   {view === "mine" && !!swap.reason && <Text style={styles.detail}>Your reason · {swap.reason}</Text>}
                   {view === "mine" && !!swap.volunteer_name && (swap.status === "accepted" || swap.status === "approved") &&

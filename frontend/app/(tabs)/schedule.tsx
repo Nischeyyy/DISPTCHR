@@ -1,4 +1,4 @@
-import { readSchedule } from "@/src/api/schedule";
+import { readSchedule, type ScheduleShift } from "@/src/api/schedule";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl, Animated } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -7,15 +7,13 @@ import { Ionicons } from "@expo/vector-icons";
 import { light } from "@/src/theme/light";
 import { api } from "@/src/api/client";
 import { assignmentDetails, deviceTimeZone } from "@/src/utils/assignment";
-import { isShiftRate } from "@/src/utils/format";
+import { addDays, groupScheduleDays, moveMonth, startOfDay } from "@/src/utils/scheduleDays";
+import { formatShiftRange, isShiftRate } from "@/src/utils/format";
 import { tap } from "@/src/utils/haptics";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 
 type ViewMode = "week" | "month" | "calendar";
 
-function startOfDay(d: Date): Date { const n = new Date(d); n.setHours(0,0,0,0); return n; }
-function addDays(d: Date, n: number): Date { const r = new Date(d); r.setDate(r.getDate() + n); return r; }
-function startOfWeek(d: Date): Date { const n = startOfDay(d); return addDays(n, -n.getDay()); }
 function isSameDay(a: Date, b: Date): boolean { return a.toDateString() === b.toDateString(); }
 function dateKey(d: Date): string { return d.toDateString(); }
 function fmtWeekRange(start: Date, end: Date): string {
@@ -44,22 +42,32 @@ type Stats = { week_hours: number; week_earnings: number; earnings_incomplete?: 
 export default function Schedule() {
   const router = useRouter();
   const [view, setView] = useState<ViewMode>("week");
-  const [weekAnchor, setWeekAnchor] = useState(() => startOfWeek(new Date()));
-  const [monthCursor, setMonthCursor] = useState(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1); });
-  const [selectedDay, setSelectedDay] = useState<Date | null>(() => startOfDay(new Date()));
-  const [weekShifts, setWeekShifts] = useState<any[]>([]);
-  const [monthShifts, setMonthShifts] = useState<any[]>([]);
-  const [calShifts, setCalShifts] = useState<any[]>([]);
-  const [stats, setStats] = useState<Stats | null>(null);
-  const [initialLoading, setInitialLoading] = useState(true);
+  const [selectedDay, setSelectedDay] = useState(() => startOfDay(new Date()));
+  const [singleDay, setSingleDay] = useState(false);
+  const [loaded, setLoaded] = useState<{ key: string; groups: Map<number, ScheduleShift[]>; stats: Stats } | null>(null);
   const [fetching, setFetching] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState("");
 
-  const weekEnd = useMemo(() => addDays(weekAnchor, 7), [weekAnchor]);
+  const isWeek = view === "week";
+  const { weekAnchor, weekEnd, monthCursor, from, until } = useMemo(() => {
+    const weekAnchor = addDays(selectedDay, -selectedDay.getDay());
+    const weekEnd = addDays(weekAnchor, 7);
+    const monthCursor = new Date(selectedDay.getFullYear(), selectedDay.getMonth(), 1);
+    const monthEnd = new Date(selectedDay.getFullYear(), selectedDay.getMonth() + 1, 1);
+    return {
+      weekAnchor, weekEnd, monthCursor,
+      from: (isWeek ? weekAnchor : monthCursor).toISOString(),
+      until: (isWeek ? weekEnd : monthEnd).toISOString(),
+    };
+  }, [selectedDay, isWeek]);
+  const rangeKey = `start=${from}&end=${until}`;
+  // Never show a previous range under the newly selected date during navigation.
+  const current = loaded?.key === rangeKey ? loaded : null;
+  const stats = current?.stats;
   const calGrid = useMemo(() => {
     const first = monthCursor;
-    const gridStart = startOfWeek(first);
+    const gridStart = addDays(first, -first.getDay());
     const weeks: { date: Date; inMonth: boolean }[][] = [];
     let cursor = gridStart;
     for (let w = 0; w < 6; w++) {
@@ -76,29 +84,23 @@ export default function Schedule() {
     const request = ++version.current;
     setFetching(true);
     setLoadError("");
-    const [start, end, update] = view === "week"
-      ? [weekAnchor, weekEnd, setWeekShifts] as const
-      : view === "month"
-        ? [monthCursor, new Date(monthCursor.getFullYear(), monthCursor.getMonth() + 1, 1), setMonthShifts] as const
-        : [calGrid[0][0].date, addDays(calGrid[calGrid.length - 1][6].date, 1), setCalShifts] as const;
     try {
       const [statsData, data] = await Promise.all([
         api(`/schedule/stats?time_zone=${deviceTimeZone()}&sunday=true`),
-        readSchedule(`start=${start.toISOString()}&end=${end.toISOString()}`),
+        readSchedule(rangeKey, { overlap: true }),
       ]);
       if (version.current !== request) return;
-      setStats(statsData);
-      update(data.shifts || []);
+      const groups = groupScheduleDays(data.shifts, new Date(from), new Date(until));
+      setLoaded({ key: rangeKey, groups, stats: statsData });
     } catch (error) {
       if (version.current === request) setLoadError(errorMessage(error, "Unable to load your schedule."));
     } finally {
       if (version.current === request) {
         setFetching(false);
-        setInitialLoading(false);
         setRefreshing(false);
       }
     }
-  }, [view, weekAnchor, weekEnd, calGrid, monthCursor]);
+  }, [from, until, rangeKey]);
 
   useFocusEffect(useCallback(() => {
     void load();
@@ -111,33 +113,18 @@ export default function Schedule() {
 
   const onRefresh = () => { setRefreshing(true); void load(); };
 
-  const jumpToToday = () => {
+  const navigate = (change: (date: Date) => Date) => {
     tap();
-    const today = new Date();
-    setWeekAnchor(startOfWeek(today));
-    setSelectedDay(startOfDay(today));
+    setSingleDay(false);
+    setSelectedDay(change);
   };
+  const jumpToToday = () => navigate(() => startOfDay(new Date()));
+  const changeMonth = (delta: number) => navigate(day => moveMonth(day, delta));
+  const weekDays = Array.from({ length: 7 }, (_, i) => addDays(weekAnchor, i));
+  const groups = current?.groups ?? new Map<number, ScheduleShift[]>();
+  const selectedDayShifts = groups.get(selectedDay.getTime()) ?? [];
 
-  const groupByDay = (shifts: any[]) => {
-    const map = new Map<string, any[]>();
-    shifts.slice().sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime()).forEach((s) => {
-      const k = dateKey(new Date(s.start));
-      if (!map.has(k)) map.set(k, []);
-      map.get(k)!.push(s);
-    });
-    return map;
-  };
-
-  const weekDays = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekAnchor, i)), [weekAnchor]);
-  const weekGrouped = useMemo(() => groupByDay(weekShifts), [weekShifts]);
-  const monthGrouped = useMemo(() => groupByDay(monthShifts), [monthShifts]);
-  const calDaysWithShifts = useMemo(() => new Set(calShifts.map((s) => dateKey(new Date(s.start)))), [calShifts]);
-  const selectedDayShifts = useMemo(() => {
-    if (!selectedDay) return [];
-    return calShifts.filter((s) => isSameDay(new Date(s.start), selectedDay)).sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
-  }, [calShifts, selectedDay]);
-
-  if (!initialLoading && loadError) {
+  if (loadError) {
     return <SafeAreaView style={styles.safe}><LoadError message={loadError} onRetry={load} /></SafeAreaView>;
   }
 
@@ -146,7 +133,7 @@ export default function Schedule() {
       <View style={styles.header}>
         <View style={styles.titleRow}>
           <Text style={styles.title}>Schedule</Text>
-          {fetching && !initialLoading && <ActivityIndicator size="small" color={light.textTertiary} style={styles.titleSpinner} />}
+          {fetching && current && <ActivityIndicator size="small" color={light.textTertiary} style={styles.titleSpinner} />}
         </View>
         {/* Stats bar */}
         {stats && (
@@ -179,14 +166,14 @@ export default function Schedule() {
         )}
         <View style={styles.segmented}>
           {(["week","month","calendar"] as ViewMode[]).map((m) => (
-            <Pressable key={m} testID={`range-${m}`} onPress={() => { tap(); setView(m); }} style={[styles.segBtn, view === m && styles.segActive]}>
+            <Pressable key={m} testID={`range-${m}`} onPress={() => { tap(); setSingleDay(false); setView(m); }} accessibilityRole="tab" accessibilityState={{ selected: view === m }} style={[styles.segBtn, view === m && styles.segActive]}>
               <Text style={[styles.segText, view === m && styles.segTextActive]}>{m === "week" ? "Week" : m === "month" ? "Month" : "Calendar"}</Text>
             </Pressable>
           ))}
         </View>
       </View>
 
-      {initialLoading ? (
+      {!current ? (
         <ActivityIndicator color={light.textSecondary} style={{ marginTop: 40 }} />
       ) : (
         <ScrollView
@@ -202,10 +189,10 @@ export default function Schedule() {
                   <Pressable testID="today-btn" style={styles.todayBtn} onPress={jumpToToday}>
                     <Text style={styles.todayBtnText}>Today</Text>
                   </Pressable>
-                  <Pressable testID="week-prev" style={styles.navBtn} onPress={() => { tap(); setWeekAnchor(addDays(weekAnchor, -7)); }}>
+                  <Pressable testID="week-prev" accessibilityRole="button" accessibilityLabel="Previous week" style={styles.navBtn} onPress={() => navigate(day => addDays(day, -7))}>
                     <Ionicons name="chevron-back" size={18} color={light.text} />
                   </Pressable>
-                  <Pressable testID="week-next" style={styles.navBtn} onPress={() => { tap(); setWeekAnchor(addDays(weekAnchor, 7)); }}>
+                  <Pressable testID="week-next" accessibilityRole="button" accessibilityLabel="Next week" style={styles.navBtn} onPress={() => navigate(day => addDays(day, 7))}>
                     <Ionicons name="chevron-forward" size={18} color={light.text} />
                   </Pressable>
                 </View>
@@ -213,11 +200,14 @@ export default function Schedule() {
 
               <View style={styles.dayStrip}>
                 {weekDays.map((d) => {
-                  const isSelected = selectedDay && isSameDay(d, selectedDay);
-                  const hasShift = weekGrouped.has(dateKey(d));
+                  const isSelected = isSameDay(d, selectedDay);
+                  const hasShift = groups.has(d.getTime());
                   const isToday = isSameDay(d, new Date());
                   return (
-                    <Pressable key={d.toISOString()} testID={`week-day-${d.getDate()}`} style={styles.dayCell} onPress={() => { tap(); setSelectedDay(d); }}>
+                    <Pressable key={d.toISOString()} testID={`week-day-${d.getDate()}`} style={styles.dayCell}
+                      accessibilityRole="button" accessibilityState={{ selected: isSelected && singleDay }}
+                      accessibilityLabel={fmtDayLabel(d) + (hasShift ? ", has shifts" : ", no shifts")}
+                      onPress={() => { tap(); setSingleDay(!isSelected || !singleDay); setSelectedDay(d); }}>
                       <Text style={[styles.dayDow, isToday && styles.dayDowToday]}>{DOW_FULL[d.getDay()]}</Text>
                       <View style={[styles.dayNumWrap, isSelected && styles.dayNumWrapActive, !isSelected && isToday && styles.dayNumWrapToday]}>
                         <Text style={[styles.dayNum, isSelected && styles.dayNumActive]}>{d.getDate()}</Text>
@@ -228,13 +218,19 @@ export default function Schedule() {
                 })}
               </View>
 
-              {weekShifts.length === 0 ? (
+              {singleDay && (
+                <Pressable accessibilityRole="button" onPress={() => setSingleDay(false)} style={styles.allDays}>
+                  <Text style={styles.todayBtnText}>Show full week</Text>
+                </Pressable>
+              )}
+              {singleDay && !selectedDayShifts.length ? (
+                <Text style={styles.empty}>No shifts on {fmtDayLabel(selectedDay)}</Text>
+              ) : !groups.size ? (
                 <Text style={styles.empty}>No shifts this week</Text>
               ) : (
-                weekDays.map((d) => {
-                  const shifts = weekGrouped.get(dateKey(d));
-                  if (!shifts) return null;
-                  return <DayGroup key={dateKey(d)} label={fmtDayLabel(d)} shifts={shifts} router={router} />;
+                (singleDay ? [selectedDay] : weekDays).map((d) => {
+                  const shifts = groups.get(d.getTime());
+                  return shifts ? <DayGroup key={dateKey(d)} day={d} shifts={shifts} router={router} /> : null;
                 })
               )}
             </>
@@ -247,16 +243,16 @@ export default function Schedule() {
                 <View style={styles.navBtns}>
                   {[-1, 1].map(delta => <Pressable key={delta} style={styles.navBtn}
                     accessibilityLabel={delta < 0 ? "Previous month" : "Next month"}
-                    onPress={() => setMonthCursor(new Date(monthCursor.getFullYear(), monthCursor.getMonth() + delta, 1))}>
+                    onPress={() => changeMonth(delta)}>
                     <Ionicons name={delta < 0 ? "chevron-back" : "chevron-forward"} size={18} color={light.text} />
                   </Pressable>)}
                 </View>
               </View>
-              {monthShifts.length === 0 ? (
+              {!groups.size ? (
                 <Text style={styles.empty}>No shifts in this range</Text>
               ) : (
-                Array.from(monthGrouped.entries()).map(([k, shifts]) => (
-                  <DayGroup key={k} label={fmtDayLabel(new Date(shifts[0].start))} shifts={shifts} router={router} />
+                Array.from(groups.entries()).map(([k, shifts]) => (
+                  <DayGroup key={k} day={new Date(k)} shifts={shifts} router={router} />
                 ))
               )}
             </>
@@ -266,11 +262,11 @@ export default function Schedule() {
             <>
               <View style={styles.calCard} testID="calendar-card">
                 <View style={styles.calHeaderRow}>
-                  <Pressable testID="cal-prev" style={styles.calNavBtn} onPress={() => { tap(); setMonthCursor(new Date(monthCursor.getFullYear(), monthCursor.getMonth() - 1, 1)); }}>
+                  <Pressable testID="cal-prev" accessibilityRole="button" accessibilityLabel="Previous month" style={styles.calNavBtn} onPress={() => changeMonth(-1)}>
                     <Ionicons name="chevron-back" size={18} color="#fff" />
                   </Pressable>
                   <Text style={styles.calMonthText}>{fmtMonthYear(monthCursor)}</Text>
-                  <Pressable testID="cal-next" style={styles.calNavBtn} onPress={() => { tap(); setMonthCursor(new Date(monthCursor.getFullYear(), monthCursor.getMonth() + 1, 1)); }}>
+                  <Pressable testID="cal-next" accessibilityRole="button" accessibilityLabel="Next month" style={styles.calNavBtn} onPress={() => changeMonth(1)}>
                     <Ionicons name="chevron-forward" size={18} color="#fff" />
                   </Pressable>
                 </View>
@@ -279,10 +275,13 @@ export default function Schedule() {
                   <View key={wi} style={styles.calWeekRow}>
                     {week.map(({ date, inMonth }) => {
                       const today = isSameDay(date, new Date());
-                      const selected = selectedDay && isSameDay(date, selectedDay);
-                      const hasShift = calDaysWithShifts.has(dateKey(date));
+                      const selected = isSameDay(date, selectedDay);
+                      const hasShift = groups.has(date.getTime());
                       return (
-                        <Pressable key={date.toISOString()} testID={`cal-date-${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`} style={styles.calCell} onPress={() => { tap(); setSelectedDay(date); }} disabled={!inMonth}>
+                        <Pressable key={date.toISOString()} testID={`cal-date-${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`} style={styles.calCell}
+                          accessibilityRole="button" accessibilityState={{ selected, disabled: !inMonth }}
+                          accessibilityLabel={fmtDayLabel(date) + (hasShift && inMonth ? ", has shifts" : "")}
+                          onPress={() => { tap(); setSelectedDay(date); }} disabled={!inMonth}>
                           <View style={[styles.calCellCircle, selected && styles.calCellCircleSelected, !selected && today && styles.calCellCircleToday]}>
                             <Text style={[styles.calCellText, !inMonth && styles.calCellTextDim, selected && styles.calCellTextSelected]}>{date.getDate()}</Text>
                           </View>
@@ -295,14 +294,14 @@ export default function Schedule() {
               </View>
 
               <Text style={styles.calListLabel}>
-                {selectedDay ? selectedDay.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" }).toUpperCase() : "SELECT A DATE"}
+                {selectedDay.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" }).toUpperCase()}
               </Text>
-              <AnimatedDayCard dayKey={selectedDay ? dateKey(selectedDay) : "none"}>
+              <AnimatedDayCard dayKey={dateKey(selectedDay)}>
                 {selectedDayShifts.length === 0 ? (
                   <Text style={styles.emptyDark}>No shifts scheduled</Text>
                 ) : (
                   selectedDayShifts.map((s, i) => (
-                    <ShiftRow key={s.id} shift={s} bordered={i < selectedDayShifts.length - 1} dark onPress={() => router.push({ pathname: "/shift/[id]", params: { id: s.id } })} />
+                    <ShiftRow key={s.id} day={selectedDay} shift={s} bordered={i < selectedDayShifts.length - 1} dark onPress={() => router.push({ pathname: "/shift/[id]", params: { id: s.id } })} />
                   ))
                 )}
               </AnimatedDayCard>
@@ -314,45 +313,46 @@ export default function Schedule() {
   );
 }
 
-function DayGroup({ label, shifts, router }: { label: string; shifts: any[]; router: any }) {
+function DayGroup({ day, shifts, router }: { day: Date; shifts: ScheduleShift[]; router: ReturnType<typeof useRouter> }) {
   return (
     <View style={styles.dayGroup}>
-      <Text style={styles.dayGroupLabel}>{label}</Text>
+      <Text style={styles.dayGroupLabel}>{fmtDayLabel(day)}</Text>
       <View style={styles.listCard}>
         {shifts.map((s, i) => (
-          <ShiftRow key={s.id} shift={s} bordered={i < shifts.length - 1} onPress={() => router.push({ pathname: "/shift/[id]", params: { id: s.id } })} />
+          <ShiftRow key={s.id} day={day} shift={s} bordered={i < shifts.length - 1} onPress={() => router.push({ pathname: "/shift/[id]", params: { id: s.id } })} />
         ))}
       </View>
     </View>
   );
 }
 
-function ShiftRow({ shift, bordered, onPress, dark }: { shift: any; bordered: boolean; onPress: () => void; dark?: boolean }) {
+function ShiftRow({ day, shift, bordered, onPress, dark }: { day: Date; shift: ScheduleShift; bordered: boolean; onPress: () => void; dark?: boolean }) {
+  const continuation = !isSameDay(day, new Date(shift.start));
   const isCompleted = shift.status === "completed";
   const cancelled = shift.status === "cancelled";
   const needsAck = !shift.instructions_acknowledged && shift.status === "scheduled";
   const accentColor = cancelled ? "#DC2626" : isCompleted ? "#22C55E" : needsAck ? "#F59E0B" : "#3B82F6";
 
   return (
-    <Pressable testID={`shift-item-${shift.id}`} onPress={onPress} style={[styles.shiftRow, bordered && (dark ? styles.rowDividerDark : styles.rowDivider)]}>
+    <Pressable testID={`shift-item-${shift.id}`} accessibilityRole="button" onPress={onPress} style={[styles.shiftRow, bordered && (dark ? styles.rowDividerDark : styles.rowDivider)]}>
       <View style={[styles.shiftAccent, { backgroundColor: accentColor }]} />
       <View style={{ flex: 1, paddingLeft: 10 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <View style={styles.timeRow}>
           <Text style={[styles.shiftTime, dark && styles.shiftTimeDark]}>
-            {new Date(shift.start).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true })}
-            {" \u2013 "}
-            {new Date(shift.end).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true })}
+            {continuation ? "Continues from " : ""}{formatShiftRange(shift.start, shift.end, continuation)}
           </Text>
-          <View style={[styles.durationBadge, dark && styles.durationBadgeDark]}>
-            <Text style={[styles.durationText, dark && styles.durationTextDark]}>
-              {shiftDuration(shift.start, shift.end)}
-            </Text>
-          </View>
+          {!continuation && (
+            <View style={[styles.durationBadge, dark && styles.durationBadgeDark]}>
+              <Text style={[styles.durationText, dark && styles.durationTextDark]}>
+                {shiftDuration(shift.start, shift.end)}
+              </Text>
+            </View>
+          )}
         </View>
         <Text style={[styles.shiftSite, dark && styles.shiftSiteDark]}>{assignmentDetails(shift).name}</Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
           <Text style={[styles.shiftRole, dark && styles.shiftRoleDark]}>{shift.role}</Text>
-          {cancelled ? <Text style={{ color: accentColor }}>Cancelled</Text> : isShiftRate(shift.pay_rate) && (
+          {cancelled ? <Text style={{ color: accentColor }}>Cancelled</Text> : !continuation && isShiftRate(shift.pay_rate) && (
             <Text style={[styles.shiftPay, dark && { color: "rgba(255,255,255,0.4)" }]}>
               · {estEarnings(shift.start, shift.end, shift.pay_rate)} est.
             </Text>
@@ -440,7 +440,9 @@ const styles = StyleSheet.create({
   shiftAccent: { width: 3, alignSelf: "stretch", borderRadius: 2, marginRight: 0 },
   rowDivider: { borderBottomWidth: 1, borderBottomColor: light.cardBorder },
   rowDividerDark: { borderBottomWidth: 1, borderBottomColor: "rgba(255,255,255,0.1)" },
-  shiftTime: { color: light.textSecondary, fontSize: 12.5, fontWeight: "500" },
+  allDays: { alignSelf: "flex-start", padding: 10, marginBottom: 12, borderRadius: 8, backgroundColor: light.chip },
+  timeRow: { flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" },
+  shiftTime: { flexShrink: 1, lineHeight: 18, color: light.textSecondary, fontSize: 12.5, fontWeight: "500" },
   shiftTimeDark: { color: "rgba(255,255,255,0.55)" },
   shiftSite: { color: light.text, fontSize: 15.5, fontWeight: "700", marginTop: 2 },
   shiftSiteDark: { color: "#fff" },

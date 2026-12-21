@@ -8,7 +8,7 @@ import { Avatar, avatarInitials } from "@/src/ui";
 import { api } from "@/src/api/client";
 import { useAuth } from "@/src/auth/AuthContext";
 import { tap } from "@/src/utils/haptics";
-import { startsIn } from "@/src/utils/format";
+import { formatShiftRange, startsIn } from "@/src/utils/format";
 import { deviceTimeZone, assignmentDetails } from "@/src/utils/assignment";
 import { light } from "@/src/theme/light";
 
@@ -17,11 +17,6 @@ function greetingLabel() {
   if (h < 12) return "Good Morning";
   if (h < 17) return "Good Afternoon";
   return "Good Evening";
-}
-
-function shiftTime(iso: string): string {
-  const d = new Date(iso);
-  return d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true }).replace(" ", " ");
 }
 
 function monthAbbrev(iso: string): string {
@@ -163,7 +158,7 @@ export default function Dashboard() {
                   <Text style={styles.assignRole}>{today.role}</Text>
                   <View style={styles.assignTimeRow}>
                     <Ionicons aria-hidden name="time-outline" size={13} color={light.textSecondary} />
-                    <Text style={styles.assignTime}>{shiftTime(today.start)} – {shiftTime(today.end)}</Text>
+                    <Text style={styles.assignTime}>{formatShiftRange(today.start, today.end, true)}</Text>
                   </View>
                 </View>
                 <View style={styles.assignRightCol}>
@@ -250,7 +245,7 @@ export default function Dashboard() {
                     <View style={{ flex: 1 }}>
                       <Text style={styles.shiftSite}>{s.project?.name || s.site?.name}</Text>
                       <Text style={styles.shiftRole}>{s.role}</Text>
-                      <Text style={styles.shiftTime}>{shiftTime(s.start)} – {shiftTime(s.end)}</Text>
+                      <Text style={styles.shiftTime}>{formatShiftRange(s.start, s.end)}</Text>
                     </View>
                     <View style={{ alignItems: "flex-end" }}>
                       <View style={styles.scheduledPill}>
@@ -368,7 +363,7 @@ const styles = StyleSheet.create({
   assignSite: { color: light.text, fontSize: 16, fontWeight: "700" },
   assignRole: { color: light.textSecondary, fontSize: 13, marginTop: 2 },
   assignTimeRow: { flexDirection: "row", alignItems: "center", gap: 5, marginTop: 8 },
-  assignTime: { color: light.textSecondary, fontSize: 13 },
+  assignTime: { flexShrink: 1, color: light.textSecondary, fontSize: 13 },
   assignRightCol: { alignItems: "flex-end" },
   upcomingPill: { flexDirection: "row", alignItems: "center", gap: 5 },
   upcomingDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: light.accentRed },

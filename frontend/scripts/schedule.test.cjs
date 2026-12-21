@@ -49,3 +49,15 @@ test("the next seven days cutoff is applied by the server on every marketplace p
   });
   assert.equal((await client.readMarketplace(first.id, first.end)).shifts[0].id, second.id);
 });
+
+test("a shift already in progress stays in the calendar query across pages", async () => {
+  const calls = [];
+  const client = setup(async path => {
+    calls.push(path);
+    return calls.length === 1 ? page : { shifts: [second], next_cursor: null };
+  });
+  await client.readSchedule("range=week", { overlap: true });
+  assert.deepEqual(calls, ["/schedule?overlap=true&range=week",
+    "/schedule?overlap=true&start=" + encodeURIComponent(first.start) +
+    "&end=" + encodeURIComponent(first.end) + "&after=a%2Fb"]);
+});

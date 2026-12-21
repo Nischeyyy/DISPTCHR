@@ -2071,6 +2071,7 @@ async def schedule(
     end: Optional[str] = None,
     time_zone: str = "UTC",
     after: InboxCursor = None,
+    overlap: bool = False,
 ):
     now = now_utc()
     if start is not None or end is not None:
@@ -2083,7 +2084,13 @@ async def schedule(
         end = now + timedelta(days=30)
     else:
         start, end = local_period(now, time_zone, week=True)
-    scope = {"user_id": user["id"], "start": {"$gte": iso(start), "$lt": iso(end)}}
+    # Calendar and timeclock views include assignments already in progress.
+    # Legacy start-date lists and weekly accounting still count each shift once.
+    scope = {"user_id": user["id"], "start": {"$lt": iso(end)}}
+    if overlap:
+        scope["end"] = {"$gt": iso(start)}
+    else:
+        scope["start"]["$gte"] = iso(start)
     query = await _upcoming_page(db.shifts, scope, after)
     rows = await db.shifts.find(query, {"_id": 0}).sort([("start", 1), ("id", 1)]).limit(201).to_list(201)
     shifts = rows[:200]

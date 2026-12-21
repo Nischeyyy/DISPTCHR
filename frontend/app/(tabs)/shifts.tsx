@@ -8,7 +8,7 @@ import { api } from "@/src/api/client";
 import { readMarketplace } from "@/src/api/schedule";
 import { assignmentDetails } from "@/src/utils/assignment";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
-import { formatShiftTime, formatDate, hoursBetween, formatCurrency, hourlyRate, isShiftRate } from "@/src/utils/format";
+import { formatShiftRange, formatDate, hoursBetween, formatCurrency, hourlyRate, isShiftRate } from "@/src/utils/format";
 import { success as hapticSuccess, impact as hapticImpact } from "@/src/utils/haptics";
 
 // ─── Light palette (matches Profile / Community / Wallet) ──────────────────
@@ -186,7 +186,7 @@ export default function OpenShifts() {
                   </View>
                   <Ionicons name={expanded ? "chevron-up" : "chevron-down"} size={18} color={C.textTertiary} />
                 </View>
-                <Text style={styles.itemTime}>{formatShiftTime(s.start)} – {formatShiftTime(s.end)}</Text>
+                <Text style={styles.itemTime}>{formatShiftRange(s.start, s.end)}</Text>
                 <View style={styles.metaRow}>
                   <Ionicons name="business-outline" size={14} color={C.textSecondary} />
                   <Text style={styles.itemSite}>{location.name}</Text>

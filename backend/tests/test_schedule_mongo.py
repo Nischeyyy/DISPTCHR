@@ -1635,6 +1635,34 @@ def test_access_grid_uses_one_transaction_for_permissions_revocations_and_audit(
     exercise(replica, monkeypatch, scenario)
 
 
+def test_guard_overnight_schedule_across_week_and_dst_boundary(replica, monkeypatch):
+    async def scenario(db):
+        # Toronto's Sunday is 23 hours long. Both midnight endpoints are exclusive
+        # for adjacent shifts, including those assigned to a different guard.
+        now = datetime(2027, 3, 14, 7, tzinfo=timezone.utc)
+        monkeypatch.setattr(server, "now_utc", lambda: now)
+        start, end = "2027-03-14T00:00:00-05:00", "2027-03-15T00:00:00-04:00"
+        night = await assign("a", "2027-03-13T23:00:00-05:00", "2027-03-14T05:00:00-04:00")
+        day = await assign("a", "2027-03-14T07:00:00-04:00", "2027-03-14T09:00:00-04:00")
+        await assign("b", "2027-03-13T23:00:00-05:00", "2027-03-14T05:00:00-04:00")
+        guard = {"id": "a"}
+        bounds = {"start": start, "end": end}
+        rows = (await server.schedule(guard, **bounds, overlap=True))["shifts"]
+        assert [s["id"] for s in rows] == [night["id"], day["id"]]
+        assert rows[0]["site"]["name"] == "Site"
+        assert [s["id"] for s in (await server.schedule(guard, **bounds))["shifts"]] == [day["id"]]
+        page = await server.schedule(guard, **bounds, overlap=True, after=night["id"])
+        assert [s["id"] for s in page["shifts"]] == [day["id"]]
+        stats = await server.schedule_stats(guard, "America/Toronto", sunday=True)
+        assert stats["week_hours"] == 2 and stats["week_earnings"] == 50
+
+        await assign("c", "2027-03-13T22:00:00-05:00", start)
+        await assign("c", end, "2027-03-15T03:00:00-04:00")
+        assert not (await server.schedule({"id": "c"}, **bounds, overlap=True))["shifts"]
+
+    exercise(replica, monkeypatch, scenario)
+
+
 def test_schedule_directory_scope_duration_and_calendar_across_pages(replica, monkeypatch):
     async def scenario(db):
         now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)

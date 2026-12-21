@@ -1,7 +1,20 @@
 import { api } from "./client";
 
+export type ScheduleShift = {
+  id: string;
+  start: string;
+  end: string;
+  status?: string;
+  role?: string;
+  instructions_acknowledged?: boolean;
+  pay_rate?: number | null;
+  project_id?: string | null;
+  project?: { name?: string } | null;
+  site?: { name?: string } | null;
+};
+
 type ShiftPage = {
-  shifts: { id: string; start: string; end: string; status?: string }[];
+  shifts: ScheduleShift[];
   next_cursor: string | null;
   range_start?: string;
   range_end?: string;
@@ -19,11 +32,12 @@ async function readPage(path: string, after?: string) {
 
 // A calendar, clock picker or dashboard needs the whole requested date range.
 // Pin the server's original boundaries even when the range was relative to now.
-export async function readSchedule(query: string) {
+export async function readSchedule(query: string, { overlap = false } = {}) {
   const shifts: ShiftPage["shifts"] = [];
   const seen = new Set<string>();
   let after: string | undefined;
-  let path = "/schedule?" + query;
+  const prefix = overlap ? "/schedule?overlap=true&" : "/schedule?";
+  let path = prefix + query;
   do {
     const page = await readPage(path, after);
     for (const row of page.shifts) {
@@ -33,7 +47,7 @@ export async function readSchedule(query: string) {
     }
     if (!page.next_cursor) return { shifts };
     if (!page.range_start || !page.range_end) throw new Error("Schedule dates are missing. Please refresh.");
-    path = "/schedule?start=" + encodeURIComponent(page.range_start) + "&end=" + encodeURIComponent(page.range_end);
+    path = prefix + "start=" + encodeURIComponent(page.range_start) + "&end=" + encodeURIComponent(page.range_end);
     after = page.next_cursor;
   } while (after);
   return { shifts };

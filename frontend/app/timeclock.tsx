@@ -10,7 +10,7 @@ import { theme } from "@/src/theme";
 import { Button } from "@/src/ui";
 import { api } from "@/src/api/client";
 import { checkClockChange, clockPhoto, clockTarget, onBreak, type ActiveClock, type ClockChange } from "@/src/api/timeclock";
-import { formatShiftTime } from "@/src/utils/format";
+import { formatShiftRange, formatShiftTime } from "@/src/utils/format";
 import { assignmentDetails, clockShift } from "@/src/utils/assignment";
 import { success as hapticSuccess, impact as hapticImpact } from "@/src/utils/haptics";
 import { locationSharingEnabled, trackingDisabled, sendDutyLocation, startDutyLocationTracking, stopDutyLocationTracking, trackingEnded } from "@/src/background/locationTracking";
@@ -82,7 +82,7 @@ export default function TimeClock() {
         const nowMs = Date.now();
         const from = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
         const to = new Date(nowMs + 8 * 24 * 60 * 60 * 1000).toISOString();
-        const schedule: any = await readSchedule(`start=${encodeURIComponent(from)}&end=${encodeURIComponent(to)}`);
+        const schedule: any = await readSchedule(`start=${encodeURIComponent(from)}&end=${encodeURIComponent(to)}`, { overlap: true });
         if (!cancelled) setCandidates(schedule.shifts || []);
       } catch (e: any) {
         if (!cancelled) setError(e.message || "Your assigned shift could not be loaded.");
@@ -402,7 +402,7 @@ export default function TimeClock() {
               <View style={{ flex: 1 }}>
                 <Text style={styles.shiftSite}>{assignmentDetails(assignedShift).name}</Text>
                 <Text style={styles.shiftMeta}>
-                  {assignedShift.role ? `${assignedShift.role} · ` : ""}{formatShiftTime(assignedShift.start)} – {formatShiftTime(assignedShift.end)}
+                  {assignedShift.role ? `${assignedShift.role} · ` : ""}{formatShiftRange(assignedShift.start, assignedShift.end, true)}
                 </Text>
               </View>
             </View>
