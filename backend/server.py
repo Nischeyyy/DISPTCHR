@@ -1234,7 +1234,7 @@ async def ensure_indexes():
         [("user_id", 1), ("request_id", 1)], unique=True,
         partialFilterExpression={"request_id": {"$type": "string"}},
     )
-    await db.sos_alerts.create_index([("status", 1), ("created_at", -1)])
+    await db.sos_alerts.create_index([("status", 1), ("created_at", -1), ("id", -1)])
     await db.shift_swaps.create_index("id", unique=True)
     await db.shift_swaps.create_index([("status", 1), ("start", 1)])
     await db.shift_swaps.create_index([("volunteer_id", 1), ("volunteered_at", -1), ("id", -1)])
@@ -5726,13 +5726,44 @@ async def list_sos_active(admin=Depends(require_admin)):
     return {"alerts": alerts}
 
 
-@api.get("/sos/history")
-async def sos_history(admin=Depends(require_admin)):
+class SOSHistoryRequest(BaseModel, extra="forbid"):
+    query: str = Field(default="", max_length=120)
+    response: Literal["all", "acknowledged", "direct"] = "all"
+    day: Optional[date] = None
+    before: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    limit: int = Field(default=25, ge=1, le=100, strict=True)
+
+
+@api.post("/sos/history/directory")
+async def resolved_sos_directory(body: SOSHistoryRequest, admin=Depends(require_admin)):
+    # Keep guard names, employee identifiers and message searches out of URLs.
     allowed_site_ids = await assigned_site_ids(admin, include_inactive=True)
     allowed_project_ids = await assigned_project_ids(admin, include_inactive=True)
     access = manager_record_filter(allowed_site_ids, allowed_project_ids, allow_unassigned=True)
-    alerts = await db.sos_alerts.find({**access, "status": "resolved"}, {"_id": 0, "request_id": 0}).sort("created_at", -1).to_list(100)
-    return {"alerts": alerts}
+    criteria = {}
+    if body.query.strip():
+        pattern = {"$regex": re.escape(body.query.strip()), "$options": "i"}
+        criteria["$or"] = [{key: pattern} for key in ("user_name", "employee_number", "message")]
+    if body.response != "all":
+        criteria["acknowledged_at"] = {"$ne": None} if body.response == "acknowledged" else None
+    if body.day:
+        if not 1901 <= body.day.year <= 9998:
+            raise HTTPException(422, "Select a valid alert date.")
+        start = datetime.combine(body.day, datetime.min.time(), SCHEDULE_ZONE)
+        criteria["created_at"] = {
+            "$gte": iso(start.astimezone(timezone.utc)),
+            "$lt": iso((start + timedelta(days=1)).astimezone(timezone.utc)),
+        }
+    alerts, cursor = await inbox.page(
+        db.sos_alerts, {**access, "status": "resolved"}, "created_at", body.limit, body.before,
+        {"_id": 0, "request_id": 0}, extra=criteria,
+    )
+    return {"alerts": alerts, "next_cursor": cursor}
+
+
+@api.get("/sos/history")
+async def sos_history(admin=Depends(require_admin), limit: InboxLimit = 100, before: InboxCursor = None):
+    return await resolved_sos_directory(SOSHistoryRequest(limit=limit, before=before), admin)
 
 
 async def update_sos(alert_id, admin, *, resolve):

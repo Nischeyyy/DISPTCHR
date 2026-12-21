@@ -28,6 +28,7 @@ from server import (
     [
         ("/api/admin/dashboard", "dashboard.view"),
         ("/api/sos/active", "sos.manage"),
+        ("/api/sos/history/directory", "sos.manage"),
         ("/api/ops/live-locations", "locations.view"),
         ("/api/admin/guards", "guards.manage"),
         ("/api/admin/sites", "sites.manage"),

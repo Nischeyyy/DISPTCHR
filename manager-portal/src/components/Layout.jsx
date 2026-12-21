@@ -3,9 +3,9 @@ import { Outlet, Link, useNavigate, useLocation } from 'react-router-dom';
 import { AlertTriangle, LogOut, X, PhoneCall } from 'lucide-react';
 import { NAV_GROUPS, workspaceNames } from './navigation.js';
 import { CollapsibleSidebar, MobileSidebar } from '@/components/ui/collapsible-sidebar';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { hasNewSos, isActiveSos } from '../domain/sosAlerts.js';
-import { api } from '../api/client.js';
+import { useSosFeed } from '../hooks/useSosFeed.js';
 import { hasManagerPermission, MANAGER_PERMISSIONS, workspaceAccessKey } from '../auth/permissions.js';
 
 function playAlarm() {
@@ -22,6 +22,7 @@ function playAlarm() {
       osc.frequency.setValueAtTime(660, ctx.currentTime + t + 0.15);
       gain.gain.setValueAtTime(0.18, ctx.currentTime + t);
       gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.28);
+      if (t === times[times.length - 1]) osc.onended = () => ctx.close().catch(() => {});
       osc.start(ctx.currentTime + t);
       osc.stop(ctx.currentTime + t + 0.3);
     });
@@ -32,10 +33,8 @@ export default function Layout({ user, company, monogram, logout }) {
   const navigate = useNavigate();
   const location = useLocation();
   const revision = user.work_locations_revision ?? 0;
-  const [sosResult, setSosResult] = useState(null);
   const [sosBannerDismissed, setSosBannerDismissed] = useState(false);
   const previousSos = useRef(new Set());
-  const [sosUnavailable, setSosUnavailable] = useState(false);
   const canUseSos = hasManagerPermission(user, MANAGER_PERMISSIONS.sos);
   const visibleNavGroups = NAV_GROUPS
     .map(group => ({ ...group, items: group.items.filter(item => hasManagerPermission(user, item.permission)) }))
@@ -54,7 +53,10 @@ export default function Layout({ user, company, monogram, logout }) {
     priorPage.current = { route: currentRouteKey, key: pageKey };
   }, [currentRouteKey, pageKey]);
 
-  const sosAlerts = canUseSos && sosResult?.revision === revision ? sosResult.alerts : null;
+  const scope = canUseSos ? JSON.stringify([user.id, revision]) : null;
+  const sosFeed = useSosFeed(scope);
+  const sosAlerts = useMemo(() => sosFeed.alerts?.filter(isActiveSos), [sosFeed.alerts]);
+  useEffect(() => { previousSos.current.clear(); }, [scope]);
   const sosCount = sosAlerts?.length ?? 0;
   useEffect(() => {
     if (!sosAlerts) return;
@@ -65,37 +67,13 @@ export default function Layout({ user, company, monogram, logout }) {
     previousSos.current = new Set(sosAlerts.map(alert => alert.id));
   }, [sosAlerts]);
 
-  useEffect(() => {
-    if (!canUseSos) {
-      setSosResult(null);
-      previousSos.current.clear();
-      setSosUnavailable(false);
-      return;
-    }
-    let cancelled = false;
-    let timer;
-    async function poll() {
-      try {
-        const data = await api.sosActive();
-        if (cancelled) return;
-        setSosResult({ revision, alerts: data.alerts.filter(isActiveSos) });
-        setSosUnavailable(false);
-      } catch {
-        if (!cancelled) setSosUnavailable(true);
-      }
-      if (!cancelled) timer = setTimeout(poll, 4000);
-    }
-    poll();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [canUseSos, revision]);
-
   let currentPageTitle;
   for (const group of visibleNavGroups) {
     const found = group.items.find(item => item.to === currentRouteKey);
     if (found) { currentPageTitle = found.label; break; }
   }
 
-  const onSosPage = location.pathname.includes('sos');
+  const onSosPage = currentRouteKey === 'sos';
   const showBanner = canUseSos && sosCount > 0 && !sosBannerDismissed && !onSosPage;
 
   const stageRef = useRef(null);
@@ -135,7 +113,7 @@ export default function Layout({ user, company, monogram, logout }) {
       {/* Main */}
       <div ref={stageRef} className="flex-1 flex flex-col overflow-hidden bg-white">
         {/* === GLOBAL SOS EMERGENCY BANNER === */}
-        {canUseSos && sosUnavailable && (
+        {canUseSos && sosFeed.error && !onSosPage && (
           <div role="alert" className="px-4 py-2 bg-amber-100 text-amber-950">
             SOS updates unavailable. Alerts may be out of date. Retrying automatically.
           </div>
@@ -202,7 +180,7 @@ export default function Layout({ user, company, monogram, logout }) {
             </div>
           )}
           {canViewCurrentPage ? (
-            <Outlet key={pageKey} context={{ workspaces: workspaceNames(visibleNavGroups), groups: visibleNavGroups, user }} />
+            <Outlet key={pageKey} context={{ workspaces: workspaceNames(visibleNavGroups), groups: visibleNavGroups, user, sosFeed: onSosPage && canUseSos ? sosFeed : undefined }} />
           ) : (
             <section className="max-w-2xl border border-amber-200 bg-amber-50 rounded-xl p-6">
               <h1 className="text-xl font-bold text-gray-900">Access not assigned</h1>

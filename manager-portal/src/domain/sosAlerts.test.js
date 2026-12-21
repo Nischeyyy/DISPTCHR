@@ -24,6 +24,8 @@ describe('SOS API contract', () => {
 
   it('only creates a map link for real coordinates', () => {
     expect(sosMapUrl({ latitude: 43.65, longitude: -79.38 })).toBe('https://maps.google.com/?q=43.65,-79.38');
+    expect(sosMapUrl({ latitude: 0, longitude: 0, location_available: false })).toBeNull();
+    expect(sosMapUrl({ latitude: 91, longitude: -79.38 })).toBeNull();
     expect(sosMapUrl({ latitude: null, longitude: null })).toBeNull();
     expect(sosMapUrl({ latitude: 43.65, longitude: null })).toBeNull();
   });

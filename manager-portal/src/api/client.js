@@ -173,7 +173,7 @@ export const api = {
 
   // SOS
   sosActive: () => request('GET', '/sos/active'),
-  sosHistory: () => request('GET', '/sos/history'),
+  sosHistory: (filters) => request('POST', '/sos/history/directory', filters),
   sosAck: (id) => request('POST', `/sos/${id}/acknowledge`),
   sosResolve: (id) => request('POST', `/sos/${id}/resolve`),
 

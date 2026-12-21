@@ -15,6 +15,7 @@ export function sosCreatedAt(alert) {
 }
 
 export function sosMapUrl(alert) {
-  if (!Number.isFinite(alert?.latitude) || !Number.isFinite(alert?.longitude)) return null;
+  if (alert?.location_available === false || !Number.isFinite(alert?.latitude) ||
+      !Number.isFinite(alert?.longitude) || Math.abs(alert.latitude) > 90 || Math.abs(alert.longitude) > 180) return null;
   return `https://maps.google.com/?q=${alert.latitude},${alert.longitude}`;
 }

@@ -881,6 +881,35 @@ def test_sos_concurrent_retry_ownership_and_response(replica, monkeypatch):
     exercise(replica, monkeypatch, scenario, real_inbox=True)
 
 
+def test_sos_history_paging_and_filters_stay_within_manager_scope(replica, monkeypatch):
+    async def scenario(db):
+        await db.sites.update_one({"id": "site"}, {"$set": {"assignment_scope": "selected", "manager_ids": ["manager"]}})
+        # Last half hour of the Toronto spring-forward day. Newest first, including timestamp ties.
+        row = {"status": "resolved", "site_id": "site", "created_at": "2026-03-09T03:30:00+00:00",
+               "user_name": "A+B", "employee_number": "GUARD-123", "message": "Gate check"}
+        await db.sos_alerts.insert_many([{**row, "id": f"sample-{n:03}"} for n in range(101)] + [
+            {**row, "id": "outside", "site_id": "other-site"},
+            {**row, "id": "pending", "status": "active"},
+            {**row, "id": "ack", "acknowledged_at": row["created_at"]},
+            {**row, "id": "tomorrow", "created_at": "2026-03-09T04:00:00+00:00"},
+        ])
+        request = server.SOSHistoryRequest(query="a+b", response="direct", day="2026-03-08", limit=100)
+        page = await server.resolved_sos_directory(request, ADMIN)
+        assert len(page["alerts"]) == 100 and page["next_cursor"] == "sample-001"
+        request.before = page["next_cursor"]
+        last = await server.resolved_sos_directory(request, ADMIN)
+        assert [r["id"] for r in last["alerts"]] == ["sample-000"] and last["next_cursor"] is None
+        for query in ("guard-123", "gate check"):
+            result = await server.resolved_sos_directory(
+                server.SOSHistoryRequest(query=query, response="acknowledged"), ADMIN)
+            assert [r["id"] for r in result["alerts"]] == ["ack"]
+        with pytest.raises(HTTPException) as denied:
+            await server.sos_history(ADMIN, before="outside")
+        assert denied.value.status_code == 404
+
+    exercise(replica, monkeypatch, scenario, real_inbox=True)
+
+
 def test_sos_failed_commit_leaves_no_partial_delivery(replica, monkeypatch):
     async def scenario(db):
         await db.users.insert_one({"id": "manager", "email": "manager@example.invalid", "role": "admin",
