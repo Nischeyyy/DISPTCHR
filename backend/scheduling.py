@@ -179,7 +179,7 @@ class ScheduleStore:
                 return False
         return bool(source.get("site_id") or source.get("project_id"))
 
-    async def claim(self, source_id, guard, session):
+    async def claim(self, source_id, guard, session, *, waitlist=False):
         source = await self.db.open_shifts.find_one({"id": source_id}, session=session)
         if not source:
             raise HTTPException(404, "Shift not found")
@@ -190,7 +190,12 @@ class ScheduleStore:
             raise HTTPException(409, "This assignment is no longer available")
         if not await self.available(guard, source["start"], source["end"], session):
             raise HTTPException(409, "This shift overlaps an existing assignment or the account is disabled")
-        if len(claimed) >= source["spots_available"]:
+        full = len(claimed) >= source["spots_available"]
+        if waitlist != full:
+            message = ("A spot opened. Review the shift before claiming it." if waitlist else
+                       "The last spot was taken. You can join the waitlist instead.")
+            raise HTTPException(409, message)
+        if full:
             await self.db.open_shifts.update_one(
                 {"id": source_id}, {"$addToSet": {"waitlist": guard}}, session=session)
             return None, source

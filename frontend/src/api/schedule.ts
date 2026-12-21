@@ -13,15 +13,27 @@ export type ScheduleShift = {
   site?: { name?: string } | null;
 };
 
-type ShiftPage = {
-  shifts: ScheduleShift[];
+type MarketplaceShift = ScheduleShift & {
+  urgent?: boolean;
+  spots_available: number;
+  claimed_count: number;
+  already_claimed: boolean;
+  on_waitlist: boolean;
+  waitlist_position?: number;
+  assigned_shift_id?: string | null;
+  assignment?: ScheduleShift & { instructions_revision: number };
+  can_cancel: boolean;
+};
+
+type ShiftPage<T extends ScheduleShift = ScheduleShift> = {
+  shifts: T[];
   next_cursor: string | null;
   range_start?: string;
   range_end?: string;
 };
 
-async function readPage(path: string, after?: string) {
-  const result = await api<ShiftPage>(path + (after ? "&after=" + encodeURIComponent(after) : ""));
+async function readPage<T extends ScheduleShift = ScheduleShift>(path: string, after?: string) {
+  const result = await api<ShiftPage<T>>(path + (after ? "&after=" + encodeURIComponent(after) : ""));
   if (!Array.isArray(result?.shifts) || !result.shifts.every(row => row?.id && row.start && row.end) ||
       (result.next_cursor !== null && (typeof result.next_cursor !== "string" || !result.next_cursor ||
         result.next_cursor === after || result.next_cursor !== result.shifts.at(-1)?.id))) {
@@ -55,5 +67,17 @@ export async function readSchedule(query: string, { overlap = false } = {}) {
 
 export function readMarketplace(after?: string, cutoff?: string) {
   const path = "/open-shifts?limit=20" + (cutoff ? "&to_date=" + encodeURIComponent(cutoff) : "");
-  return readPage(path, after);
+  return readPage<MarketplaceShift>(path, after);
+}
+
+export type PostingAction =
+  | { action: "claim" | "join_waitlist" | "leave_waitlist" }
+  | { action: "cancel_claim"; assignment_id: string; expected_revision: number };
+
+export async function changePosting(id: string, body: PostingAction) {
+  const endpoint = body.action === "claim" || body.action === "join_waitlist" ? "claim" : "cancel-claim";
+  const expected = body.action === "claim" ? "claimed" : body.action === "join_waitlist" ? "waitlisted" : "cancelled";
+  const result = await api<{ status: string }>("/open-shifts/" + encodeURIComponent(id) + "/" + endpoint,
+    { method: "POST", body });
+  if (result?.status !== expected) throw new Error("Check the latest shift before trying again.");
 }

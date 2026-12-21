@@ -523,10 +523,10 @@ class TestOpenShifts:
         target = next((s for s in shifts if not s["already_claimed"] and s["spots_available"] > s["claimed_count"]), None)
         assert target, "no available open shift"
         sid = target["id"]
-        r2 = session.post(f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=guard_headers)
+        r2 = session.post(f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=guard_headers, json={"action": "claim"})
         assert r2.status_code == 200
         body = r2.json()
-        assert body["status"] in ("claimed", "waitlisted")
+        assert body["status"] == "claimed"
         # verify appears in schedule as claimed_from_open
         r3 = session.get(f"{BASE_URL}/api/my-claims", headers=guard_headers)
         assert r3.status_code == 200
@@ -537,7 +537,7 @@ class TestOpenShifts:
         ), 200)
         covering_headers = {"Authorization": f"Bearer {covering_guard['access_token']}"}
         waitlisted = expect(session.post(
-            f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=covering_headers,
+            f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=covering_headers, json={"action": "join_waitlist"},
         ), 200)
         assert waitlisted["status"] == "waitlisted"
         for headers, is_owner in [(guard_headers, True), (covering_headers, False)]:
@@ -548,19 +548,29 @@ class TestOpenShifts:
             assert listing["assigned_shift_id"] == (body["shift_id"] if is_owner else None)
             assert listing["can_cancel"] is is_owner
             assert listing["on_waitlist"] is not is_owner
+            if is_owner:
+                assert listing["assignment"]["id"] == body["shift_id"]
+                assert "waitlist_position" not in listing
+            else:
+                assert listing["waitlist_position"] == 1 and "assignment" not in listing
             for record in [listing["site"], listing["project"]]:
                 assert not {"instructions", "manager_ids", "supervisor_phone", "contact_phone"} & record.keys()
         # duplicate claim should fail
-        r4 = session.post(f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=guard_headers)
-        assert r4.status_code == 400 or r4.json().get("status") == "waitlisted"
+        r4 = session.post(f"{BASE_URL}/api/open-shifts/{sid}/claim", headers=guard_headers, json={"action": "claim"})
+        assert r4.status_code == 400
         # Cancelling the claimed slot atomically promotes the waiting guard.
-        r5 = session.post(f"{BASE_URL}/api/open-shifts/{sid}/cancel-claim", headers=guard_headers)
+        cancel_url = f"{BASE_URL}/api/open-shifts/{sid}/cancel-claim"
+        assert session.post(cancel_url, headers=guard_headers).status_code == 409
+        r5 = session.post(cancel_url, headers=guard_headers, json={
+            "action": "cancel_claim", "assignment_id": body["shift_id"], "expected_revision": 0})
         assert r5.status_code == 200
         assert r5.json()["status"] == "cancelled"
         promoted = expect(session.get(f"{BASE_URL}/api/my-claims", headers=covering_headers), 200)
-        assert any(claim["claimed_from_open"] == sid for claim in promoted["claims"])
-        expect(session.post(f"{BASE_URL}/api/open-shifts/{sid}/cancel-claim", headers=covering_headers), 200)
-        assert session.post(f"{BASE_URL}/api/open-shifts/{sid}/cancel-claim", headers=covering_headers).status_code == 404
+        assignment = next(item for item in promoted["claims"] if item["claimed_from_open"] == sid)
+        assert session.post(cancel_url, headers=covering_headers, json={"action": "leave_waitlist"}).status_code == 409
+        cancel = {"action": "cancel_claim", "assignment_id": assignment["id"], "expected_revision": 0}
+        expect(session.post(cancel_url, headers=covering_headers, json=cancel), 200)
+        assert session.post(cancel_url, headers=covering_headers, json=cancel).status_code == 404
 
 
 # ---- shift swaps ----

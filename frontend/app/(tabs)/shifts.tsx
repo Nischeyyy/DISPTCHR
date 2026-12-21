@@ -1,12 +1,11 @@
 import { LoadingState } from "@/src/components/LoadingState";
 import { Alert } from "@/src/components/ui/alert";
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
-import { api } from "@/src/api/client";
-import { readMarketplace } from "@/src/api/schedule";
+import { changePosting, readMarketplace, type PostingAction } from "@/src/api/schedule";
 import { assignmentDetails } from "@/src/utils/assignment";
 import { errorMessage, LoadError } from "@/src/components/LoadError";
 import { formatShiftRange, formatDate, hoursBetween, formatCurrency, hourlyRate, isShiftRate } from "@/src/utils/format";
@@ -50,16 +49,19 @@ export default function OpenShifts() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [claiming, setClaiming] = useState<string | null>(null);
+  const sending = useRef(false);
+  const [notice, setNotice] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const nextSevenDaysOnly = Boolean(cutoff);
   const [loadError, setLoadError] = useState("");
 
 
-  const showToast = useCallback((message: string) => {
-    setToast(message);
-    setTimeout(() => setToast(null), 2500);
-  }, []);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 2500);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   const load = useCallback(async () => {
     const request = ++version.current;
@@ -82,6 +84,7 @@ export default function OpenShifts() {
   }, [load]));
 
   function changePage(next: string[]) {
+    setNotice("");
     setExpandedId(null);
     setData(null);
     setLoading(true);
@@ -95,37 +98,32 @@ export default function OpenShifts() {
     changePage([]);
   }
 
-  const claim = async (id: string) => {
+  async function respond(id: string, request: PostingAction) {
+    if (sending.current) return;
+    sending.current = true;
     hapticImpact();
     setClaiming(id);
+    setNotice("");
+    setToast(null);
     try {
-      const r: any = await api(`/open-shifts/${id}/claim`, { method: "POST" });
+      await changePosting(id, request);
       hapticSuccess();
-      showToast(r.status === "waitlisted" ? "Added to waitlist" : "Shift claimed");
-      await load();
-    } catch (e: any) {
-      showToast(e.message);
+      setToast({
+        claim: "Shift claimed", join_waitlist: "Added to waitlist",
+        leave_waitlist: "Left waitlist", cancel_claim: "Claim cancelled",
+      }[request.action]);
+    } catch (error) {
+      const known = error instanceof Error && "status" in error;
+      setNotice(known ? error.message : "Couldn’t confirm the change. Check your latest shifts before trying again.");
     } finally {
+      // The request may have committed even if its response was lost.
+      await load();
+      sending.current = false;
       setClaiming(null);
     }
-  };
+  }
 
-  const cancel = async (id: string, waitlist = false) => {
-    hapticImpact();
-    setClaiming(id);
-    try {
-      await api(`/open-shifts/${id}/cancel-claim`, { method: "POST" });
-      hapticSuccess();
-      showToast(waitlist ? "Left waitlist" : "Claim cancelled");
-      await load();
-    } catch (e: any) {
-      showToast(e.message);
-    } finally {
-      setClaiming(null);
-    }
-  };
-
-  const shifts: any[] = data?.shifts || [];
+  const shifts = data?.shifts ?? [];
   const busy = loading || refreshing || Boolean(claiming);
 
   return (
@@ -148,6 +146,15 @@ export default function OpenShifts() {
         <Text style={styles.swapLabel}>Shift swaps</Text>
         <Ionicons name="chevron-forward" size={17} color={C.textSecondary} />
       </Pressable>
+      {notice ? (
+        <View style={styles.notice}>
+          <Text accessibilityRole="alert" style={styles.noticeText}>{notice}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Dismiss shift update" hitSlop={10}
+            onPress={() => setNotice("")}>
+            <Ionicons name="close" size={20} color={C.text} />
+          </Pressable>
+        </View>
+      ) : null}
       {loading ? (
         <LoadingState title="Loading shifts" detail="Checking available shifts and assignments." />
       ) : loadError ? (
@@ -167,9 +174,11 @@ export default function OpenShifts() {
             {nextSevenDaysOnly ? "No open shifts in the next 7 days" : "No open shifts"}
           </Text>}
           {shifts.map((s) => {
-            const hrs = hoursBetween(s.start, s.end);
-            const location = assignmentDetails(s);
-            const spotsLeft = Math.max(0, s.spots_available - (s.claimed_count ?? s.claimed_by?.length ?? 0));
+            const assigned = s.assignment;
+            const shift = assigned ?? s;
+            const hrs = hoursBetween(shift.start, shift.end);
+            const location = assignmentDetails(shift);
+            const spotsLeft = Math.max(0, s.spots_available - s.claimed_count);
             const claimed = s.already_claimed;
             const waitlisted = s.on_waitlist;
             const expanded = expandedId === s.id;
@@ -182,19 +191,20 @@ export default function OpenShifts() {
               >
                 <View style={styles.itemHeader}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, flexWrap: "wrap" }}>
-                    <Text style={styles.itemDate}>{formatDate(s.start)}</Text>
+                    <Text style={styles.itemDate}>{formatDate(shift.start)}</Text>
                     {s.urgent && <UrgentBadge />}
                   </View>
                   <Ionicons name={expanded ? "chevron-up" : "chevron-down"} size={18} color={C.textTertiary} />
                 </View>
-                <Text style={styles.itemTime}>{formatShiftRange(s.start, s.end)}</Text>
+                <Text style={styles.itemTime}>{formatShiftRange(shift.start, shift.end)}</Text>
                 <View style={styles.metaRow}>
                   <Ionicons name="business-outline" size={14} color={C.textSecondary} />
                   <Text style={styles.itemSite}>{location.name}</Text>
                 </View>
                 <View style={styles.metaRow}>
                   <Ionicons name="shield-outline" size={14} color={C.textSecondary} />
-                  <Text style={styles.itemMeta}>{s.role} · {hrs}h · {spotsLeft} spot{spotsLeft !== 1 ? "s" : ""}</Text>
+                  <Text style={styles.itemMeta}>{shift.role} · {hrs}h · {claimed ? "Your shift" : waitlisted && s.waitlist_position
+                    ? "Waitlist position " + s.waitlist_position : spotsLeft + (spotsLeft === 1 ? " spot" : " spots")}</Text>
                 </View>
 
                 {expanded && (
@@ -206,7 +216,7 @@ export default function OpenShifts() {
                     </View>
                     <View style={styles.detailRow}>
                       <Ionicons name="cash-outline" size={14} color={C.textSecondary} />
-                      <Text style={styles.detailText}>{hourlyRate(s.pay_rate)}{isShiftRate(s.pay_rate) && " · Est. " + formatCurrency(hrs * s.pay_rate)}</Text>
+                      <Text style={styles.detailText}>{hourlyRate(shift.pay_rate)}{isShiftRate(shift.pay_rate) && " · Est. " + formatCurrency(hrs * shift.pay_rate)}</Text>
                     </View>
                   </View>
                 )}
@@ -214,7 +224,7 @@ export default function OpenShifts() {
                 <View style={styles.claimWrap}>
                   {waitlisted ? (
                     <View>
-                      <Pressable testID={`leave-waitlist-${s.id}`} onPress={() => cancel(s.id, true)} disabled={busy} style={styles.primaryBtn}>
+                      <Pressable testID={`leave-waitlist-${s.id}`} accessibilityRole="button" onPress={() => respond(s.id, { action: "leave_waitlist" })} disabled={busy} style={styles.primaryBtn}>
                         {claiming === s.id ? (
                           <ActivityIndicator color="#fff" size="small" />
                         ) : (
@@ -231,19 +241,25 @@ export default function OpenShifts() {
                         <Ionicons name="checkmark" size={18} color="#fff" />
                         <Text style={styles.primaryText}>View claimed shift</Text>
                       </Pressable>
-                      {s.can_cancel !== false && <Pressable testID={`cancel-claim-${s.id}`} disabled={busy}
-                        onPress={() => Alert.alert("Cancel this claim?", location.name + " · " + formatDate(s.start), [
+                      {s.can_cancel && assigned && assigned.id === s.assigned_shift_id && <Pressable testID={`cancel-claim-${s.id}`} disabled={busy}
+                        accessibilityRole="button" onPress={() => Alert.alert("Cancel this claim?",
+                          location.name + " · " + formatDate(assigned.start) + "\n" +
+                          formatShiftRange(assigned.start, assigned.end) + "\nThis spot may go to someone on the waitlist.", [
                           { text: "Keep shift", style: "cancel" },
-                          { text: "Cancel claim", style: "destructive", onPress: () => cancel(s.id) },
+                          { text: "Cancel claim", style: "destructive", onPress: () => respond(s.id, {
+                            action: "cancel_claim", assignment_id: assigned.id, expected_revision: assigned.instructions_revision,
+                          }) },
                         ])} style={styles.cancelLink}>
                         <Text style={styles.cancelLinkText}>Cancel claim</Text>
                       </Pressable>}
                     </View>
-                  ) : !isShiftRate(s.pay_rate) ? (
+                  ) : !isShiftRate(shift.pay_rate) ? (
                     <Text style={styles.itemMeta}>Contact your manager to confirm the rate before claiming.</Text>
                   ) : (
                     <View>
-                      <Pressable testID={`claim-${s.id}`} onPress={() => claim(s.id)} disabled={busy} style={styles.primaryBtn}>
+                      {spotsLeft === 0 && <Text style={styles.waitlistHelp}>If a spot opens and you’re available, you’ll be assigned automatically.</Text>}
+                      <Pressable testID={`claim-${s.id}`} accessibilityRole="button"
+                        onPress={() => respond(s.id, { action: spotsLeft > 0 ? "claim" : "join_waitlist" })} disabled={busy} style={styles.primaryBtn}>
                         {claiming === s.id ? (
                           <ActivityIndicator color="#fff" size="small" />
                         ) : (
@@ -291,7 +307,7 @@ export default function OpenShifts() {
       )}
       {toast && (
         <View testID="toast" style={styles.toast}>
-          <Text style={styles.toastText}>{toast}</Text>
+          <Text accessibilityLiveRegion="polite" style={styles.toastText}>{toast}</Text>
         </View>
       )}
     </SafeAreaView>
@@ -314,6 +330,10 @@ const styles = StyleSheet.create({
     alignItems: "center", justifyContent: "center", marginTop: 2,
     shadowColor: "#000", shadowOpacity: 0.05, shadowRadius: 4, shadowOffset: { width: 0, height: 1 },
   },
+  notice: { marginHorizontal: 20, marginBottom: 12, padding: 14, borderRadius: 12, flexDirection: "row",
+    alignItems: "center", gap: 10, backgroundColor: "#FFF2CF" },
+  noticeText: { flex: 1, color: "#653C03", fontSize: 14, lineHeight: 20 },
+  waitlistHelp: { color: C.textSecondary, fontSize: 13, lineHeight: 18, marginBottom: 10 },
   card: {
     backgroundColor: C.card, borderRadius: 18, padding: 18, marginBottom: 14,
     shadowColor: "#000", shadowOpacity: 0.05, shadowRadius: 6, shadowOffset: { width: 0, height: 2 },

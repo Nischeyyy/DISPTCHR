@@ -2229,44 +2229,77 @@ async def list_open_shifts(
     assignments = {row["claimed_from_open"]: row async for row in db.shifts.find(
         {"user_id": user["id"], "claimed_from_open": {"$in": [s["id"] for s in shifts]},
          "status": {"$ne": "cancelled"}},
-        {"_id": 0, "id": 1, "status": 1, "claimed_from_open": 1},
+        {"_id": 0, "id": 1, "status": 1, "claimed_from_open": 1, "instructions_revision": 1,
+         "site_id": 1, "project_id": 1, "start": 1, "end": 1, "role": 1, "pay_rate": 1},
     )}
+    # A manager may have edited an individual assignment since the original
+    # posting. Confirm a cancellation against the guard's actual shift.
+    await add_guard_locations(db, list(assignments.values()), marketplace=True)
     for s in shifts:
         claimed = s.pop("claimed_by", None) or []
         s["already_claimed"] = user["id"] in claimed
         own = assignments.get(s["id"]) or {}
         s["assigned_shift_id"] = own.get("id")
-        s["can_cancel"] = own.get("status") == "scheduled"
+        if own and s["already_claimed"]:
+            own.setdefault("instructions_revision", 0)
+            s["assignment"] = own
+        s["can_cancel"] = s["already_claimed"] and own.get("status") == "scheduled"
         s["claimed_count"] = len(claimed)
-        s["on_waitlist"] = user["id"] in (s.pop("waitlist", None) or [])
+        waiting = s.pop("waitlist", None) or []
+        s["on_waitlist"] = user["id"] in waiting
+        if s["on_waitlist"]:
+            s["waitlist_position"] = waiting.index(user["id"]) + 1
     return {"shifts": shifts, "next_cursor": next_cursor}
 
 
+class ClaimShiftIn(BaseModel, extra="forbid"):
+    action: Literal["claim", "join_waitlist"]
+
+
+class LeaveWaitlistIn(BaseModel, extra="forbid"):
+    action: Literal["leave_waitlist"]
+
+
+class CancelClaimIn(ShiftRevisionIn, extra="forbid"):
+    action: Literal["cancel_claim"]
+    assignment_id: str = Field(min_length=1, max_length=100)
+
+
 @api.post("/open-shifts/{shift_id}/claim")
-async def claim_shift(shift_id: str, user=Depends(get_current_user)):
-    assigned, _ = await schedules.run(lambda session: schedules.claim(shift_id, user["id"], session))
+async def claim_shift(shift_id: str, body: Optional[ClaimShiftIn] = None, user=Depends(get_current_user)):
+    if body is None:
+        raise HTTPException(409, "Refresh or update the Guard app before claiming a shift.")
+    assigned, _ = await schedules.run(lambda session: schedules.claim(
+        shift_id, user["id"], session, waitlist=body.action == "join_waitlist"))
     if not assigned:
         return {"status": "waitlisted"}
     return {"status": "claimed", "shift_id": assigned}
 
 
 @api.post("/open-shifts/{shift_id}/cancel-claim")
-async def cancel_claim(shift_id: str, user=Depends(get_current_user)):
+async def cancel_claim(shift_id: str, body: CancelClaimIn | LeaveWaitlistIn | None = None,
+                       user=Depends(get_current_user)):
+    if body is None:
+        raise HTTPException(409, "Refresh or update the Guard app before changing your claim or waitlist place.")
+
     async def cancel(session):
         source = await db.open_shifts.find_one(
             {"id": shift_id, "$or": [{"claimed_by": user["id"]}, {"waitlist": user["id"]}]}, session=session)
         if not source:
             raise HTTPException(404, "Claim or waitlist entry not found")
-        if user["id"] in (source.get("claimed_by") or []):
-            assigned = await db.shifts.find_one({"user_id": user["id"], "claimed_from_open": shift_id},
-                                                {"id": 1}, session=session)
-            if assigned:
-                await schedules.check_clock(assigned["id"], session)
-            removed = await db.shifts.find_one_and_delete(
-                {"user_id": user["id"], "claimed_from_open": shift_id, "status": "scheduled"}, session=session)
-            if not removed:
-                raise HTTPException(409, "Only a scheduled claim can be cancelled")
-            await schedules.cancel_swaps(removed["id"], session)
+        claimed = user["id"] in (source.get("claimed_by") or [])
+        if body.action == "leave_waitlist":
+            if claimed:
+                raise HTTPException(409, "You now have this shift. Review the assignment before cancelling.")
+        else:
+            match = {"id": body.assignment_id, "user_id": user["id"], "claimed_from_open": shift_id,
+                     "status": "scheduled", "instructions_revision": body.expected_revision or {"$in": [None, 0]}}
+            if not claimed or not await db.shifts.find_one(match, {"_id": 1}, session=session):
+                raise HTTPException(409, "This assignment changed. Review the latest shift before cancelling.")
+            await schedules.check_clock(body.assignment_id, session)
+            if not (await db.shifts.delete_one(match, session=session)).deleted_count:
+                raise HTTPException(409, "This assignment changed. Refresh your shifts.")
+            await schedules.cancel_swaps(body.assignment_id, session)
         return await schedules.release(shift_id, user["id"], session)
 
     await schedules.run(cancel)
@@ -4469,6 +4502,8 @@ async def check_calendar_location(shift, session):
                                              "status": {"$in": ["active", "planned"]}}, session=session)
         if not record or (site and record.get("site_id") != site):
             raise HTTPException(409, "Select an active or planned assignment.")
+        if not record.get("start_date") or not record.get("end_date"):
+            raise HTTPException(422, "Set the assignment dates before scheduling shifts.")
         first = parse_datetime_utc(shift["start"]).astimezone(SCHEDULE_ZONE).date().isoformat()
         last = (parse_datetime_utc(shift["end"]) - timedelta(microseconds=1)).astimezone(SCHEDULE_ZONE).date().isoformat()
         if first < record["start_date"] or last > record["end_date"]:
@@ -4672,6 +4707,9 @@ async def admin_list_open_shifts(admin=Depends(require_admin), page: SchedulePag
 async def admin_create_open_shift(body: AdminCreateOpenShiftIn, admin=Depends(require_admin)):
     body.start, body.end = validate_shift_interval(body.start, body.end)
     await require_manager_assignment_access(admin, body.site_id, body.project_id)
+    if parse_datetime_utc(body.end) <= scheduling.claim_time():
+        raise HTTPException(422, "Open shifts must end in the future.")
+    await check_calendar_location(body.model_dump(), None)
     shift = {"id": str(uuid.uuid4()), **body.model_dump(), "posted_at": iso(now_utc()), "claimed_by": [], "waitlist": [], "posted_by": admin["id"]}
     await db.open_shifts.insert_one(shift); shift.pop("_id", None)
     return shift

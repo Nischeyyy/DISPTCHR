@@ -25,6 +25,15 @@ from scheduling import ScheduleStore
 pytestmark = pytest.mark.skipif(os.getenv("DISPTCHR_SCHEDULE_TESTS") != "1",
                                 reason="Requires a local mongod executable")
 ADMIN = {"id": "manager"}
+CLAIM = server.ClaimShiftIn(action="claim")
+JOIN = server.ClaimShiftIn(action="join_waitlist")
+LEAVE = server.LeaveWaitlistIn(action="leave_waitlist")
+
+
+def cancel_request(assignment_id, revision=0):
+    return server.CancelClaimIn(action="cancel_claim", assignment_id=assignment_id, expected_revision=revision)
+
+
 START, END = "2026-12-10T08:00:00-05:00", "2026-12-10T16:00:00-05:00"
 
 
@@ -168,7 +177,7 @@ def test_concurrent_managers_and_guard_claim(replica, monkeypatch):
     async def scenario(db):
         source = await open_shift()
         tasks = [assign("a", manager={"id": str(i)}) for i in range(8)]
-        tasks.append(server.claim_shift(source["id"], {"id": "a"}))
+        tasks.append(server.claim_shift(source["id"], CLAIM, {"id": "a"}))
         results = await asyncio.gather(*tasks, return_exceptions=True)
         assert sum(isinstance(result, dict) for result in results) == 1
         assert sum(isinstance(r, HTTPException) and r.status_code == 409 for r in results) == 8
@@ -210,9 +219,9 @@ def test_independent_workers_and_legacy_offsets(replica, monkeypatch):
 def test_swap_conflict_rollback_and_open_claim_transfer(replica, monkeypatch):
     async def scenario(db):
         source = await open_shift()
-        claimed = await server.claim_shift(source["id"], {"id": "a"})
+        claimed = await server.claim_shift(source["id"], CLAIM, {"id": "a"})
         shift_id = claimed["shift_id"]
-        await server.claim_shift(source["id"], {"id": "b"})
+        await server.claim_shift(source["id"], JOIN, {"id": "b"})
         swap = await server.request_swap(shift_id, server.SwapRequestIn(), {"id": "a", "full_name": "A"})
         await server.volunteer_swap(swap["id"], {"id": "b", "full_name": "B"})
         blocking = await assign("b")
@@ -229,7 +238,7 @@ def test_swap_conflict_rollback_and_open_claim_transfer(replica, monkeypatch):
         assert moved["instructions_revision"] == 1 and not moved["instructions_acknowledged"]
         assert "instructions_acknowledged_at" not in moved
         assert await db.open_shifts.find_one({"claimed_by": ["b"], "waitlist": []})
-        await server.cancel_claim(source["id"], {"id": "b"})
+        await server.cancel_claim(source["id"], cancel_request(shift_id, 1), {"id": "b"})
         assert await db.shifts.count_documents({}) == 0
     exercise(replica, monkeypatch, scenario)
 
@@ -316,18 +325,71 @@ def test_on_duty_shift_cannot_be_swapped_deleted_or_reassigned(replica, monkeypa
     exercise(replica, monkeypatch, scenario)
 
 
+def test_stale_marketplace_actions_never_change_the_guards_intent(replica, monkeypatch):
+    async def scenario(db):
+        monkeypatch.setattr(server, "now_utc", scheduling.claim_time)
+        source = await open_shift()
+        sid = source["id"]
+        owner, other = {"id": "a"}, {"id": "b"}
+
+        async def conflict(task):
+            with pytest.raises(HTTPException) as refused:
+                await task
+            assert refused.value.status_code == 409
+
+        await conflict(server.claim_shift(sid, JOIN, other))
+        first = await server.claim_shift(sid, CLAIM, owner)
+        await conflict(server.claim_shift(sid, CLAIM, other))
+        assert await db.open_shifts.find_one({"id": sid, "claimed_by": ["a"], "waitlist": []})
+        await server.claim_shift(sid, JOIN, other)
+        await server.cancel_claim(sid, LEAVE, other)
+        assert await db.open_shifts.find_one({"id": sid, "claimed_by": ["a"], "waitlist": []})
+        await server.claim_shift(sid, JOIN, other)
+        await server.cancel_claim(sid, cancel_request(first["shift_id"]), owner)
+        # A second device still shows the promoted guard a leave-waitlist button.
+        await conflict(server.cancel_claim(sid, LEAVE, other))
+        await conflict(server.cancel_claim(sid, None, other))
+        promoted = await db.shifts.find_one({"user_id": "b"})
+        remove = cancel_request(promoted["id"])
+        await server.admin_update_shift(promoted["id"], server.AdminUpdateShiftIn(
+            expected_revision=0, role="New post", pay_rate=29), ADMIN)
+        await conflict(server.cancel_claim(sid, remove, other))
+        listing = (await server.list_open_shifts(other))["shifts"][0]
+        actual = listing["assignment"]
+        assert actual["instructions_revision"] == 1 and actual["role"] == "New post" and actual["pay_rate"] == 29
+        assert "assignment" not in (await server.list_open_shifts(owner))["shifts"][0]
+        remove = cancel_request(actual["id"], 1)
+        await server.cancel_claim(sid, remove, other)
+        newer = await server.claim_shift(sid, CLAIM, other)
+        await conflict(server.cancel_claim(sid, remove, other))
+        assert await db.shifts.find_one({"id": newer["shift_id"], "user_id": "b"})
+        assert await db.open_shifts.find_one({"id": sid, "claimed_by": ["b"], "waitlist": []})
+        await db.projects.insert_one({"id": "future", "assignment_scope": "all", "active": True,
+                                      "status": "planned", "start_date": "2026-12-11", "end_date": "2026-12-12"})
+        with pytest.raises(HTTPException) as outside:
+            await server.admin_create_open_shift(server.AdminCreateOpenShiftIn(
+                project_id="future", start=START, end=END, pay_rate=25), ADMIN)
+        assert outside.value.status_code == 422 and "within" in outside.value.detail
+        monkeypatch.setattr(scheduling, "claim_time", lambda: datetime(2026, 12, 11, tzinfo=timezone.utc))
+        with pytest.raises(HTTPException) as expired:
+            await open_shift()
+        assert expired.value.status_code == 422
+    exercise(replica, monkeypatch, scenario)
+
+
 def test_waitlist_skips_conflict_and_releases_cancelled_claim(replica, monkeypatch):
     async def scenario(db):
         source = await open_shift()
-        claim = await server.claim_shift(source["id"], {"id": "a"})
+        claim = await server.claim_shift(source["id"], CLAIM, {"id": "a"})
         for uid in "bc":
-            assert await server.claim_shift(source["id"], {"id": uid}) == {"status": "waitlisted"}
+            assert await server.claim_shift(source["id"], JOIN, {"id": uid}) == {"status": "waitlisted"}
         await assign("b")
         await server.admin_update_shift(claim["shift_id"], server.AdminUpdateShiftIn(expected_revision=0, status="cancelled"), ADMIN)
         assert await db.open_shifts.find_one({"claimed_by": ["c"], "waitlist": []})
         assert await db.shifts.count_documents({"claimed_from_open": source["id"]}) == 1
-        await server.cancel_claim(source["id"], {"id": "c"})
-        assert (await server.claim_shift(source["id"], {"id": "a"}))["status"] == "claimed"
+        promoted = await db.shifts.find_one({"user_id": "c"})
+        await server.cancel_claim(source["id"], cancel_request(promoted["id"]), {"id": "c"})
+        assert (await server.claim_shift(source["id"], CLAIM, {"id": "a"}))["status"] == "claimed"
     exercise(replica, monkeypatch, scenario)
 
 
@@ -531,19 +593,19 @@ def test_closed_locations_and_expired_shifts_cannot_be_claimed_or_promoted(repli
     async def scenario(db):
         monkeypatch.setattr(server, "now_utc", scheduling.claim_time)
         source = await open_shift()
-        await server.claim_shift(source["id"], {"id": "a"})
-        await server.claim_shift(source["id"], {"id": "b"})
+        original = await server.claim_shift(source["id"], CLAIM, {"id": "a"})
+        await server.claim_shift(source["id"], JOIN, {"id": "b"})
         await db.sites.update_one({"id": "site"}, {"$set": {"active": False}})
         assert (await server.list_open_shifts({"id": "c"}))["shifts"] == []
         with pytest.raises(HTTPException) as rejected:
-            await server.claim_shift(source["id"], {"id": "c"})
+            await server.claim_shift(source["id"], CLAIM, {"id": "c"})
         assert rejected.value.status_code == 409
-        await server.cancel_claim(source["id"], {"id": "a"})
+        await server.cancel_claim(source["id"], cancel_request(original["shift_id"]), {"id": "a"})
         assert not await db.shifts.find_one({"user_id": "b"})
         await db.sites.update_one({"id": "site"}, {"$set": {"active": True}})
         monkeypatch.setattr(scheduling, "claim_time", lambda: datetime(2026, 12, 11, tzinfo=timezone.utc))
         with pytest.raises(HTTPException) as expired:
-            await server.claim_shift(source["id"], {"id": "c"})
+            await server.claim_shift(source["id"], CLAIM, {"id": "c"})
         assert expired.value.status_code == 409
     exercise(replica, monkeypatch, scenario)
 
@@ -714,9 +776,9 @@ def test_reminder_follows_waitlist_promotion_and_approved_swap(replica, monkeypa
         monkeypatch.setattr(scheduling, "claim_time", lambda: datetime.now(timezone.utc))
         source = await server.admin_create_open_shift(server.AdminCreateOpenShiftIn(
             start=start.isoformat(), end=(start + timedelta(hours=2)).isoformat(), site_id="site", pay_rate=25), ADMIN)
-        await server.claim_shift(source["id"], {"id": "a"})
-        await server.claim_shift(source["id"], {"id": "b"})
-        await server.cancel_claim(source["id"], {"id": "a"})
+        original = await server.claim_shift(source["id"], CLAIM, {"id": "a"})
+        await server.claim_shift(source["id"], JOIN, {"id": "b"})
+        await server.cancel_claim(source["id"], cancel_request(original["shift_id"]), {"id": "a"})
         promoted = await db.shifts.find_one({"user_id": "b"})
         swap = await server.request_swap(promoted["id"], server.SwapRequestIn(), {"id": "b", "full_name": "B"})
         await server.volunteer_swap(swap["id"], {"id": "c", "full_name": "C"})
@@ -761,7 +823,7 @@ def test_incomplete_shift_rate_keeps_hours_without_offering_unknown_pay(replica,
         source = await open_shift()
         await db.open_shifts.update_one({"id": source["id"]}, {"$unset": {"pay_rate": ""}})
         with pytest.raises(HTTPException) as conflict:
-            await server.claim_shift(source["id"], {"id": "b"})
+            await server.claim_shift(source["id"], CLAIM, {"id": "b"})
         assert conflict.value.status_code == 409
         assert not await db.shifts.find_one({"user_id": "b"})
         for rate in [None, "25", -1, 0, 25]:
@@ -1284,10 +1346,10 @@ def test_shift_notice_rollback_and_stale_manager_conflict(replica, monkeypatch):
 def test_waitlist_and_swap_receipts_follow_actual_assignment(replica, monkeypatch):
     async def scenario(db):
         source = await open_shift()
-        await server.claim_shift(source["id"], {"id": "a"})
-        await server.claim_shift(source["id"], {"id": "b"})
+        original = await server.claim_shift(source["id"], CLAIM, {"id": "a"})
+        await server.claim_shift(source["id"], JOIN, {"id": "b"})
         assert not await db.notifications.find_one({"user_id": "b"})
-        await server.cancel_claim(source["id"], {"id": "a"})
+        await server.cancel_claim(source["id"], cancel_request(original["shift_id"]), {"id": "a"})
         promoted = await db.shifts.find_one({"user_id": "b"})
         assert await db.notifications.find_one({"user_id": "b", "title": "Waitlist spot confirmed",
                                                 "shift_id": promoted["id"]})

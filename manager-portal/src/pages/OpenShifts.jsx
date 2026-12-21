@@ -14,7 +14,7 @@ import Modal from '../components/Modal.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import LoadFailure from '../components/LoadFailure.jsx';
 import { Briefcase, Plus, Trash2, Users } from 'lucide-react';
-import { format, parseISO } from 'date-fns';
+import { format, isSameDay, parseISO } from 'date-fns';
 import { openShiftPayload, shiftLocation } from '../domain/adminForms.js';
 
 const EMPTY = { site_id: '', project_id: '', start: '', end: '', role: 'Security Guard', pay_rate: '', spots_available: 1, urgent: false };
@@ -33,7 +33,9 @@ export default function OpenShifts() {
   };
 
   async function handleSave(e) {
-    e.preventDefault(); setSaving(true); setError('');
+    e.preventDefault();
+    if (saving) return;
+    setSaving(true); setError('');
     if (!form.site_id && !form.project_id) { setError('Select a permanent site or a temporary assignment.'); setSaving(false); return; }
     try {
       await api.createOpenShift(openShiftPayload(form));
@@ -43,7 +45,8 @@ export default function OpenShifts() {
 
   async function handleDelete(id) {
     if (!confirm('Remove this open shift?')) return;
-    try { await api.deleteOpenShift(id); await load(); } catch (err) { alert(err.message); }
+    try { await api.deleteOpenShift(id); } catch (err) { alert(err.message); }
+    await load();
   }
 
   const siteMap = Object.fromEntries(sites.map(s => [s.id, s]));
@@ -78,17 +81,24 @@ export default function OpenShifts() {
                     <p className="text-xs text-gray-500 uppercase tracking-widest mt-1 font-mono">{s.role}</p>
                     {s.project_id && s.site_id && <p className="text-xs text-blue-600 mt-1">{siteMap[s.site_id]?.name || s.site?.name}</p>}
                   </div>
-                  <button aria-label="Remove open shift" onClick={() => handleDelete(s.id)} className="text-gray-400 hover:text-red-500 p-1 rounded transition-colors bg-gray-50 hover:bg-red-50"><Trash2 size={16} /></button>
+                  {!s.claimed_by?.length && !s.waitlist?.length && (
+                    <button aria-label="Remove open shift" onClick={() => handleDelete(s.id)} className="text-gray-400 hover:text-red-500 p-1 rounded transition-colors bg-gray-50 hover:bg-red-50"><Trash2 size={16} /></button>
+                  )}
                 </div>
                 <div className="text-sm space-y-1 text-gray-600 bg-gray-50 p-3 rounded-lg border border-gray-100">
                   <p className="font-medium text-gray-900">{s.start ? format(parseISO(s.start), 'MMM d, yyyy') : '—'}</p>
-                  <p>{s.start ? format(parseISO(s.start), 'HH:mm') : '—'} → {s.end ? format(parseISO(s.end), 'HH:mm') : '—'}</p>
+                  <p>{s.start ? format(parseISO(s.start), 'HH:mm') : '—'} → {s.end ? format(parseISO(s.end),
+                    s.start && isSameDay(parseISO(s.start), parseISO(s.end)) ? 'HH:mm' : 'MMM d, yyyy · HH:mm') : '—'}</p>
                   {s.pay_rate != null && <p className="text-green-600 font-medium pt-1">${s.pay_rate}/hr</p>}
                 </div>
                 <div className="flex items-center gap-2 text-xs font-medium bg-blue-50 text-blue-700 px-3 py-1.5 rounded-full w-fit">
                   <Users size={14} />
                   <span>{s.claimed_by?.length || 0} / {s.spots_available || 1} claimed</span>
+                  {s.waitlist?.length > 0 && <span>· {s.waitlist.length} waiting</span>}
                 </div>
+                {(s.claimed_by?.length > 0 || s.waitlist?.length > 0) && (
+                  <p className="text-xs text-gray-600">This posting can only be removed once all claims and waitlist entries are cleared.</p>
+                )}
                 {s.claimed_by?.length > 0 && (
                   <div className="space-y-1.5 pt-2 border-t border-gray-100">
                     <p className="text-xs text-gray-400 uppercase tracking-wider font-semibold">Claimed by</p>
@@ -97,7 +107,7 @@ export default function OpenShifts() {
                         <div className="w-5 h-5 rounded-full bg-gray-200 flex items-center justify-center text-[10px] font-bold">
                            {(guardMap[uid]?.full_name || '?')[0].toUpperCase()}
                         </div>
-                        {guardMap[uid]?.full_name || uid}
+                        {guardMap[uid]?.full_name || 'Guard unavailable'}
                       </div>
                     ))}
                   </div>
@@ -119,9 +129,9 @@ export default function OpenShifts() {
               <p className="col-span-2 text-xs text-gray-500">Times shown in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
               <div><FloatingLabelInput label="Start" type="datetime-local" value={form.start} onChange={f('start')} required /></div>
               <div><FloatingLabelInput label="End" type="datetime-local" value={form.end} onChange={f('end')} required /></div>
-              <div><FloatingLabelInput label="Role" value={form.role} onChange={f('role')} /></div>
+              <div><FloatingLabelInput label="Role" value={form.role} onChange={f('role')} maxLength={100} required /></div>
               <FloatingLabelInput label="Pay Rate ($/hr)" type="number" min="0" max="1000" step="0.01" value={form.pay_rate} onChange={f('pay_rate')} required />
-              <div><FloatingLabelInput label="Available Spots" type="number" min={1} value={form.spots_available} onChange={f('spots_available')} /></div>
+              <div><FloatingLabelInput label="Available Spots" type="number" min={1} max={500} value={form.spots_available} onChange={f('spots_available')} required /></div>
               <label className="col-span-2 flex items-center gap-2 text-sm font-medium text-gray-700">
                 <ToggleSwitch label="Mark as urgent" size="sm" isActive={form.urgent} onChange={urgent => setForm(p => ({ ...p, urgent }))} /> Mark as urgent
               </label>
