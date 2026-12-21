@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { RangeFilter } from '@/components/ui/dual-range-slider';
 import OrbitCta from '@/components/ui/orbit-cta';
 import ToggleSwitch from "@/components/ui/toggle-switch-glass";
@@ -798,7 +799,7 @@ export default function Payroll() {
       {!loading && !loadError && entries.length > 1 && <RangeFilter label="Total hours" max={maxHours}
         step={0.25} format={v => v + ' h'} value={hours}
         onChange={next => { setSelectedIds(new Set()); setHours(next); }} />}
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
+      {loading ? <LoadingState title="Loading payroll" detail="Retrieving pay period records." /> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
         !displayedEntries.length ? (

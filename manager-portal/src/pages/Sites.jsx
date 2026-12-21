@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { ScheduleMap } from '@/components/ui/schedule-map';
 import { useEffect, useState } from 'react';
 import { api } from '../api/client.js';
@@ -42,7 +43,7 @@ export default function Sites() {
     <PageHeader title="Sites & Assignments" subtitle={`${sites.length} permanent site${sites.length !== 1 ? 's' : ''} · ${projects.length} assignment${projects.length !== 1 ? 's' : ''}`} />
     <div className="mb-5 rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm text-blue-800">Ds Panel controls location and assignment access. You can schedule guards only for the records listed here.</div>
 
-    {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} /> : (!sites.length && !projects.length) ? <EmptyState icon={MapPin} title="No work locations assigned" subtitle="A director can assign sites or temporary assignments from Ds Panel." /> : <div className="space-y-7">
+    {loading ? <LoadingState title="Loading sites and projects" detail="Retrieving your assigned locations." /> : loadError ? <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} /> : (!sites.length && !projects.length) ? <EmptyState icon={MapPin} title="No work locations assigned" subtitle="A director can assign sites or temporary assignments from Ds Panel." /> : <div className="space-y-7">
       <ScheduleMap sites={sites} projects={projects} />
       <section>
         <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-gray-500">Permanent sites</h2>

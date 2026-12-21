@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { ScheduleMap } from '@/components/ui/schedule-map';
 import { useShiftPage } from '../hooks/useShiftPage.js';
 import ShiftFilters from '../components/ShiftFilters.jsx';
@@ -58,7 +59,7 @@ export default function OpenShifts() {
       {!loadError && (sites.length > 0 || projects.length > 0) && <ScheduleMap sites={sites} projects={projects}
         actionLabel="Post shift" onChoose={openCreate} />}
       <ShiftFilters directory={directory} marketplace />
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
+      {loading ? <LoadingState title="Loading open shifts" detail="Finding shifts that need coverage." /> : loadError ? (
         <LoadFailure message={loadError} onRetry={directory.retry} />
       ) : (
         !shifts.length && !search && !duration && period !== 'past' ? (sites.length || projects.length

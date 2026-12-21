@@ -1,5 +1,6 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import React, { useCallback, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator } from "react-native";
+import { View, Text, StyleSheet, ScrollView, Pressable } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -43,7 +44,7 @@ export default function Employment() {
   if (loading) {
     return (
       <SafeAreaView style={styles.safe}>
-        <ActivityIndicator color={C.textSecondary} style={{ marginTop: 40 }} />
+        <LoadingState title="Loading employment records" detail="Checking your employment documents." />
       </SafeAreaView>
     );
   }

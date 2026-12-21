@@ -1,5 +1,6 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import React, { useCallback, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -111,7 +112,7 @@ export default function TimeHistory() {
           <Ionicons name="refresh" size={20} color={C.text} />
         </Pressable>
       </View>
-      {loading ? <ActivityIndicator style={s.pad} color={C.text} /> : (
+      {loading ? <LoadingState title="Loading time history" detail="Getting your recorded hours." /> : (
         <ScrollView contentContainerStyle={s.content} key={before ?? "latest"}>
           {error ? (
             <View style={s.card}>

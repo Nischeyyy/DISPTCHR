@@ -1,3 +1,4 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -83,7 +84,7 @@ export default function ShiftSwaps() {
         </Pressable>)}
       </View>
       {!!message && <Text accessibilityRole="alert" style={styles.notice}>{message}</Text>}
-      {loading ? <ActivityIndicator color={light.textSecondary} style={styles.loader} />
+      {loading ? <LoadingState title="Loading shift swaps" detail="Getting your swap requests." />
         : loadError ? <View style={styles.empty}>
           <Text accessibilityRole="alert" style={styles.hint}>{loadError}</Text>
           <Pressable accessibilityRole="button" onPress={load} style={[styles.action, styles.primary]}>

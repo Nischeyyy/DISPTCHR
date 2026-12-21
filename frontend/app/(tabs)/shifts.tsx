@@ -1,3 +1,4 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { Alert } from "@/src/components/ui/alert";
 import React, { useCallback, useRef, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl } from "react-native";
@@ -148,7 +149,7 @@ export default function OpenShifts() {
         <Ionicons name="chevron-forward" size={17} color={C.textSecondary} />
       </Pressable>
       {loading ? (
-        <ActivityIndicator color={C.textSecondary} style={{ marginTop: 40 }} />
+        <LoadingState title="Loading shifts" detail="Checking available shifts and assignments." />
       ) : loadError ? (
         <View>
           <LoadError message={loadError} onRetry={load} />

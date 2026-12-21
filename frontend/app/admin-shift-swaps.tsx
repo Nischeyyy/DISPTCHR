@@ -1,3 +1,4 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { Alert } from "@/src/components/ui/alert";
 import React, { useState } from "react";
 import {
@@ -90,7 +91,7 @@ export default function AdminShiftSwaps() {
       </View>
 
       {loading ? (
-        <ActivityIndicator color={theme.colors.textSecondary} style={{ marginTop: 40 }} />
+        <LoadingState title="Loading shift swaps" detail="Checking outstanding swap requests." dark />
       ) : loadError ? (
         <LoadError message={loadError} onRetry={load} />
       ) : (

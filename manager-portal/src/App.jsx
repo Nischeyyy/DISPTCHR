@@ -1,3 +1,4 @@
+import LoadingState from "./components/ui/loading-state";
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AccessDenied, api } from './api/client.js';
@@ -84,7 +85,7 @@ function ProtectedLayout({ company, monogram }) {
       </section>
     </main>
   );
-  if (session.status === 'checking') return <main role="status" className="portal-login text-sm">Verifying your session…</main>;
+  if (session.status === 'checking') return <main className="portal-login"><LoadingState title="Verifying your session" detail="Checking access to your workspaces." /></main>;
   if (session.status === 'unavailable') return (
     <main className="portal-login">
       <section className="loginPanel" aria-labelledby="outage-title">
@@ -124,7 +125,7 @@ export default function App() {
   }, []);
   return (
     <BrowserRouter basename="/manager">
-      <Suspense fallback={<div className="min-h-screen grid place-items-center text-sm text-gray-500">Loading Manager Portal…</div>}>
+      <Suspense fallback={<div className="min-h-screen grid place-items-center text-sm text-gray-500"><LoadingState title="Loading Manager Portal" detail="Opening your workspace." /></div>}>
       <Routes>
         {/* Public */}
         <Route path="/" element={<Login company={company} monogram={monogram} />} />

@@ -1,3 +1,4 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { useCallback, useRef, useState } from "react";
 import { ActivityIndicator, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -191,7 +192,7 @@ export default function Payroll() {
         </Pressable>
       </View>
       <ScrollView contentContainerStyle={s.body}>
-        {loading ? <ActivityIndicator style={s.spinner} /> : current ? <>
+        {loading ? <LoadingState title="Loading payroll" detail="Getting your pay periods." /> : current ? <>
           <Pressable testID="current-period" accessibilityRole="button" style={s.summary} onPress={() => open(current.id)}>
             <View style={s.row}>
               <Text style={s.pale}>Latest net pay</Text>
@@ -248,7 +249,7 @@ export default function Payroll() {
           {stub ? <Statement row={stub} /> : stubError ?
             <Pressable accessibilityRole="button" style={s.more} onPress={() => open(selected)}>
               <Text accessibilityRole="alert" style={s.error}>{stubError}</Text><Text style={s.bold}>Try again</Text>
-            </Pressable> : <ActivityIndicator style={s.spinner} />}
+            </Pressable> : <LoadingState title="Loading statement" detail="Retrieving pay details." compact />}
         </SafeAreaView>
       </Modal>
     </SafeAreaView>

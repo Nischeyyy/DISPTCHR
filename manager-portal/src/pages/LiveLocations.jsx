@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
@@ -59,7 +60,7 @@ export default function LiveLocations() {
 
       <p className="text-sm text-gray-500 mb-6">Refreshes every 30 seconds. Readings older than 15 minutes are marked stale.</p>
 
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
+      {loading ? <LoadingState title="Loading locations" detail="Checking for on-duty guards." /> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
         !locations.length ? (

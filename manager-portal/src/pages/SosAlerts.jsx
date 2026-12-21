@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client.js';
 import PageHeader from '../components/PageHeader.jsx';
@@ -93,7 +94,7 @@ export default function SosAlerts() {
       </div>
 
       {actionError && <p role="alert" className="mb-4 text-sm text-red-700">{actionError}</p>}
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : (
+      {loading ? <LoadingState title="Loading SOS alerts" detail="Checking for emergency updates." /> : (
         loadError ? <LoadFailure message={loadError} onRetry={load} /> : !list.length ? (
           <EmptyState
             icon={AlertTriangle}

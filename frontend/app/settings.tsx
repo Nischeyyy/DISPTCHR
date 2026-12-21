@@ -1,7 +1,8 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { Alert } from "@/src/components/ui/alert";
 import GlassSwitch from "@/src/components/ui/toggle-switch-glass";
 import React, { useState, useCallback } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator } from "react-native";
+import { View, Text, StyleSheet, ScrollView, Pressable } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, useFocusEffect } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -97,7 +98,7 @@ export default function Settings() {
   if (!loaded) {
     return (
       <SafeAreaView style={[styles.safe, { alignItems: "center", justifyContent: "center" }]} edges={["top"]}>
-        <ActivityIndicator color={C.accent} />
+        <LoadingState title="Loading settings" detail="Retrieving your preferences." />
       </SafeAreaView>
     );
   }

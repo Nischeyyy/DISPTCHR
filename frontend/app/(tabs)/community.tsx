@@ -1,3 +1,4 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { Alert } from "@/src/components/ui/alert";
 import React, { useCallback, useRef, useState } from "react";
 import {
@@ -434,7 +435,7 @@ export default function Community() {
 
             {/* Feed */}
             {loading ? (
-              <ActivityIndicator color={C.textSecondary} style={{ marginTop: 30 }} />
+              <LoadingState title="Loading community posts" detail="Getting the latest team updates." compact />
             ) : loadError ? (
               <LoadError message={loadError} onRetry={() => load(filter)} />
             ) : filteredPosts.length === 0 ? (

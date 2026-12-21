@@ -1,5 +1,6 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import React, { useCallback, useRef, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator } from "react-native";
+import { View, Text, StyleSheet, ScrollView, Pressable } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -82,7 +83,7 @@ export default function Announcements() {
         <Text style={styles.empty}>Return to latest announcements</Text>
       </Pressable> : null}
       {loading ? (
-        <ActivityIndicator color={theme.colors.textSecondary} style={{ marginTop: 40 }} />
+        <LoadingState title="Loading announcements" detail="Checking for company updates." dark />
       ) : loadError ? (
         <LoadError message={loadError} onRetry={load} />
       ) : (

@@ -1,3 +1,4 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import GlassSwitch from "@/src/components/ui/toggle-switch-glass";
 import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useCallback, useEffect, useState } from "react";
@@ -89,7 +90,7 @@ function AgreementReview({ saving, setSaving, onSaved }: {
     setAgreed(false);
     setAttempt(value => value + 1);
   };
-  if (!copy) return error ? <LoadError message={error} onRetry={reload} /> : <ActivityIndicator />;
+  if (!copy) return error ? <LoadError message={error} onRetry={reload} /> : <LoadingState title="Loading agreement" detail="Retrieving the document for review." compact />;
   const { version, receipt } = copy;
   const sign = async () => {
     if (!version || receipt || saving || !agreed || !name.trim()) return;
@@ -322,7 +323,7 @@ export default function Onboarding() {
   if (loading) {
     return (
       <SafeAreaView style={styles.safe}>
-        <ActivityIndicator color={W.textSecondary} style={{ marginTop: 40 }} />
+        <LoadingState title="Loading onboarding" detail="Retrieving your assigned documents." />
       </SafeAreaView>
     );
   }

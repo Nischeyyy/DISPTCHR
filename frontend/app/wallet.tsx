@@ -1,5 +1,6 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import React, { useCallback, useRef, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, ActivityIndicator, AppState, Pressable } from "react-native";
+import { View, Text, StyleSheet, ScrollView, AppState, Pressable } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -72,7 +73,7 @@ export default function Wallet() {
     return (
       <SafeAreaView style={styles.safe} edges={["top"]}>
         <Header router={router} />
-        <ActivityIndicator color={C.textSecondary} style={{ marginTop: 40 }} />
+        <LoadingState title="Loading wallet" detail="Checking your saved documents." />
       </SafeAreaView>
     );
   }

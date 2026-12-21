@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import SoftFocusSwap from "@/components/ui/soft-focus-swap";
 import { WorkspaceNames } from "@/components/ui/rotating-words";
 import { useEffect, useState, useCallback } from 'react';
@@ -39,13 +40,7 @@ export default function Dashboard() {
     </div>
     <SoftFocusSwap loading={loading} inView={false} loadingLabel="Loading dashboard"
       blur={4} duration={0.3} offset={6}
-      fallback={<div aria-hidden="true" className="grid gap-5 motion-safe:animate-pulse lg:grid-cols-3">
-        {[0, 1, 2].map(i => <div key={i} className="h-40 rounded-2xl border border-gray-200 bg-white p-6">
-          <div className="mb-6 h-4 w-1/2 rounded-full bg-gray-100" />
-          <div className="mb-4 h-7 w-1/4 rounded-lg bg-gray-100" />
-          <div className="h-3 w-2/3 rounded-full bg-gray-100" />
-        </div>)}
-      </div>}>
+      fallback={<LoadingState title="Loading dashboard" detail="Retrieving team activity and coverage." announced />}>
       {loadError || !data
         ? <LoadFailure message={loadError || 'Dashboard information could not be loaded.'} onRetry={() => { setLoading(true); load(); }} />
         : <DashboardContent data={data} user={user} />}

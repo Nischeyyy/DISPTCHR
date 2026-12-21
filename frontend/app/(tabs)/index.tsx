@@ -1,6 +1,7 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { readSchedule } from "@/src/api/schedule";
 import React, { useCallback, useState, useEffect } from "react";
-import { View, Text, StyleSheet, ScrollView, RefreshControl, Pressable, ActivityIndicator, Animated, Linking } from "react-native";
+import { View, Text, StyleSheet, ScrollView, RefreshControl, Pressable, Animated, Linking } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter, useFocusEffect } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -83,7 +84,7 @@ export default function Dashboard() {
   if (loading) {
     return (
       <SafeAreaView style={styles.safe}>
-        <ActivityIndicator color={light.textSecondary} style={{ marginTop: 60 }} />
+        <LoadingState title="Loading today’s shifts" detail="Checking your latest assignments." />
       </SafeAreaView>
     );
   }

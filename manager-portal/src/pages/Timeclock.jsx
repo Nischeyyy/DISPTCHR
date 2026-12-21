@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import PrivateImage from '../components/PrivateImage.jsx';
@@ -127,7 +128,7 @@ export default function Timeclock() {
         </div>
       </div>
 
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
+      {loading ? <LoadingState title="Loading time records" detail="Getting clock-ins and clock-outs." /> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
         !entries.length ? <EmptyState icon={Clock} title={before ? "No older entries" : term ? "No matching time entries" :

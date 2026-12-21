@@ -1,7 +1,8 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { Stack, useRouter, useSegments } from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useRef } from "react";
-import { AppState, Platform, View, ActivityIndicator } from "react-native";
+import { AppState, Platform, View } from "react-native";
 import * as Notifications from "expo-notifications";
 import { AndroidImportance } from "expo-notifications";
 import Constants from "expo-constants";
@@ -114,7 +115,7 @@ function AuthGate() {
   if (loading) {
     return (
       <View style={{ flex: 1, backgroundColor: theme.colors.bg, alignItems: "center", justifyContent: "center" }}>
-        <ActivityIndicator color={theme.colors.textSecondary} size="small" />
+        <LoadingState title="Loading Guard" detail="Checking your session." dark />
       </View>
     );
   }

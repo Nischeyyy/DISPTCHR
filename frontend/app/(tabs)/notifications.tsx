@@ -1,7 +1,8 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View, Text, FlatList, Pressable, StyleSheet,
-  ActivityIndicator, RefreshControl,
+  RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -184,7 +185,7 @@ export default function NotificationsScreen() {
     return (
       <SafeAreaView style={s.root}>
         <View style={s.center}>
-          <ActivityIndicator color="#184BB0" size="large" />
+          <LoadingState title="Loading notifications" detail="Checking for new updates." />
         </View>
       </SafeAreaView>
     );

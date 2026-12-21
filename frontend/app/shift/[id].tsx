@@ -1,3 +1,4 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { Alert } from "@/src/components/ui/alert";
 import React, { useCallback, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, Linking, Modal, TextInput } from "react-native";
@@ -96,7 +97,7 @@ export default function ShiftDetail() {
     }
   };
 
-  if (loading) return <SafeAreaView style={styles.safe}><ActivityIndicator color={C.textSecondary} style={{ marginTop: 40 }} /></SafeAreaView>;
+  if (loading) return <SafeAreaView style={styles.safe}><LoadingState title="Loading shift details" detail="Retrieving your assignment and instructions." /></SafeAreaView>;
   if (loadError || !s) return (
     <SafeAreaView style={styles.safe}>
       <View style={styles.header}>

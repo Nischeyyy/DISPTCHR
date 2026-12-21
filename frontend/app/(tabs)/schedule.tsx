@@ -1,3 +1,4 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import { readSchedule, type ScheduleShift } from "@/src/api/schedule";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, ActivityIndicator, RefreshControl, Animated } from "react-native";
@@ -174,7 +175,7 @@ export default function Schedule() {
       </View>
 
       {!current ? (
-        <ActivityIndicator color={light.textSecondary} style={{ marginTop: 40 }} />
+        <LoadingState title="Loading schedule" detail="Checking your shifts for these dates." />
       ) : (
         <ScrollView
           contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 120 }}

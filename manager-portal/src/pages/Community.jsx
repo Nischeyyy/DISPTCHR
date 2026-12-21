@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw, Trash2, Users } from 'lucide-react';
 import { api } from '../api/client.js';
@@ -114,7 +115,7 @@ export default function Community() {
           </div>)}
         </details>}
       </article>)}
-      {reading ? <p role="status">Loading posts…</p> : next &&
+      {reading ? <LoadingState title="Loading posts" detail="Fetching the latest messages." compact /> : next &&
         <button className="btn-secondary" onClick={() => load(next)}>Load older posts</button>}
     </>}
     {dialog && <Modal title={dialog.id ? 'Remove post?' : 'New community post'} onClose={() => show(null)}>

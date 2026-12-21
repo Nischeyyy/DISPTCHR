@@ -1,6 +1,7 @@
+import { LoadingState } from "@/src/components/LoadingState";
 import FloatingLabelInput from "@/src/components/ui/floating-label-input";
 import React, { useCallback, useRef, useState } from "react";
-import { ActivityIndicator, Image, View, Text, StyleSheet, ScrollView, Pressable, TextInput, KeyboardAvoidingView, Platform } from "react-native";
+import { Image, View, Text, StyleSheet, ScrollView, Pressable, TextInput, KeyboardAvoidingView, Platform } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
@@ -278,7 +279,7 @@ export default function Incidents() {
           </ScrollView>
         </KeyboardAvoidingView>
       ) : (
-        historyLoading ? <ActivityIndicator accessibilityLabel="Loading reports" color={theme.colors.text} /> :
+        historyLoading ? <LoadingState title="Loading reports" detail="Retrieving your incident history." dark compact /> :
         historyError ? <View>
           <LoadError message={historyError} onRetry={loadHistory} />
           {(selectedId || before) && <Pressable accessibilityRole="button" onPress={() => { setSelectedId(undefined); setHistory([]); }}>

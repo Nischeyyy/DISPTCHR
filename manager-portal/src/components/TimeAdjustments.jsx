@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { useEffect, useState } from 'react';
 import { format, parseISO } from 'date-fns';
 import { api } from '../api/client.js';
@@ -42,7 +43,7 @@ export default function TimeAdjustments({ entry, close }) {
           </dl>
         </article>
       ))}
-      {loading ? <p role="status">Loading adjustments…</p> : error ?
+      {loading ? <LoadingState title="Loading adjustments" detail="Fetching time adjustment requests." compact /> : error ?
         <LoadFailure message={error} onRetry={() => load(next)} /> :
         next ? <button className="btn-secondary mt-4" onClick={() => load(next)}>Older adjustments</button> :
         !changes.length && <p className="mt-4 text-sm">No detailed history is available for this earlier adjustment.</p>}

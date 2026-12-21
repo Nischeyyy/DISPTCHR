@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { useSearchParams } from 'react-router-dom';
 import { statuses as STATUSES, incidentQuery, reviewPayload } from '../domain/incidents.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -135,7 +136,7 @@ export default function Incidents() {
         </label>
       </div>
 
-      {loading ? <div className="text-gray-600 text-sm" role="status">Loading…</div> : loadError ? (
+      {loading ? <LoadingState title="Loading incidents" detail="Fetching reports and review status." /> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
         !incidents.length ? <EmptyState icon={FileText} title="No incidents found" /> : (
@@ -179,7 +180,7 @@ export default function Incidents() {
       {reportId && (
         <Modal title="Incident Report" onClose={closeReport} size="lg">
           {!viewModal || viewModal.id !== reportId ? (
-            reviewError ? <p role="alert">{reviewError}</p> : <p role="status">Loading report…</p>
+            reviewError ? <p role="alert">{reviewError}</p> : <LoadingState title="Loading report" detail="Retrieving the incident details." compact />
           ) : (
           <div className="space-y-6">
             <div className="grid grid-cols-2 gap-4 text-sm">

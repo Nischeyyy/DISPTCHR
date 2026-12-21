@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { Link, useSearchParams } from 'react-router-dom';
 import Community from './Community.jsx';
 import OrbitCta from '@/components/ui/orbit-cta';
@@ -93,7 +94,7 @@ function Broadcasts() {
           <button className="btn-secondary" title="Refresh acknowledgements" aria-label="Refresh acknowledgements" disabled={loading} onClick={() => load(history)}><RefreshCw size={16}/></button>
           <button className="btn-primary flex items-center gap-2" onClick={openCreate}><Plus size={16} /> New Announcement</button></div>} />
 
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
+      {loading ? <LoadingState title="Loading announcements" detail="Checking for company updates." /> : loadError ? (
         <LoadFailure message={loadError} onRetry={() => { setLoading(true); load(); }} />
       ) : (
         !announcements.length && !history.length ? <OrbitCta category="messages" title="Post your first announcement" description="Share an update with all guards or choose a site." cta="Write message" onAction={openCreate} /> : (

@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import FloatingLabelInput from "@/components/ui/floating-label-input";
 import { lazy, Suspense, useRef, useState } from 'react';
 import { api } from '../api/client.js';
@@ -181,7 +182,7 @@ export default function Guards() {
         <input type="search" maxLength={120} aria-label="Search guards" value={search} onChange={e => setSearch(e.target.value)} className="input pl-9 rounded-full bg-white shadow-sm" placeholder="Name, email, employee # or licence #" />
       </div>
 
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
+      {loading ? <LoadingState title="Loading guards" detail="Getting the current guard directory." /> : loadError ? (
         <LoadFailure message={loadError} onRetry={load} />
       ) : (
         !guards.length ? <EmptyState icon={Users} title="No guards found" /> : (
@@ -251,7 +252,7 @@ export default function Guards() {
       {modal === 'view' && (
         <Modal title={viewing ? `${viewing.guard?.full_name || 'Guard'} — Profile` : 'Loading…'} onClose={() => { viewRequest.current++; setViewing(null); setModal(null); }} size="xl">
           {viewLoading ? (
-            <div className="text-gray-400 text-sm py-8 text-center">Loading…</div>
+            <LoadingState title="Loading profile" detail="Retrieving guard information." compact />
           ) : viewing ? (
             <div>
               {/* Guard summary row */}
@@ -318,7 +319,7 @@ export default function Guards() {
 
               {/* Onboarding tab */}
               {viewTab === 'onboarding' && (
-                <Suspense fallback={<p role="status">Loading onboarding…</p>}>
+                <Suspense fallback={<LoadingState title="Loading onboarding" detail="Checking required documents." compact />}>
                   <GuardOnboarding guard={viewing.guard} record={viewing.onboarding} />
                 </Suspense>
               )}

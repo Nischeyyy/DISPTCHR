@@ -1,4 +1,5 @@
 "use client";
+import LoadingState from "./loading-state";
 
 import { Component, lazy, Suspense, useState, type ReactNode } from "react";
 import { ArrowUpRight, ChevronDown, Map as MapIcon, Scan } from "lucide-react";
@@ -68,7 +69,7 @@ export function ScheduleMap({ sites, projects, onChoose, actionLabel }: {
     {open && (pins.length ? <>
       <div className="schedule-map-canvas">
         <MapBoundary>
-          <Suspense fallback={<p role="status">Loading map…</p>}>
+          <Suspense fallback={<LoadingState title="Loading map" detail="Locating sites and assignments." compact />}>
             <MapCanvas pins={pins} selected={selected} choose={setSelection} reset={reset} />
           </Suspense>
         </MapBoundary>

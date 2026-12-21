@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { Search, ShieldCheck } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 import { api } from '../api/client.js';
@@ -51,7 +52,7 @@ export default function Compliance() {
         </div>
         {filter !== 'all' && <button type="button" className="text-sm font-medium underline" onClick={() => setFilter('all')}>Clear expiry filter</button>}
       </div>
-      {loading ? <p role="status" className="text-gray-500 text-sm">Loading records…</p>
+      {loading ? <LoadingState title="Loading records" detail="Checking guard compliance records." />
         : loadError ? <LoadFailure message={loadError} onRetry={load} />
         : !guards.length ? <EmptyState icon={ShieldCheck} title="No records found" />
         : <div className="card p-0 overflow-hidden">

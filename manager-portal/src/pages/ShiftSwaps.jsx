@@ -1,3 +1,4 @@
+import LoadingState from "../components/ui/loading-state";
 import { useRef, useState } from 'react';
 import { useDirectoryPage } from '../hooks/useRosterPage.js';
 import RosterPages from '../components/RosterPages.jsx';
@@ -56,7 +57,7 @@ export default function ShiftSwaps() {
       </div>
 
       {message && <p role="status" className="mb-4 text-sm text-gray-700">{message}</p>}
-      {loading ? <div className="text-gray-400 text-sm">Loading…</div> : loadError ? (
+      {loading ? <LoadingState title="Loading shift swaps" detail="Checking outstanding requests." /> : loadError ? (
         <LoadFailure message={loadError} onRetry={load} />
       ) : (
         !swaps.length ? <EmptyState icon={ArrowLeftRight} title={filter === 'accepted' ? 'No swaps awaiting approval' : 'No matching swap requests'} /> : (
