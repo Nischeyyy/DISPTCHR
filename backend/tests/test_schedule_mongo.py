@@ -2053,3 +2053,62 @@ def test_payroll_import_dates_and_prior_releases(replica, monkeypatch):
         remove.assert_awaited_once()
         assert not await db.notifications.count_documents({"category": "payroll"})
     exercise(replica, monkeypatch, scenario)
+
+
+def test_director_calendar_shares_manager_guard_transactions(replica, monkeypatch):
+    async def scenario(db):
+        actor = {"id": "director", "name": "Operator"}
+        uid = uuid.uuid4()
+        target = dict(id=uid, actor_role="director")
+        fields = dict(site_id="site", user_id="a", start="2031-03-08T23:00:00-05:00",
+                      end="2031-03-09T06:00:00-04:00", role="Patrol", pay_rate=20)
+        window = server.CalendarWindow(first="2031-03-09", days=1, actor_role="director")
+
+        async def submit(action, **changes):
+            return await server.control_shift_change(server.CalendarAssignment(
+                **target, action=action, shift={**fields, **changes}, expected_revision=0), actor)
+
+        await submit("assign")
+        result = await server.control_calendar(window, actor)
+        assert {g["name"] for g in result["guards"]} == set("abc")
+        assert not any("email" in g for g in result["guards"])
+        assert len(result["shifts"]) == 1 and result["shifts"][0]["id"] == str(uid)
+        with pytest.raises(HTTPException, match="conflict"):
+            await assign("a", fields["start"], fields["end"])
+        with pytest.raises(HTTPException, match="assignment"):
+            await submit("edit", site_id=None, project_id="missing")
+        await db.projects.insert_one({"id": "p", "status": "planned",
+                                      "start_date": "2031-03-09", "end_date": "2031-03-10"})
+        with pytest.raises(HTTPException, match="within"):
+            await submit("edit", site_id=None, project_id="p")
+        await submit("edit", user_id="b")
+        with pytest.raises(HTTPException, match="changed"):
+            await submit("edit", user_id="c")
+        cancel = server.CalendarCancel(**target, expected_revision=1, action="cancel")
+        await server.control_shift_change(cancel, actor)
+        assert (await db.shifts.find_one({"id": str(uid)}))["status"] == "cancelled"
+        assert await db.access_audit.count_documents({"shift_id": str(uid)}) == 3
+        assigned = await assign("a", fields["start"], fields["end"])
+        await db.timeclock.insert_one({"id": str(uuid.uuid4()), "shift_id": assigned["id"]})
+        assert any(s["protected"] and s["id"] == assigned["id"]
+                   for s in (await server.control_calendar(window, actor))["shifts"])
+        with pytest.raises(HTTPException, match="time record"):
+            await server.control_shift_change(server.CalendarCancel(
+                actor_role="director", id=assigned["id"], expected_revision=0, action="cancel"), actor)
+
+        target["id"] = uuid.uuid4()
+        fields.pop("user_id")
+        post = server.CalendarOpening(**target, action="post", shift={**fields, "spots_available": 2})
+        await server.control_shift_change(post, actor)
+        with pytest.raises(HTTPException, match="submitted"):
+            await server.control_shift_change(post, actor)
+        await db.open_shifts.update_one({"id": str(target["id"])}, {"$push": {"claimed_by": "b"}})
+        opening = next(r for r in (await server.control_calendar(window, actor))["shifts"] if r["status"] == "open")
+        assert opening["remaining"] == 1 and opening["protected"] and "claimed_by" not in opening
+        withdraw = server.CalendarWithdraw(**target, action="withdraw")
+        with pytest.raises(HTTPException, match="claims"):
+            await server.control_shift_change(withdraw, actor)
+        await db.open_shifts.update_one({"id": str(target["id"])}, {"$set": {"claimed_by": []}})
+        await server.control_shift_change(withdraw, actor)
+        assert await db.open_shifts.count_documents({}) == 0
+    exercise(replica, monkeypatch, scenario)

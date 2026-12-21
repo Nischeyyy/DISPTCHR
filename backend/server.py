@@ -3016,7 +3016,7 @@ async def require_control_panel(request: Request):
     actor_name = request.headers.get("x-disptchr-actor-name", "Ds Panel").strip()[:360]
 
     if not all((signature, timestamp_text, nonce, supplied_body_digest)):
-        if IS_HOSTED or request.url.path.startswith("/api/control/notification-failures"):
+        if IS_HOSTED or request.url.path.startswith(("/api/control/notification-failures", "/api/control/schedule/")):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Signed control request required")
     else:
         try:
@@ -4297,23 +4297,177 @@ async def admin_list_shifts(
     return result
 
 
+# Directors use the same shifts, guard reservations, reminders and notifications as managers.
+SCHEDULE_ZONE = ZoneInfo("America/Toronto")
+
+
+class CalendarWindow(BaseModel, extra="forbid"):
+    actor_role: Literal["director", "board"]
+    first: date
+    days: Literal[1, 7, 14]
+
+
+@api.post("/control/schedule/window")
+async def control_calendar(body: CalendarWindow, actor=Depends(require_review_actor)):
+    if not 1901 <= body.first.year <= 9998:
+        raise HTTPException(422, "Select a valid calendar date.")
+    midnight = datetime.combine(body.first, datetime.min.time(), SCHEDULE_ZONE)
+    start = midnight.astimezone(timezone.utc)
+    end = (midnight + timedelta(days=body.days)).astimezone(timezone.utc)
+    # Index-friendly coarse bounds include legacy timestamps with explicit offsets.
+    # Compare instants below, including shifts starting before the first local midnight.
+    query = {"start": {"$lt": (end.date() + timedelta(days=2)).isoformat()},
+             "end": {"$gte": (start.date() - timedelta(days=1)).isoformat()}}
+    fields = {"_id": 0, "id": 1, "start": 1, "end": 1, "site_id": 1, "project_id": 1,
+              "role": 1, "pay_rate": 1, "user_id": 1, "status": 1, "notes": 1,
+              "instructions_revision": 1, "spots_available": 1, "urgent": 1, "claimed_by": 1, "waitlist": 1}
+    rows = []
+    for marketplace, source in [(False, db.shifts), (True, db.open_shifts)]:
+        async for row in source.find(query, fields):
+            begins, finishes = parse_datetime_utc(row["start"]), parse_datetime_utc(row["end"])
+            if begins >= end or finishes <= start:
+                continue
+            claimed, waiting = len(row.pop("claimed_by", None) or []), len(row.pop("waitlist", None) or [])
+            if marketplace and claimed >= row["spots_available"]:
+                continue  # Filled spots are already shown as assigned shifts.
+            rows.append({**row, "start": iso(begins), "end": iso(finishes),
+                         "status": "open" if marketplace else row.get("status", "scheduled"),
+                         "remaining": row["spots_available"] - claimed if marketplace else 0,
+                         "protected": bool(claimed or waiting)})
+            if len(rows) > 5000:
+                raise HTTPException(422, "Too many shifts to display. Choose a shorter period.")
+    ids = [s["id"] for s in rows if s["status"] != "open"]
+    locked = set(await db.timeclock.distinct("shift_id", {"shift_id": {"$in": ids}}))
+    for row in rows:
+        row["protected"] |= row["id"] in locked or row["status"] not in ("scheduled", "open")
+        row.setdefault("instructions_revision", 0)
+    guards = await db.users.find(
+        {"role": "employee", "$or": [{"access_status": {"$in": ["active", None]}},
+                                     {"id": {"$in": list({s["user_id"] for s in rows if s.get("user_id")})}}]},
+        {"_id": 0, "id": 1, "full_name": 1, "employee_number": 1, "access_status": 1},
+    ).sort(DIRECTORY_ORDER).to_list(10001)
+    if len(guards) > 10000:
+        raise HTTPException(422, "The guard directory exceeds the schedule limit.")
+    return {"guards": [{"id": g["id"], "name": g["full_name"], "number": str(g.get("employee_number") or ""),
+                        "active": g.get("access_status") in ("active", None)} for g in guards],
+            "shifts": sorted(rows, key=lambda s: (s["start"], s["id"]))}
+
+
+class CalendarTarget(BaseModel, extra="forbid"):
+    actor_role: Literal["director"]
+    id: uuid.UUID
+
+
+class CalendarAssignment(CalendarTarget):
+    action: Literal["assign", "edit"]
+    shift: AdminCreateShiftIn
+    expected_revision: Optional[int] = Field(default=None, ge=0, le=2**53-1, strict=True)
+
+
+class CalendarOpening(CalendarTarget):
+    action: Literal["post"]
+    shift: AdminCreateOpenShiftIn
+
+
+class CalendarCancel(CalendarTarget):
+    action: Literal["cancel"]
+    expected_revision: int = Field(ge=0, le=2**53-1, strict=True)
+
+
+class CalendarWithdraw(CalendarTarget):
+    action: Literal["withdraw"]
+
+
+async def check_calendar_location(shift, session):
+    site, project = shift.get("site_id"), shift.get("project_id")
+    if not site and not project:
+        raise HTTPException(422, "Choose a site or assignment.")
+    if site and not await db.sites.find_one({"id": site, "active": {"$ne": False}}, {"_id": 1}, session=session):
+        raise HTTPException(409, "Select an active site.")
+    if project:
+        record = await db.projects.find_one({"id": project, "active": {"$ne": False},
+                                             "status": {"$in": ["active", "planned"]}}, session=session)
+        if not record or (site and record.get("site_id") != site):
+            raise HTTPException(409, "Select an active or planned assignment.")
+        first = parse_datetime_utc(shift["start"]).astimezone(SCHEDULE_ZONE).date().isoformat()
+        last = (parse_datetime_utc(shift["end"]) - timedelta(microseconds=1)).astimezone(SCHEDULE_ZONE).date().isoformat()
+        if first < record["start_date"] or last > record["end_date"]:
+            raise HTTPException(422, "Keep the shift within the assignment dates.")
+
+
+async def record_calendar_change(actor, action, shift, session):
+    await db.access_audit.insert_one({
+        "id": str(uuid.uuid4()), "source": "disptchr-panel", "action": "schedule." + action,
+        "actor": actor, "shift_id": shift["id"], "occurred_at": iso(now_utc()),
+        "revision": shift.get("instructions_revision", 0),
+        "user_id": shift.get("user_id"), "site_id": shift.get("site_id"), "project_id": shift.get("project_id"),
+    }, session=session)
+
+
+@api.post("/control/schedule/change")
+async def control_shift_change(
+    body: Annotated[CalendarAssignment | CalendarOpening | CalendarCancel | CalendarWithdraw,
+                    Field(discriminator="action")], actor=Depends(require_review_actor),
+):
+    shift_id = str(body.id)
+    if isinstance(body, (CalendarAssignment, CalendarOpening)):
+        fields = body.shift.model_dump()
+        fields["start"], fields["end"] = validate_shift_interval(body.shift.start, body.shift.end)
+        if not fields["role"].strip():
+            raise HTTPException(422, "Enter the shift role.")
+    if body.action in ("cancel", "edit"):
+        if body.expected_revision is None:
+            raise HTTPException(422, "Reopen the shift before editing.")
+        update = {"status": "cancelled"} if body.action == "cancel" else fields
+        await change_scheduled_shift(shift_id, update, body.expected_revision, actor, director=True)
+        return {"id": shift_id}
+
+    async def commit(session):
+        if body.action == "withdraw":
+            removed = await db.open_shifts.find_one_and_delete(
+                {"id": shift_id, "claimed_by.0": {"$exists": False}, "waitlist.0": {"$exists": False}},
+                session=session)
+            if not removed:
+                raise HTTPException(409, "This opening changed or has claims. Refresh the schedule.")
+            await record_calendar_change(actor, "withdraw", removed, session)
+            return
+        await check_calendar_location(fields, session)
+        if body.action == "post":
+            if parse_datetime_utc(fields["end"]) <= now_utc():
+                raise HTTPException(422, "Open shifts must end in the future.")
+            row = {**fields, "id": shift_id, "posted_by": actor["id"], "posted_at": iso(now_utc()),
+                   "claimed_by": [], "waitlist": []}
+            await db.open_shifts.insert_one(dict(row), session=session)
+        else:
+            row = scheduled_shift(fields, shift_id, actor["id"])
+            await insert_scheduled_shift(row, session)
+        await record_calendar_change(actor, body.action, row, session)
+
+    try:
+        await schedules.run(commit)
+    except DuplicateKeyError as exc:
+        raise HTTPException(409, "This shift was already submitted. Refresh to see it.") from exc
+    return {"id": shift_id}
+
+
+def scheduled_shift(fields, shift_id, creator):
+    return {**fields, "id": shift_id, "status": "scheduled", "instructions_acknowledged": False,
+            "instructions_revision": 0, "created_by": creator, "created_at": iso(now_utc())}
+
+
+async def insert_scheduled_shift(shift, session):
+    await schedules.require_available(shift, session)
+    await db.shifts.insert_one(dict(shift), session=session)
+    await schedule_reminder(db, shift, session)
+    await notif.shift_notice(db, shift, "assigned", session)
+
+
 @api.post("/admin/shifts", status_code=201)
 async def admin_create_shift(body: AdminCreateShiftIn, admin=Depends(require_admin)):
     start, end = validate_shift_interval(body.start, body.end)
     await require_manager_assignment_access(admin, body.site_id, body.project_id)
-    shift = {
-        **body.model_dump(), "id": str(uuid.uuid4()), "start": start, "end": end,
-        "status": "scheduled", "instructions_acknowledged": False, "instructions_revision": 0,
-        "created_by": admin["id"], "created_at": iso(now_utc()),
-    }
-
-    async def create(session):
-        await schedules.require_available(shift, session)
-        await db.shifts.insert_one(dict(shift), session=session)
-        await schedule_reminder(db, shift, session)
-        await notif.shift_notice(db, shift, "assigned", session)
-
-    await schedules.run(create)
+    shift = scheduled_shift({**body.model_dump(), "start": start, "end": end}, str(uuid.uuid4()), admin["id"])
+    await schedules.run(lambda session: insert_scheduled_shift(shift, session))
     return shift
 
 
@@ -4331,12 +4485,19 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
     }
     if not update:
         raise HTTPException(400, "No fields to update")
+    return await change_scheduled_shift(shift_id, update, body.expected_revision, admin, director=False)
+
+
+async def change_scheduled_shift(shift_id, update, expected_revision, actor, *, director):
     async def change(session):
         current = await db.shifts.find_one({"id": shift_id}, {"_id": 0}, session=session)
         if not current:
             raise HTTPException(404, "Shift not found")
-        await require_manager_assignment_access(admin, current.get("site_id"), current.get("project_id"), existing=True)
-        check_shift_revision(current, body.expected_revision)
+        if not director:
+            await require_manager_assignment_access(actor, current.get("site_id"), current.get("project_id"), existing=True)
+        elif current.get("status") != "scheduled":
+            raise HTTPException(409, "Only scheduled shifts can be changed.")
+        check_shift_revision(current, expected_revision)
         await schedules.check_clock(shift_id, session)
         merged = {**current, **update}
         if current.get("status") == "cancelled" and merged.get("status") != "cancelled":
@@ -4344,7 +4505,10 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
         if merged.get("status") != "cancelled" or any(
             current.get(k) != merged.get(k) for k in ("user_id", "site_id", "project_id")
         ):
-            await require_manager_assignment_access(admin, merged.get("site_id"), merged.get("project_id"))
+            if director:
+                await check_calendar_location(merged, session)
+            else:
+                await require_manager_assignment_access(actor, merged.get("site_id"), merged.get("project_id"))
         start, end = validate_shift_interval(merged["start"], merged["end"])
         changes = {**update, "start": start, "end": end}
         cancelled = merged.get("status") == "cancelled"
@@ -4383,6 +4547,8 @@ async def admin_update_shift(shift_id: str, body: AdminUpdateShiftIn, admin=Depe
             await notif.shift_notice(db, result, "assigned", session)
         else:
             await notif.shift_notice(db, result, "updated", session)
+        if director:
+            await record_calendar_change(actor, "cancel" if cancelled else "edit", result, session)
         return result
 
     return await schedules.run(change)
