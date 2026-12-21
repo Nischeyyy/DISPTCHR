@@ -553,7 +553,7 @@ async def require_assigned_project(
     return project
 
 
-async def validate_control_manager_assignment(scope: str, manager_ids: list[str]) -> list[str]:
+async def validate_control_manager_assignment(scope: str, manager_ids: list[str], *, session=None) -> list[str]:
     unique_ids = list(dict.fromkeys(manager_ids))
     if scope == "all":
         return []
@@ -561,14 +561,10 @@ async def validate_control_manager_assignment(scope: str, manager_ids: list[str]
         raise HTTPException(422, "Select at least one manager or assign this record to all managers")
     matched = await db.users.count_documents({
         "id": {"$in": unique_ids}, "role": "admin", "access_status": "active",
-    })
+    }, session=session)
     if matched != len(unique_ids):
         raise HTTPException(422, "One or more selected managers are unavailable")
     return unique_ids
-
-
-async def validate_project_manager_assignment(scope: str, manager_ids: list[str]) -> list[str]:
-    return await validate_control_manager_assignment(scope, manager_ids)
 
 
 async def add_assignment_attachments(records: list[dict], owner_type: Literal["site", "project"]) -> None:
@@ -3205,7 +3201,7 @@ class ControlSiteCreateIn(BaseModel):
     active: bool = True
 
 
-class ControlAssignmentUpdateIn(BaseModel):
+class ControlAssignmentUpdateIn(AccessChange):
     assignment_scope: Literal["all", "selected"]
     manager_ids: List[str] = Field(default_factory=list, max_length=500)
     active: bool = True
@@ -3614,50 +3610,91 @@ async def control_list_sites(_control_actor=Depends(require_control_panel)):
     return {"sites": sites, "projects": projects}
 
 
+def _affected_managers(before, after):
+    """Only invalidate location data for managers whose view changed."""
+    old_all = before is not None and before.get("assignment_scope", "all") == "all"
+    new_all = after["assignment_scope"] == "all"
+    old_ids = set((before or {}).get("manager_ids") or [])
+    new_ids = set(after["manager_ids"])
+    changed = (before is None or before.get("active", True) != after["active"]
+               or before.get("status") != after.get("status"))
+    if changed:
+        # A scheduling status change also affects managers who retain access.
+        return {} if old_all or new_all else {"id": {"$in": sorted(old_ids | new_ids)}}
+    if old_all != new_all:
+        return {"id": {"$nin": sorted(new_ids if old_all else old_ids)}}
+    return {"id": {"$in": [] if old_all else sorted(old_ids ^ new_ids)}}
+
+
+async def _save_location(kind, body, actor, record_id=None):
+    collection = db.sites if kind == "site" else db.projects
+    creating = record_id is None
+    location_id = str(uuid.uuid4()) if creating else record_id
+
+    async def change(session):
+        manager_ids = await validate_control_manager_assignment(body.assignment_scope, body.manager_ids, session=session)
+        now = iso(now_utc())
+        if creating:
+            if kind == "project" and body.site_id and not await db.sites.find_one(
+                {"id": body.site_id}, {"_id": 1}, session=session,
+            ):
+                raise HTTPException(404, "Parent site not found")
+            before = None
+            after = {
+                **body.model_dump(), "id": location_id, "manager_ids": manager_ids, "assignment_revision": 0,
+                "created_at": now, "updated_at": now, "created_by": actor["id"],
+            }
+            await collection.insert_one(dict(after), session=session)
+        else:
+            revision = body.expected_revision
+            match = {"id": location_id, "assignment_revision": revision}
+            if revision == 0:
+                # Sites and assignments created before revisions start at zero.
+                match["assignment_revision"] = {"$in": [0, None]}
+            fields = {
+                "assignment_scope": body.assignment_scope, "manager_ids": manager_ids,
+                "active": body.active, "updated_at": now, "assignment_revision": revision + 1,
+            }
+            if kind == "project" and body.status:
+                fields["status"] = body.status
+            before = await collection.find_one_and_update(
+                match, {"$set": fields}, projection={"_id": 0}, return_document=ReturnDocument.BEFORE, session=session,
+            )
+            if before is None:
+                if not await collection.find_one({"id": location_id}, {"_id": 1}, session=session):
+                    raise HTTPException(404, f"{kind.title()} not found")
+                raise HTTPException(409, "Access changed while you were editing. Reload to review the latest settings.")
+            after = {**before, **fields}
+        await db.users.update_many(
+            {"role": "admin", **_affected_managers(before, after)},
+            {"$inc": {"work_locations_revision": 1}}, session=session,
+        )
+        await db.access_audit.insert_one({
+            "id": str(uuid.uuid4()), "action": f"{kind}.created" if creating else f"{kind}.assignment_updated",
+            "site_id": location_id if kind == "site" else after.get("site_id"),
+            **({"project_id": location_id} if kind == "project" else {}),
+            **({"before": before} if before is not None else {}),
+            "after": after, "actor": actor, "source": "disptchr-panel", "occurred_at": now,
+        }, session=session)
+        return after
+
+    return await schedules.run(change)
+
+
 @api.post("/control/sites", status_code=201)
 async def control_create_site(body: ControlSiteCreateIn, control_actor=Depends(require_control_panel)):
-    manager_ids = await validate_control_manager_assignment(body.assignment_scope, body.manager_ids)
-    created_at = iso(now_utc())
-    site = {
-        "id": str(uuid.uuid4()), **body.model_dump(exclude={"manager_ids"}),
-        "manager_ids": manager_ids, "created_at": created_at, "updated_at": created_at,
-        "created_by": control_actor["id"],
-    }
-    await db.sites.insert_one(site)
-    site.pop("_id", None)
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "site.created", "site_id": site["id"],
-        "after": site, "actor": control_actor, "source": "disptchr-panel", "occurred_at": created_at,
-    })
-    return site
+    return await _save_location("site", body, control_actor)
 
 
 @api.patch("/control/sites/{site_id}")
 async def control_update_site_assignment(
     site_id: str, body: ControlAssignmentUpdateIn, control_actor=Depends(require_control_panel),
 ):
-    current = await db.sites.find_one({"id": site_id}, {"_id": 0})
-    if not current:
-        raise HTTPException(404, "Site not found")
-    manager_ids = await validate_control_manager_assignment(body.assignment_scope, body.manager_ids)
-    update = {
-        "assignment_scope": body.assignment_scope, "manager_ids": manager_ids,
-        "active": body.active, "updated_at": iso(now_utc()),
-    }
-    await db.sites.update_one({"id": site_id}, {"$set": update})
-    updated = {**current, **update}
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "site.assignment_updated", "site_id": site_id,
-        "before": current, "after": updated, "actor": control_actor,
-        "source": "disptchr-panel", "occurred_at": update["updated_at"],
-    })
-    return updated
+    return await _save_location("site", body, control_actor, site_id)
 
 
 @api.post("/control/projects", status_code=201)
 async def control_create_project(body: ControlProjectCreateIn, control_actor=Depends(require_control_panel)):
-    if body.site_id and not await db.sites.find_one({"id": body.site_id}, {"_id": 1}):
-        raise HTTPException(404, "Parent site not found")
     try:
         start_date = date.fromisoformat(body.start_date)
         end_date = date.fromisoformat(body.end_date)
@@ -3665,45 +3702,14 @@ async def control_create_project(body: ControlProjectCreateIn, control_actor=Dep
         raise HTTPException(422, "Assignment dates must use YYYY-MM-DD") from exc
     if end_date < start_date:
         raise HTTPException(422, "Assignment end date cannot be before its start date")
-    manager_ids = await validate_project_manager_assignment(body.assignment_scope, body.manager_ids)
-    created_at = iso(now_utc())
-    project = {
-        "id": str(uuid.uuid4()), **body.model_dump(exclude={"manager_ids"}),
-        "manager_ids": manager_ids, "created_at": created_at, "updated_at": created_at,
-        "created_by": control_actor["id"],
-    }
-    await db.projects.insert_one(project)
-    project.pop("_id", None)
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "project.created", "project_id": project["id"],
-        "site_id": project.get("site_id"), "after": project, "actor": control_actor,
-        "source": "disptchr-panel", "occurred_at": created_at,
-    })
-    return project
+    return await _save_location("project", body, control_actor)
 
 
 @api.patch("/control/projects/{project_id}")
 async def control_update_project_assignment(
     project_id: str, body: ControlAssignmentUpdateIn, control_actor=Depends(require_control_panel),
 ):
-    current = await db.projects.find_one({"id": project_id}, {"_id": 0})
-    if not current:
-        raise HTTPException(404, "Project not found")
-    manager_ids = await validate_project_manager_assignment(body.assignment_scope, body.manager_ids)
-    update = {
-        "assignment_scope": body.assignment_scope, "manager_ids": manager_ids,
-        "active": body.active, "updated_at": iso(now_utc()),
-    }
-    if body.status:
-        update["status"] = body.status
-    await db.projects.update_one({"id": project_id}, {"$set": update})
-    updated = {**current, **update}
-    await db.access_audit.insert_one({
-        "id": str(uuid.uuid4()), "action": "project.assignment_updated", "project_id": project_id,
-        "site_id": current.get("site_id"), "before": current, "after": updated,
-        "actor": control_actor, "source": "disptchr-panel", "occurred_at": update["updated_at"],
-    })
-    return updated
+    return await _save_location("project", body, control_actor, project_id)
 
 
 @api.post("/control/attachments", status_code=201)

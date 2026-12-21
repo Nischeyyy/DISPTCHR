@@ -6,7 +6,7 @@ import { CollapsibleSidebar, MobileSidebar } from '@/components/ui/collapsible-s
 import { useState, useEffect, useRef } from 'react';
 import { hasNewSos, isActiveSos } from '../domain/sosAlerts.js';
 import { api } from '../api/client.js';
-import { hasManagerPermission, MANAGER_PERMISSIONS } from '../auth/permissions.js';
+import { hasManagerPermission, MANAGER_PERMISSIONS, workspaceAccessKey } from '../auth/permissions.js';
 
 function playAlarm() {
   try {
@@ -31,7 +31,8 @@ function playAlarm() {
 export default function Layout({ user, company, monogram, logout }) {
   const navigate = useNavigate();
   const location = useLocation();
-  const [sosAlerts, setSosAlerts] = useState([]);
+  const revision = user.work_locations_revision ?? 0;
+  const [sosResult, setSosResult] = useState(null);
   const [sosBannerDismissed, setSosBannerDismissed] = useState(false);
   const previousSos = useRef(new Set());
   const [sosUnavailable, setSosUnavailable] = useState(false);
@@ -39,12 +40,24 @@ export default function Layout({ user, company, monogram, logout }) {
   const visibleNavGroups = NAV_GROUPS
     .map(group => ({ ...group, items: group.items.filter(item => hasManagerPermission(user, item.permission)) }))
     .filter(group => group.items.length > 0);
-  const [currentRouteKey = 'dashboard', groupId] = location.pathname.split('/').filter(Boolean);
+  const [currentRouteKey = 'dashboard', groupId] = location.pathname.toLowerCase().split('/').filter(Boolean);
   const currentPermission = MANAGER_PERMISSIONS[currentRouteKey];
-  const canViewCurrentPage = !currentPermission || hasManagerPermission(user, currentPermission);
+  const canViewCurrentPage = currentRouteKey === 'workspaces' || hasManagerPermission(user, currentPermission);
 
-  const sosCount = sosAlerts.length;
+  const pageKey = workspaceAccessKey(currentRouteKey, user);
+  const priorPage = useRef({ route: currentRouteKey, key: pageKey });
+  const [accessNotice, setAccessNotice] = useState(false);
   useEffect(() => {
+    const previous = priorPage.current;
+    if (previous.route !== currentRouteKey) setAccessNotice(false);
+    else if (previous.key !== pageKey) setAccessNotice(true);
+    priorPage.current = { route: currentRouteKey, key: pageKey };
+  }, [currentRouteKey, pageKey]);
+
+  const sosAlerts = canUseSos && sosResult?.revision === revision ? sosResult.alerts : null;
+  const sosCount = sosAlerts?.length ?? 0;
+  useEffect(() => {
+    if (!sosAlerts) return;
     if (hasNewSos(previousSos.current, sosAlerts)) {
       setSosBannerDismissed(false);
       playAlarm();
@@ -54,7 +67,8 @@ export default function Layout({ user, company, monogram, logout }) {
 
   useEffect(() => {
     if (!canUseSos) {
-      setSosAlerts([]);
+      setSosResult(null);
+      previousSos.current.clear();
       setSosUnavailable(false);
       return;
     }
@@ -64,7 +78,7 @@ export default function Layout({ user, company, monogram, logout }) {
       try {
         const data = await api.sosActive();
         if (cancelled) return;
-        setSosAlerts(data.alerts.filter(isActiveSos));
+        setSosResult({ revision, alerts: data.alerts.filter(isActiveSos) });
         setSosUnavailable(false);
       } catch {
         if (!cancelled) setSosUnavailable(true);
@@ -73,7 +87,7 @@ export default function Layout({ user, company, monogram, logout }) {
     }
     poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [canUseSos]);
+  }, [canUseSos, revision]);
 
   let currentPageTitle;
   for (const group of visibleNavGroups) {
@@ -179,8 +193,16 @@ export default function Layout({ user, company, monogram, logout }) {
 
         {/* Page content */}
         <main key={location.pathname} className={dashboard ? 'flex-1 overflow-y-auto portal-home' : 'flex-1 overflow-y-auto px-4 py-6 lg:px-8 lg:py-8 bg-(--portal-canvas)'}>
+          {accessNotice && canViewCurrentPage && (
+            <div role="status" className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm text-blue-900">
+              Access changed. This view has refreshed. Check the latest records before resuming any edits.
+              <button type="button" aria-label="Dismiss access update" className="p-2" onClick={() => setAccessNotice(false)}>
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+          )}
           {canViewCurrentPage ? (
-            <Outlet context={{ workspaces: workspaceNames(visibleNavGroups), groups: visibleNavGroups, user }} />
+            <Outlet key={pageKey} context={{ workspaces: workspaceNames(visibleNavGroups), groups: visibleNavGroups, user }} />
           ) : (
             <section className="max-w-2xl border border-amber-200 bg-amber-50 rounded-xl p-6">
               <h1 className="text-xl font-bold text-gray-900">Access not assigned</h1>

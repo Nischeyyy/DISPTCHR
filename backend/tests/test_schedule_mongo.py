@@ -2197,3 +2197,75 @@ def test_director_calendar_shares_manager_guard_transactions(replica, monkeypatc
         await server.control_shift_change(withdraw, actor)
         assert await db.open_shifts.count_documents({}) == 0
     exercise(replica, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("kind", ["site", "project"])
+def test_location_access_serializes_directors_and_audits_only_winner(replica, monkeypatch, kind):
+    async def scenario(db):
+        admins = ["north", "south", "west"]
+        await db.users.insert_many([{"id": uid, "role": "admin", "access_status": "active",
+                                     "email": uid + "@example.com"} for uid in admins])
+        if kind == "project":
+            await db.projects.insert_one({"id": kind, "name": "Event", "site_id": "site", "status": "active"})
+        collection = db.sites if kind == "site" else db.projects
+        update = getattr(server, f"control_update_{kind}_assignment")
+        original = await collection.find_one({"id": kind}, {"_id": 0})
+
+        async def change(uid, version=0):
+            body = server.ControlAssignmentUpdateIn(expected_revision=version, assignment_scope="selected",
+                                                    manager_ids=[uid, uid])
+            return await update(kind, body, {"id": "director-" + uid})
+
+        results = await asyncio.gather(change("north"), change("south"), return_exceptions=True)
+        failures = [v for v in results if isinstance(v, HTTPException)]
+        assert len(failures) == 1 and failures[0].status_code == 409
+        winner, = [v for v in results if isinstance(v, dict)]
+        assigned, = winner["manager_ids"]
+        assert winner["assignment_revision"] == 1
+        assert await collection.find_one({"id": kind}, {"_id": 0}) == winner
+        audit, = await db.access_audit.find().to_list(None)
+        assert audit["action"] == f"{kind}.assignment_updated"
+        assert audit["before"] == original and audit["after"] == winner
+        assert audit["actor"]["id"] == "director-" + assigned
+        assert audit["site_id"] == "site"
+        if kind == "project":
+            assert audit["project_id"] == kind
+        for uid in admins:
+            row = await db.users.find_one({"id": uid})
+            assert row.get("work_locations_revision", 0) == int(uid != assigned)
+        await change("west", 1)
+        assert (await db.users.find_one({"id": "west"}))["work_locations_revision"] == 2
+        assert (await db.users.find_one({"id": assigned}))["work_locations_revision"] == 1
+        assert not await db.users.count_documents({"role": "employee", "work_locations_revision": {"$exists": True}})
+        assert await db.access_audit.count_documents({}) == 2
+
+    exercise(replica, monkeypatch, scenario)
+
+
+def test_location_access_rollback_and_status_change(replica, monkeypatch):
+    async def scenario(db):
+        await db.users.insert_one({"id": "manager", "role": "admin", "access_status": "active",
+                                   "email": "manager@example.com"})
+        actor = {"id": "director"}
+        create = server.ControlProjectCreateIn(
+            site_id="site", name="Concert", assignment_type="one_time", status="planned",
+            start_date="2031-06-01", end_date="2031-06-01", address="100 Test Road",
+            place_id="test-project", latitude=43.7, longitude=-79.4, assignment_scope="all",
+        )
+        project = await server.control_create_project(create, actor)
+        assert project["assignment_revision"] == 0
+        assert (await db.users.find_one({"id": "manager"}))["work_locations_revision"] == 1
+        close = server.ControlAssignmentUpdateIn(expected_revision=0, assignment_scope="all",
+                                                 status="completed", active=False)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(db.access_audit), "insert_one", AsyncMock(side_effect=RuntimeError("audit offline")))
+            with pytest.raises(RuntimeError, match="audit offline"):
+                await server.control_update_project_assignment(project["id"], close, actor)
+        assert await db.projects.find_one({"id": project["id"]}, {"_id": 0}) == project
+        assert (await db.users.find_one({"id": "manager"}))["work_locations_revision"] == 1
+        saved = await server.control_update_project_assignment(project["id"], close, actor)
+        assert saved["status"] == "completed" and saved["active"] is False
+        assert (await db.users.find_one({"id": "manager"}))["work_locations_revision"] == 2
+        assert await db.access_audit.count_documents({}) == 2
+
+    exercise(replica, monkeypatch, scenario)
