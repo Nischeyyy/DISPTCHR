@@ -252,7 +252,8 @@ def test_disabled_guard_coverage_is_scoped_and_preserves_time(replica, monkeypat
             {**upcoming, "id": "cancelled", "status": "cancelled"},
         ])
         employees = await server.control_employee_directory(server.GuardDirectoryRequest(), actor)
-        assert {r["id"]: r["coverage_count"] for r in employees["employees"]} == {"a": 2, "b": 0, "c": 1}
+        assert {r["id"]: r.get("coverage_count") for r in employees["employees"]} == {"a": 2, "b": None, "c": 1}
+        assert "coverage_count" not in employees["employees"][1]
         assert employees["employees"][0]["coverage_date"] == "2026-12-10"
         for uid in ("a", "c"):
             await server.control_update_employee(uid, server.ControlEmployeeUpdateIn(

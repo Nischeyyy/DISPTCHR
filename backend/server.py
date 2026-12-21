@@ -3485,11 +3485,12 @@ async def employee_access_rows(rows):
     counts = await coverage_counts({"user_id": {"$in": [r["id"] for r in rows]}}, now_utc(), unavailable_only=False)
     result = []
     for row in rows:
-        stats = counts.get(row["id"], {})
-        employee = {**employee_access_view(row), "coverage_count": stats.get("count", 0)}
-        if first := stats.get("first"):
-            # Motor returns UTC datetimes without tzinfo by default.
-            employee["coverage_date"] = first.replace(tzinfo=timezone.utc).astimezone(SCHEDULE_ZONE).date().isoformat()
+        employee = employee_access_view(row)
+        if stats := counts.get(row["id"]):
+            employee["coverage_count"] = stats["count"]
+            if first := stats.get("first"):
+                # Motor returns UTC datetimes without tzinfo by default.
+                employee["coverage_date"] = first.replace(tzinfo=timezone.utc).astimezone(SCHEDULE_ZONE).date().isoformat()
         result.append(employee)
     return result
 
